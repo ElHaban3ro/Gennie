@@ -1,6 +1,6 @@
 # Índice de decisiones
 
-Estado actual: escritorio Flutter + flutter_rust_bridge; ver [arquitectura](../architecture/overview.md) y [UI](../../UI.md). Los documentos anteriores conservan decisiones históricas; no reintroducir la presencia flotante ni sus sondas.
+Estado actual: interfaz de terminal Rust; ver [arquitectura](../architecture/overview.md) y [UI](../../UI.md). Los documentos de escritorio conservan evidencia histórica anterior a la TUI; no reintroducir la presencia flotante ni sus sondas.
 
 - [Arquitectos D-029](architects.md): configuración por rol y mediación del constructor al chat mediante el bot; auditoría completa pendiente.
 - [Propuestas de Encargos D-030](assignment-proposals.md): selección humana, borradores del bot, guía opcional y aplicación transaccional; evaluación semántica pendiente; ejecución/resultados continúan en D-031/D-032.
@@ -95,3 +95,5 @@ Requisitos confirmados tienen prioridad sobre supuestos gráficos delegados. Las
 - [Arquitectos ampliables D-057](expandable-architects.md): pestaña propia, tres bases preservadas y catálogo reutilizable de múltiples instancias/tipos.
 
 - [Configuración propia D-058](architect-owned-configuration.md): personalidad/instrucciones completas y editables, migración conservadora y mismo perfil en UI/proveedor.
+
+- [Telegram](telegram.md) integra chats privados y temas, aprobación local y respuestas aisladas.

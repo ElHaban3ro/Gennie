@@ -1,22 +1,21 @@
 # Verificación proporcional
 
+## Verificación de la interfaz de terminal
+
+- Formato: `cargo fmt --all -- --check`. Pruebas: `cargo test --workspace --locked`. Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+- Usar una base temporal. Probar la entrada normal de `cargo run`, navegación por teclado, redimensionado, guardado y reapertura, errores recuperables y restauración del terminal.
+- Desde Ajustes, verificar apertura directa, guardado de perfil, voz y dictado, error del worker y conservación del borrador con una base temporal. La comprobación de persistencia no requiere activar captura o reproducción.
+- Verificar servicios reales de audio, navegador, MCP y proveedor por separado de la prueba de terminal, según permisos y plataforma. No usar la base o el perfil personal para verificaciones automatizadas.
+
+Las referencias al escritorio anterior conservan evidencia histórica. Sus lanzadores, widgets y sondas visuales se retiraron con la migración.
+
 Alcance vigente, 30 de octubre de 2026: el usuario retiró todo trabajo adicional de accesibilidad, incluidos VoiceOver, contraste y sus matrices/mediciones. No implementar, activar, probar, pedir observadores o usar esas tareas como condición de cierre. El ensayo en curso se canceló, la copia QA salió con 0 y se restauraron los ajustes temporales. Continuar solo con funciones del plan original y su entrega. Las referencias históricas siguientes no autorizan reabrir esas tareas.
 
 Anunciar propósito, alcance y duración antes de pruebas largas y obtener el visto bueno. No iniciar modelos, consumir suscripción, abrir ventanas ni alterar procesos ajenos para una comprobación estática. Un único proceso Cargo por target; no ejecutar scripts dev/build simultáneos.
 
 ## Comandos
 
-Desde la raíz: `python3 scripts/check_invariants.py`, `cargo fmt --all -- --check`, `cargo test --workspace --locked` y `cargo clippy --workspace --all-targets --locked -- -D warnings`. Elegir primero los tests afectados. Desde frontend: `flutter analyze` y `flutter test`. `./scripts/dev.sh --build-only` compila Rust y resuelve paquetes, sin compilar runner ni abrir DB/UI. Regenerar el puente con `./scripts/dev.sh --generate --build-only` si cambia la API.
-
-## Escritorio Flutter
-
-Tooltips: `scripts/check_invariants.py` rechaza `Tooltip` y propiedades `tooltip` ajenas a `AppTooltip` (salvo el valor vacío que desactiva el tooltip interno de menús). Los widgets verifican hover y cierre tanto en navegación como en acciones, y el mismo canal nativo macOS con colocación según el control. Esta cobertura no sustituye la comprobación visual del material nativo.
-
-Comprobar con widgets navegación, selección de lectura, estados pendientes, errores con borrador conservado, nombre local, eliminación y datos recibidos por API. Los fixtures no prueban backend real. No se ejecutan las sondas visuales de la interfaz retirada ni sus ejemplos eliminados.
-
-Para evidencia nativa se requiere Xcode completo y una instancia propia con DB temporal: abrir, redimensionar al mínimo, navegar por teclado, revisar claro/oscuro, scroll, composición Markdown, enlaces, errores y ajustes. Cerrar ventana debe ocultarla y mantener servicios; Salir debe cerrar coordinador, hijos y SQLite mediante el canal `gennie/lifecycle` (`requestQuit`). No reiniciar una instancia del usuario. El paquete release debe contener dylib, helper y licencia Inter. Build correcto no prueba Dock, Stage Manager, foco, vidrio ni permisos físicos.
-
-Xcode 27.1 está disponible y el runner release compila. Mantener separadas las pruebas Dart, Rust, estáticas y runtime. Hot reload Dart tampoco prueba cambios Rust; recompilar la biblioteca. Las pruebas integrales de micrófono, atajo, Codex y audio requieren observación de la nueva aplicación; evidencia histórica no basta.
+Desde la raíz ejecuta `python3 scripts/check_invariants.py` y los comandos Rust indicados arriba. `./scripts/dev.sh --build-only` compila el ejecutable sin abrir SQLite ni la interfaz.
 
 ## Persistencia y cierre
 
@@ -701,3 +700,17 @@ Chat vacío: la prueba de protocolo rechaza activar el hilo si falla la confirma
 Narración de progreso: comprobar que los fragmentos expresivos intermedios y finales emiten voz en orden por el receptor real; que una delegación confirmada emite una sola señal después del commit; y que Bootstrap no encola avisos de otra conversación o durante dictado. Estas pruebas no prueban la salida física de audio.
 
 Al revisar un resultado web, comprobar que el trabajo pausado se encola automáticamente una sola vez tras cerrar todos los pendientes, también después del reinicio, conservando unknown y el bloqueo del programa. Un intento pendiente adicional o una instrucción con recepción incierta impide la reanudación.
+
+## Voz GPT Live
+
+Probar señalización sin cuenta mediante `cargo test -p gennie-llm --locked live::tests`, audio/buffer mediante `python -m unittest discover -s apps/llm/python -p 'test_live_audio*.py'` dentro del entorno Live, e interfaz mediante `flutter test test/live_voice_test.dart test/chat_cancellation_test.dart`. El caso WebRTC usa sockets UDP locales transitorios, audio sintético y dispositivos simulados; no abre micrófono ni OpenAI. No confundirlo con conversación física, interrupción natural, herramientas remotas o facturación. [Alcance vigente](../verification/gpt-live.md).
+
+La sonda optativa `scripts/probes/gpt_live_audio.py` usa la cuenta ChatGPT y puede consumir cuota. Ejecutarla solo con autorización de pruebas Live; lee la autenticación mediante el mismo enlace al hogar temporal que el adaptador existente, sin imprimir credenciales. Distinguir audio sintetizado recibido/renderizado en dispositivo simulado de micrófono, salida física, ASR y herramientas. [Resultados del seguimiento](../verification/gpt-live.md#seguimiento-de-pruebas-solicitado--17-de-noviembre-de-2026).
+
+## Autonomía del constructor de plugins
+
+`builder_migration_removes_obsolete_execution_contract_and_preserves_custom_text` reproduce el perfil antiguo y comprueba el contrato vigente tras 0013 sin perder la personalización. Las pruebas Node cubren expect_text, la comparación contra mensajes anteriores y el rechazo de una confirmación ausente con una sola interacción de envío. El esquema Rust debe aceptar la misma representación. La comprobación de ready distingue revisiones antiguas y transportes retirados antes de promover.
+
+La sonda optativa `cargo test -p gennie-plugins --locked real_builder_autonomously_builds_and_confirms_a_reply -- --ignored --nocapture` consume una construcción real, acotada a 240 s, con un sitio ficticio en un puerto aleatorio de localhost, Chromium/SQLite propios y una autorización de un solo envío ficticio. El objetivo no entrega receta, selectores ni state=ready. Exige publicación, expect_text, postcondition, un único envío y un recibo satisfactorio, con un mensaje idéntico ya visible antes. Elimina perfiles, DB y procesos propios al terminar. GENNIE_PUBLIC_TEST_MODEL y GENNIE_PUBLIC_TEST_EFFORT permiten usar la configuración comprobada del usuario sin modificarla. Una muestra aprobada no acredita autonomía universal ni el envío real en LinkedIn. [Resultado y contrato](../decisions/web-plugins.md).
+
+La sonda `real_builder_autonomously_repairs_a_failed_page_query` prepara una consulta page con selector inexistente y ejecuta su timeout real antes de liberar el worker. El constructor recibe únicamente el objetivo de reparar y publicar, sin selector correcto ni instrucciones de finalización. Exige al menos un fallo de consulta terminado, una verificación posterior correcta, publicación y cero revisiones pendientes. El arranque y la preparación de la fixture se serializan con la exclusión de toma de trabajos existente para evitar carreras o simular un cierre de Gennie.
