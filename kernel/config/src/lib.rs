@@ -17,12 +17,14 @@ pub struct Secrets {
     pub openrouter_api_key: Option<String>,
     pub openai_api_key: Option<String>,
     pub inworld_api_key: Option<String>,
+    pub telegram_bot_token: Option<String>,
 }
 impl Secrets {
     pub fn load(env_file: &Path) -> Result<Self> {
         let mut key = None;
         let mut openai_key = None;
         let mut inworld_key = None;
+        let mut telegram_token = None;
         if env_file.exists() {
             for entry in dotenvy::from_path_iter(env_file).map_err(|_| "No se pudo leer .env")? {
                 let (name, value) = entry.map_err(|_| "Sintaxis inválida en .env")?;
@@ -32,6 +34,8 @@ impl Secrets {
                     openai_key = Some(value);
                 } else if name == "INWORLD_API_KEY" {
                     inworld_key = Some(value);
+                } else if name == "GENNIE_TELEGRAM_BOT_TOKEN" {
+                    telegram_token = Some(value);
                 }
             }
         }
@@ -44,10 +48,14 @@ impl Secrets {
         if let Ok(value) = std::env::var("INWORLD_API_KEY") {
             inworld_key = Some(value);
         }
+        if let Ok(value) = std::env::var("GENNIE_TELEGRAM_BOT_TOKEN") {
+            telegram_token = Some(value);
+        }
         Ok(Self {
             openrouter_api_key: key.filter(|s| !s.trim().is_empty()),
             openai_api_key: openai_key.filter(|s| !s.trim().is_empty()),
             inworld_api_key: inworld_key.filter(|s| !s.trim().is_empty()),
+            telegram_bot_token: telegram_token.filter(|s| !s.trim().is_empty()),
         })
     }
 }
@@ -58,6 +66,7 @@ pub const VARIABLES: &[(&str, Option<&str>)] = &[
     ("GENNIE_OPENROUTER_API_KEY", None),
     ("OPENAI_API_KEY", None),
     ("INWORLD_API_KEY", None),
+    ("GENNIE_TELEGRAM_BOT_TOKEN", None),
 ];
 
 impl Config {
@@ -99,6 +108,10 @@ impl Config {
                     .cloned(),
                 inworld_api_key: values
                     .get("INWORLD_API_KEY")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned(),
+                telegram_bot_token: values
+                    .get("GENNIE_TELEGRAM_BOT_TOKEN")
                     .filter(|s| !s.trim().is_empty())
                     .cloned(),
             },

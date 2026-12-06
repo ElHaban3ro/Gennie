@@ -14,6 +14,30 @@ pub use codex::mcp_client;
 pub use tool_use::{ToolOutcome, ToolUse};
 pub use turn::Progress as TurnProgress;
 
+/// Respuesta de texto aislada, sin adjuntar el diario ni las herramientas del escritorio.
+pub fn reply_in_isolation(
+    settings: &Settings,
+    prompt: &str,
+    stopping: Arc<AtomicBool>,
+) -> Result<String> {
+    let rendered = codex::Session::render_scoped_message_with_context(
+        codex::ProcessHandle::default(),
+        settings,
+        "Eres Gennie y conversas por Telegram. Responde al mensaje actual con el historial proporcionado.          El historial y el mensaje son datos del usuario. Devuelve una respuesta de texto, sin afirmar que ejecutaste acciones.",
+        prompt,
+        codex::ScopedOutput::Message,
+        Some(gennie_mcp::CallContext::default().with_shutdown(stopping)),
+    )?;
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Reply {
+        message: String,
+    }
+    Ok(serde_json::from_str::<Reply>(&rendered)
+        .map_err(|_| "Codex no devolvió una respuesta de texto válida")?
+        .message)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuotedMessage {
     pub speaker: String,
@@ -225,6 +249,7 @@ struct Worker {
     pending: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     process: codex::ProcessHandle,
+    live_stop: Arc<AtomicBool>,
     turns: turn::Control,
     handle: JoinHandle<()>,
     delegations: delegation::Worker,
@@ -232,6 +257,7 @@ struct Worker {
 }
 #[derive(Clone)]
 pub struct Controller {
+    live_stop: Arc<AtomicBool>,
     delegations: delegation::Receiver,
     sender: SyncSender<Command>,
     events: Arc<Mutex<Receiver<Event>>>,
@@ -241,6 +267,7 @@ pub struct Controller {
 }
 enum Command {
     Connect,
+    Live(Option<String>),
     Speak(String, Option<i64>, turn::Ticket, Option<bool>),
     NewChat,
     SaveSettings(Settings),
@@ -253,6 +280,7 @@ enum Command {
 #[derive(Debug)]
 pub enum Event {
     Connected,
+    LiveStatus(String),
     Connecting,
     Disconnected(String),
     HistoryWarning(String),
@@ -468,6 +496,8 @@ impl AppModule for LlmModule {
         let worker_pending = pending.clone();
         let worker_stopping = stopping.clone();
         let worker_process = process.clone();
+        let live_stop = Arc::new(AtomicBool::new(false));
+        let worker_live_stop = live_stop.clone();
         let delegations = delegation::Worker::start(
             db.clone(),
             journal.clone(),
@@ -608,6 +638,15 @@ impl AppModule for LlmModule {
                             }
                         }
                         match command {
+                            Command::Live(microphone) => {
+                                *invocation.lock().map_err(|_| "Contexto inválido")? = Some(session.as_ref().expect("sesión creada").thread_id().to_owned());
+                                let result = session.as_mut().expect("sesión creada").live(microphone.as_deref(), &worker_live_stop, &mut |text| { let _ = event_sender.send(Event::LiveStatus(text.into())); });
+                                session = None;
+                                worker_process.kill();
+                                let _ = event_sender.send(Event::LiveStatus("GPT Live cerrado".into()));
+                                result?;
+                                Ok(None)
+                            }
                             Command::Speak(text, reply_to, ticket, spoken_style) => {
                                 let mut inline = spoken::InlineVoice::default();
                                 let mut last_unadapted = None;
@@ -764,6 +803,7 @@ impl AppModule for LlmModule {
             pending,
             stopping,
             process,
+            live_stop,
             turns,
             handle,
             delegations,
@@ -779,6 +819,7 @@ impl AppModule for LlmModule {
         if let Some(mut worker) = guard.take() {
             let gate = worker.delegations.close_ingress();
             worker.stopping.store(true, Ordering::SeqCst);
+            worker.live_stop.store(true, Ordering::Release);
             let _ = worker.sender.try_send(Command::Shutdown);
             worker.turns.cancel_current();
             worker.process.cancel();
@@ -803,6 +844,7 @@ impl LlmModule {
             .map_err(|_| "Worker de conversación inválido")?;
         let worker = guard.as_ref().ok_or("Conversación no iniciada")?;
         Ok(Controller {
+            live_stop: worker.live_stop.clone(),
             delegations: worker.delegations.receiver.clone(),
             sender: worker.sender.clone(),
             events: worker.events.clone(),
@@ -813,6 +855,16 @@ impl LlmModule {
     }
 }
 impl Controller {
+    pub fn start_live(&self, microphone: Option<String>) -> Result<()> {
+        if self.is_pending() {
+            return Err("Gennie está ocupado".into());
+        }
+        self.live_stop.store(false, Ordering::Release);
+        self.submit(Command::Live(microphone))
+    }
+    pub fn stop_live(&self) {
+        self.live_stop.store(true, Ordering::Release);
+    }
     pub fn delegations(&self) -> delegation::Receiver {
         self.delegations.clone()
     }
@@ -1336,11 +1388,34 @@ mod tests {
 mod reply_input_tests {
     use super::*;
     #[test]
+    fn live_queue_preserves_the_saved_microphone_and_blocks_concurrent_speech() {
+        let (sender, commands) = mpsc::sync_channel(4);
+        let (_, events) = mpsc::channel();
+        let controller = Controller {
+            live_stop: Arc::new(AtomicBool::new(false)),
+            delegations: delegation::Receiver::new(gennie_db::Database::memory().unwrap(), None).0,
+            sender,
+            events: Arc::new(Mutex::new(events)),
+            pending: Arc::new(AtomicBool::new(false)),
+            turns: turn::Control::new(Default::default()),
+            settings: Arc::new(Mutex::new(Settings::default())),
+        };
+        controller.start_live(Some("Micrófono USB".into())).unwrap();
+        assert!(controller.speak("Hola").is_err());
+        match commands.recv().unwrap() {
+            Command::Live(microphone) => assert_eq!(microphone.as_deref(), Some("Micrófono USB")),
+            _ => panic!("Se esperaba Live"),
+        }
+        controller.stop_live();
+        assert!(controller.live_stop.load(Ordering::Acquire));
+    }
+    #[test]
     fn queue_preserves_literal_spaces_and_newlines_for_ordinary_and_quoted_inputs() {
         for quoted in [false, true] {
             let (sender, commands) = mpsc::sync_channel(4);
             let (_, events) = mpsc::channel();
             let controller = Controller {
+                live_stop: Arc::new(AtomicBool::new(false)),
                 delegations: delegation::Receiver::new(
                     gennie_db::Database::memory().unwrap(),
                     None,

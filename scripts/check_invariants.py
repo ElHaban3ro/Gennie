@@ -15,7 +15,7 @@ for member in workspace['workspace']['members']:
         assert specification.get('workspace') is True, f'Dependencia no centralizada: {member}/{dependency}'
         if member.startswith('kernel/'):
             assert dependency not in ('gennie-presence', 'gennie'), f'Kernel depende de app: {member}'
-for document in [ROOT/'AGENTS.md', ROOT/'README.md', ROOT/'UI.md', ROOT/'frontend/README.md', *ROOT.glob('docs/**/*.md')]:
+for document in [ROOT/'AGENTS.md', ROOT/'README.md', ROOT/'UI.md', *ROOT.glob('docs/**/*.md')]:
     for link in re.findall(r'\]\(([^)]+)\)', document.read_text()):
         if '://' in link or link.startswith('#'):
             continue
@@ -28,14 +28,8 @@ routes = {
 for task, rules in routes.items():
     for name in rules:
         assert (ROOT/f'docs/rules/{name}.md').is_file(), f'Regla ausente para {task}: {name}'
-# El estilo de tooltip es único; impedir la vuelta accidental a Material.
-for source in (ROOT/'frontend/lib').rglob('*.dart'):
-    if 'rust' in source.parts:
-        continue
-    text = source.read_text()
-    assert not re.search(r'\bTooltip\s*\(', text), f'Usa AppTooltip: {source}'
-    text = re.sub(r"\btooltip:\s*''", '', text)
-    if source.name == 'glass.dart':
-        text = text.replace('tooltip: widget.label', '')  # Semántica compartida.
-    assert not re.search(r'\btooltip\s*:', text), f'Tooltip fuera de AppTooltip: {source}'
+# La TUI se compila como Rust desde la entrada normal del workspace.
+assert workspace['workspace']['default-members'] == ['bootstrap']
+assert 'flutter_rust_bridge' not in workspace['workspace']['dependencies']
+assert not any((ROOT / path).exists() for path in ('frontend', 'flutter_rust_bridge.yaml', 'bootstrap/src/frb_generated.rs'))
 print('OK: prompt íntegro, dependencias centrales, kernel independiente y enlaces/enrutamiento documental')

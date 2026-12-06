@@ -1,10 +1,9 @@
 //! Contrato del escritorio: datos propios, sin objetos UI ni conexiones SQL.
-use crate::{
-    frb_generated::StreamSink,
-    runtime::{self, Operation},
-};
+use crate::runtime::{self, Operation};
+pub use gennie_telegram::{Access as TelegramAccess, Overview as TelegramOverview};
+use std::sync::Arc;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct AssistantSettings {
     pub model: String,
     pub effort: String,
@@ -13,7 +12,7 @@ pub struct AssistantSettings {
     pub run_commands: bool,
     pub local_actions: bool,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct VoiceSettings {
     pub provider: String,
     pub inworld_voice: String,
@@ -26,7 +25,7 @@ pub struct VoiceSettings {
     pub speed_percent: u32,
     pub unload_minutes: Option<u32>,
 }
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct DictationSettings {
     pub enabled: bool,
     pub shortcut: String,
@@ -170,8 +169,23 @@ pub struct AssignmentRecord {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct SettingsReceipt {
+    pub revision: u64,
+    pub pending: bool,
+    pub error: Option<String>,
+}
+impl SettingsReceipt {
+    pub(crate) fn complete(&mut self, error: Option<String>) {
+        self.revision = self.revision.wrapping_add(1);
+        self.pending = false;
+        self.error = error;
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub turn: Option<TurnProgress>,
+    pub live_active: bool,
     pub reply_interruption: Option<MessageInterruption>,
     pub execution_revision: Option<String>,
     pub assignments: Vec<AssignmentRecord>,
@@ -193,6 +207,9 @@ pub struct Snapshot {
     pub confirmation: Option<String>,
     pub acknowledged_text: Option<String>,
     pub acknowledgement: u32,
+    pub dictation_save: SettingsReceipt,
+    pub voice_save: SettingsReceipt,
+    pub telegram: TelegramOverview,
     pub dictation_status: String,
     pub voice_status: String,
     pub voice_debug_messages: Vec<VoiceDebugMessage>,
@@ -211,8 +228,8 @@ pub struct VoiceDebugMessage {
 pub fn initialize(env_file: String, helper_path: String) -> Result<Snapshot, String> {
     runtime::start(env_file, helper_path)
 }
-pub fn watch(sink: StreamSink<Snapshot>) -> Result<(), String> {
-    runtime::watch(sink)
+pub fn snapshot() -> Result<Arc<Snapshot>, String> {
+    runtime::snapshot()
 }
 pub fn select_conversation(id: Option<String>) -> Result<Snapshot, String> {
     runtime::request(Operation::Select(id))
@@ -241,7 +258,7 @@ pub fn send_message(text: String) -> Result<Snapshot, String> {
 pub fn reply_to_message(text: String, source_message_id: String) -> Result<Snapshot, String> {
     runtime::request(Operation::SendReply(text, source_message_id))
 }
-/// Solicita detener únicamente esta identidad; el resultado llega por watch.
+/// Solicita detener únicamente esta identidad; el resultado llega en el próximo estado publicado.
 pub fn stop_response(turn_id: String) -> Result<(), String> {
     if turn_id.is_empty() || turn_id.len() > 200 {
         return Err("Identidad de respuesta inválida".into());
@@ -263,6 +280,22 @@ pub fn rename_conversation(id: String, title: String) -> Result<Snapshot, String
 pub fn delete_conversation(id: String) -> Result<Snapshot, String> {
     runtime::request(Operation::Delete(id))
 }
+pub fn set_telegram_access(
+    bot_id: i64,
+    user_id: i64,
+    access: TelegramAccess,
+) -> Result<Snapshot, String> {
+    runtime::request(Operation::TelegramAccess(bot_id, user_id, access))
+}
+
+pub fn set_telegram_profile(
+    bot_id: i64,
+    user_id: i64,
+    profile_id: Option<String>,
+) -> Result<Snapshot, String> {
+    runtime::request(Operation::TelegramProfile(bot_id, user_id, profile_id))
+}
+
 pub fn save_assistant(settings: AssistantSettings) -> Result<Snapshot, String> {
     runtime::request(Operation::Assistant(settings))
 }
@@ -298,7 +331,7 @@ pub fn set_model_loaded(model: LocalModel, loaded: bool) -> Result<Snapshot, Str
     runtime::request(Operation::Model(model, loaded))
 }
 
-/// RSS del proceso propio del modelo. Solo se consulta al abrir su tooltip.
+/// RSS del proceso propio del modelo. Solo se consulta por petición explícita.
 pub fn model_memory_bytes(model: LocalModel) -> Result<Option<u64>, String> {
     runtime::model_memory(model)
 }
@@ -341,4 +374,9 @@ pub fn plugin_request(request: String) -> Result<String, String> {
 /// Configuración de instancias por rol; no inicia modelos ni trabajos.
 pub fn architect_request(request: String) -> Result<String, String> {
     runtime::architect_request(request)
+}
+
+/// Inicia o cierra la conversación Live con audio enviado a OpenAI.
+pub fn set_live(enabled: bool) -> Result<Snapshot, String> {
+    runtime::request(Operation::Live(enabled))
 }

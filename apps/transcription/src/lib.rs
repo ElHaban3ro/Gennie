@@ -8,7 +8,7 @@ mod process;
 mod settings;
 mod worker;
 pub use controller::{Controller, ModelStatus};
-pub use settings::{Mode, Settings};
+pub use settings::{Mode, Settings, load as load_settings};
 pub fn normalize_shortcut(value: &str) -> Option<String> {
     value
         .parse::<handy_keys::Hotkey>()

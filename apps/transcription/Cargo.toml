@@ -14,6 +14,10 @@ serde_json.workspace = true
 reqwest.workspace = true
 cpal.workspace = true
 handy-keys.workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+transcribe-cpp = { workspace = true, features = ["metal"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
 transcribe-cpp.workspace = true
 
 [dev-dependencies]

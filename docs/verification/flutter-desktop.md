@@ -1,5 +1,7 @@
 # Escritorio Flutter — build macOS
 
+Registro histórico del escritorio retirado. La interfaz vigente y sus comandos están en [UI.md](../../UI.md).
+
 Verificación local del 24 de octubre de 2026. Xcode 27.1 (27A9275), Flutter 3.47.8, Dart 3.13.7 y Rust 1.95.0 en Apple Silicon.
 
 ## Compilación y paquete

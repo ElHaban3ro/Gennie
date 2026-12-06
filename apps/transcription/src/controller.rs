@@ -348,7 +348,7 @@ impl Controller {
                 }
                 Err(error) => {
                     self.settings_status = error.clone();
-                    self.pending.push(Event::Error(error));
+                    self.pending.push(Event::SaveFailed(error));
                 }
             }
         }

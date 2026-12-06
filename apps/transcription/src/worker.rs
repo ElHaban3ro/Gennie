@@ -25,6 +25,7 @@ pub enum Event {
     NoSpeech(String),
     Error(String),
     Saved,
+    SaveFailed(String),
     Unloaded,
     Cancelled,
     Heartbeat,

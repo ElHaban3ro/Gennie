@@ -55,7 +55,7 @@ def plan_digest(plan):
 
 
 def binaries():
-    paths={'helper':ROOT/'target/flutter/debug/gennie','codex':Path(codex_binary())}
+    paths={'helper':ROOT/'target/debug/gennie','codex':Path(codex_binary())}
     return {k:{'path':str(p),'sha256':sha_file(p) if p.is_file() else None} for k,p in paths.items()}
 
 
@@ -81,7 +81,7 @@ def prepare(args):
         'representations':representations,'repetitions':args.repetitions,
         'model':'gpt-6-luna','effort':'low','cell_timeout_seconds':60,
         'total_timeout_seconds':args.budget_minutes*60,
-        'helper':str(ROOT/'target/flutter/debug/gennie'),
+        'helper':str(ROOT/'target/debug/gennie'),
         'worker':str(ROOT/'scripts/probes/assignment_evaluation_worker.py'),
         'guide_environment':str(Path(args.guide_env).resolve()) if args.guide_env else None,
         'metadata':{'run_id':run_id,'corpus_version':corpus['version'],'seed':corpus['seed'],'scope':args.scope,'stop_on_failed_model_cell':args.scope in ('submission','smoke'),'model_cells_max':model_cells,'guide_calls_max':len(cases)*len(representations)*args.repetitions if args.with_guide else 0,'source_sha256':fingerprint(),'binaries':binaries(),'currency_cost_budget':None,'human_quality_scores':'pending','production_storage_changes':False},

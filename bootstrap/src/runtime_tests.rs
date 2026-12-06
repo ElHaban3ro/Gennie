@@ -378,6 +378,7 @@ impl Fixture {
                 "browser",
                 "plugins",
                 "proactivity",
+                "telegram",
             ] {
                 tx.execute(
                     "INSERT INTO modules(name,active) VALUES(?1,?2)",
@@ -646,6 +647,102 @@ fn coordinator_preserves_read_selection_mutations_and_shutdown_across_reopen() {
     assert_eq!(final_open.snapshot.conversations.len(), 1);
     assert_eq!(final_open.snapshot.messages.len(), 2);
     final_open.close().unwrap();
+}
+
+#[test]
+fn startup_rejects_a_busy_execution_lock_before_initializing_modules() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|connection| {
+        connection.execute(
+            "UPDATE modules SET active=1 WHERE name IN ('assignments','plugins')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+
+    let path = fixture
+        .config
+        .database_path
+        .with_extension("executions.lock");
+    let held = std::fs::File::create(&path).unwrap();
+    held.try_lock().unwrap();
+    let helper = std::env::current_exe().unwrap();
+    let error = Backend::open_config(fixture.config.clone(), helper.to_str().unwrap())
+        .err()
+        .expect("El arranque debe respetar el bloqueo de la instancia anterior");
+    assert!(
+        error
+            .to_string()
+            .contains("Cierra la otra instancia de Gennie")
+    );
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|connection| {
+        let initialized: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='_soc_migrations_presence')",
+            [],
+            |row| row.get(0),
+        )?;
+        assert!(!initialized, "Presence migró con el bloqueo ocupado");
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+
+    drop(held);
+    assert!(path.is_file());
+    let mut backend = fixture.open();
+    assert!(backend.executions.is_some());
+    backend.close().unwrap();
+}
+
+#[test]
+fn dictation_settings_are_rejected_while_live_suspends_dictation_events() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    backend.live_active = true;
+
+    let error = backend
+        .apply(Operation::Dictation(DictationSettings::default()))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Finaliza GPT Live antes de guardar los ajustes de dictado"
+    );
+    assert!(!backend.snapshot.dictation_save.pending);
+    backend.close().unwrap();
+}
+
+#[test]
+fn telegram_default_reuses_model_without_reusing_desktop_identity_or_permissions() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    let db = &backend.state.db;
+    let mut desktop = gennie_llm::architects::load(db, gennie_llm::architects::Role::Bot).unwrap();
+    desktop.personality = "Personalidad privada".into();
+    desktop.instructions = "Instrucciones privadas".into();
+    desktop.read_files = true;
+    desktop.run_commands = true;
+    gennie_llm::architects::save(db, &desktop).unwrap();
+
+    let settings = telegram_settings(db, None).unwrap();
+    assert_eq!(settings.model, desktop.model);
+    assert!(settings.personality.is_empty() && settings.instructions.is_empty());
+    assert!(
+        !settings.read_files
+            && !settings.write_files
+            && !settings.run_commands
+            && !settings.local_actions
+    );
+    assert!(telegram_settings(db, Some(&desktop.id)).is_err());
+    assert!(backend.snapshot.telegram.bot_id.is_none());
+    assert!(backend.snapshot.active_id.is_none());
+    backend.close().unwrap();
 }
 
 #[test]

@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix='gennie-chat-builder-') as temp:
         (browser / name).symlink_to(original_home / 'Library/Application Support/Gennie/browser' / name, target_is_directory=True)
     env = os.environ.copy()
     env.update(HOME=str(home), CODEX_HOME=str(codex), CARGO_HOME=str(original_home / '.cargo'),
-               RUSTUP_HOME=str(original_home / '.rustup'), GENNIE_TEST_HELPER=str(root / 'target/flutter/debug/gennie'))
+               RUSTUP_HOME=str(original_home / '.rustup'), GENNIE_TEST_HELPER=str(root / 'target/debug/gennie'))
     for name in ('OPENAI_API_KEY', 'OPENROUTER_API_KEY', 'GENNIE_OPENROUTER_API_KEY'):
         env.pop(name, None)
     command = ['cargo', 'test', '-p', 'gennie', '--locked', 'real_chat_builder_feedback_probe', '--', '--ignored', '--nocapture']

@@ -1,3 +1,5 @@
+mod tui;
+
 use gennie_backend::startup;
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
@@ -87,7 +89,8 @@ fn main() {
         eprintln!("Argumento no reconocido");
         std::process::exit(1);
     }
-    eprintln!(
-        "Inicia el escritorio con ./scripts/dev.sh; este binario ejecuta los helpers de Rust."
-    );
+    if let Err(error) = tui::run() {
+        eprintln!("Gennie: {error}");
+        std::process::exit(1);
+    }
 }

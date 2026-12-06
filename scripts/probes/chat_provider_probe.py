@@ -188,7 +188,7 @@ def sources():
 
 def binaries():
     p = Path(common.codex_binary())
-    helper = ROOT/'target/flutter/debug/gennie'
+    helper = ROOT/'target/debug/gennie'
     return {'helper': {'path':str(helper),'sha256':common.sha_file(helper)},
             'codex': {'path': str(p), 'sha256': common.sha_file(p)},
             'rustc': subprocess.check_output(['rustc', '--version'], text=True).strip()}
