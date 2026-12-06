@@ -6,6 +6,32 @@ fn event(method: &str) -> Value {
         "arguments":{"action":"run","plugin_id":"mail","function_name":"list","arguments":{"token":"PRIVATE_ARGUMENT","recipient":"PRIVATE_RECIPIENT"}}
     }}})
 }
+
+#[test]
+fn failed_controlled_query_with_a_committed_receipt_is_a_failure_without_effect_review() {
+    let mut value = event("item/completed");
+    value["params"]["item"]["status"] = json!("completed");
+    value["params"]["item"]["result"] = json!({"structuredContent":{
+        "status":"timeout","review_required":false,
+        "attempt":{"observation_only":true,"state":"completed"}
+    }});
+    assert_eq!(
+        from_notification(&value, "active", "turn")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        ToolOutcome::Failed
+    );
+    value["params"]["item"]["result"]["structuredContent"]["review_required"] = json!(true);
+    assert_eq!(
+        from_notification(&value, "active", "turn")
+            .unwrap()
+            .unwrap()
+            .outcome,
+        ToolOutcome::Unknown
+    );
+}
+
 #[test]
 fn reads_only_correlated_mcp_lifecycle_and_does_not_copy_payloads() {
     let mut value = event("item/started");

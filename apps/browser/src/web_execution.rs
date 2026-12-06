@@ -41,7 +41,7 @@ impl Controller {
     pub fn execution_revision(&self) -> u64 {
         self.inner.execution_revision.load(Ordering::Acquire)
     }
-    fn execution_changed(&self) {
+    pub(super) fn execution_changed(&self) {
         self.inner.execution_revision.fetch_add(1, Ordering::AcqRel);
     }
     pub fn web_attempts(&self, plugin: &str, after: Option<i64>) -> Result<Value> {
@@ -192,10 +192,8 @@ impl Controller {
         if store.quarantined(
             prepared["plugin_id"].as_str().unwrap_or_default(),
             prepared["function_name"].as_str().unwrap_or_default(),
-        )? && !matches!(
-            prepared["transport"].as_str(),
-            Some("observe" | "gmail_inbox" | "gmail_print" | "gmail_importance")
-        ) {
+        )? && !is_controlled_read_transport(prepared["transport"].as_str())
+        {
             return Ok((
                 json!({"status":"quarantined_recipe","executed":false,"message":"El resultado anterior sigue sin confirmarse. No repitas ese programa; usa una lectura controlada o una revisión humana con evidencia."}),
                 false,
@@ -265,10 +263,7 @@ impl Controller {
             not_started,
         );
         self.execution_changed();
-        let observation = matches!(
-            prepared["transport"].as_str(),
-            Some("observe" | "gmail_inbox" | "gmail_print" | "gmail_importance")
-        );
+        let observation = is_controlled_read_transport(prepared["transport"].as_str());
         let mut uncertain =
             (reason != "reported_success" && !observation && !not_started) || saved.is_err();
         let mut value=result.unwrap_or_else(|_| if observation { json!({"status":"observation_failed","message":"No se pudo leer la página abierta; el resultado no está disponible."}) } else { json!({"status":"result_uncertain","message":"El navegador dejó de confirmar la operación; comprueba su efecto antes de repetirla."}) });
@@ -306,6 +301,12 @@ impl Controller {
                     self.execution_changed();
                 }
             }
+        }
+        if observation && !uncertain && value["status"] == "result_uncertain" {
+            value["status"] = json!("observation_failed");
+            value["message"] = json!(
+                "La consulta no terminó. Revisa la causa y corrige la lectura antes de verificarla otra vez."
+            );
         }
         attempt["active"] = json!(false);
         if attempt["state"] == "running" {

@@ -100,6 +100,12 @@ impl Store {
             if changed!=1 {return Err("El intento cambió o pertenece a otra revisión".into());} Ok(())
         })
     }
+    pub fn close_deleted_unconfirmed(&self, plugin: &str) -> Result<usize> {
+        if !identifier(plugin) {
+            return Err("Referencia web inválida".into());
+        }
+        self.0.with_connection(|c| Ok(c.execute("UPDATE browser_web_attempts SET state='completed',closed_unconfirmed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE plugin_id=?1 AND state='uncertain' AND closed_unconfirmed_at IS NULL",[plugin])?))
+    }
     pub fn quarantined(&self, plugin: &str, function: &str) -> Result<bool> {
         self.0.with_connection(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM browser_web_attempts WHERE plugin_id=?1 AND function_name=?2 AND closed_unconfirmed_at IS NOT NULL)",params![plugin,function],|r|r.get(0))?))
     }
@@ -137,7 +143,7 @@ impl Store {
             let tx=c.transaction()?;
             let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_web_attempts WHERE plugin_id=?1 AND function_name=?2 AND state IN ('running','uncertain'))",params![plugin,function],|r|r.get(0))?;
             if pending {return Err("Revisa el resultado web pendiente antes de continuar".into());}
-            tx.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,observation_only) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,name,function,revision,candidate,operation,matches!(metadata["transport"].as_str(),Some("observe" | "gmail_inbox" | "gmail_print" | "gmail_importance"))]) ?;
+            tx.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,observation_only) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,name,function,revision,candidate,operation,super::is_controlled_read_transport(metadata["transport"].as_str())]) ?;
             if let Some(evidence) = metadata.get("gmail_evidence") {
                 let account = evidence["account_hash"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("Identidad de cuenta inválida")?;
                 let thread = evidence["thread_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("Identidad de conversación inválida")?;

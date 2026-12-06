@@ -101,7 +101,7 @@ fn mcp_rejects_invalid_arguments_before_touching_the_browser() {
 fn expanded_inventory_validates_structured_arguments_without_side_effects() {
     let controller = Controller::new("/missing/gennie-browser-test".into());
     let tools = tools(controller.clone());
-    assert_eq!(tools.len(), 25);
+    assert_eq!(tools.len(), 27);
     for (name, invalid) in [
         ("browser_wait_for", json!({"kind":"element"})),
         (
@@ -212,6 +212,18 @@ fn plugin_mcp_schema_accepts_controlled_sequence() {
     crate::validate_arguments(&crate::tools::plugin_schema(), &json!({
         "id":"fixture", "name":"Prueba", "origin":"https://example.com",
         "functions":[{"name":"act","description":"Prueba","parameters":{},"transport":"sequence","path":"/","result_type":"object","steps":[{"action":"navigate"},{"action":"scroll","amount":-400},{"action":"click","selector":"#button"}]}]
+    })).unwrap();
+}
+
+#[test]
+fn plugin_mcp_schema_accepts_sequence_identity_and_confirmation() {
+    crate::validate_arguments(&crate::tools::plugin_schema(), &json!({
+        "id":"fixture","name":"Prueba","origin":"https://example.com",
+        "functions":[{"name":"reply","description":"Responder","parameters":{"recipient":"string","text":"string"},
+            "transport":"sequence","path":"/","result_type":"object",
+            "steps":[{"action":"navigate"},{"action":"expect_text","selector":"h1","argument":"recipient"},
+                {"action":"fill","selector":"textarea","argument":"text"},{"action":"click","selector":"button"}],
+            "postcondition":{"selector":".sent","argument":"text","empty_selector":"textarea"}}]
     })).unwrap();
 }
 

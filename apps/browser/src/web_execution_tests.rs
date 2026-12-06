@@ -146,6 +146,34 @@ fn failed_controlled_observation_does_not_block_but_unknown_program_still_does()
 }
 
 #[test]
+fn failed_controlled_queries_remain_repairable_without_a_write_review() {
+    for transport in [
+        "page",
+        "http",
+        "linkedin_conversations",
+        "linkedin_notifications",
+    ] {
+        let db = db();
+        let store = attempts::Store(db.clone());
+        let mut read = metadata();
+        read["transport"] = json!(transport);
+        let attempt = store.reserve(&read, "verify", Some("job_1")).unwrap();
+        let finished = store
+            .finish_with_diagnostic(
+                attempt["id"].as_i64().unwrap(),
+                "reported_failure",
+                Some(&json!({"code":"timeout","phase":"read"})),
+            )
+            .unwrap();
+        assert_eq!(finished["state"], "completed", "{transport}");
+        assert_eq!(finished["reason"], "reported_failure");
+        assert!(store.pending("fixture", Some("send")).unwrap().is_none());
+        assert!(store.reserve(&read, "verify", Some("job_1")).is_ok());
+        db.close().unwrap();
+    }
+}
+
+#[test]
 fn unconfirmed_closure_preserves_uncertainty_and_quarantines_program() {
     let (controller, db, dir) = fixture();
     let store = attempts::Store(db.clone());
@@ -209,6 +237,176 @@ fn unconfirmed_closure_survives_upgrade_and_reopen() {
         Ok(())
     })
     .unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn assistant_can_close_exact_uncertain_attempt_without_claiming_success_or_replaying() {
+    let (controller, db, dir) = fixture();
+    let store = attempts::Store(db.clone());
+    let attempt = store.reserve(&metadata(), "verify", Some("job_1")).unwrap();
+    let id = attempt["id"].as_i64().unwrap();
+    store.finish(id, "reported_failure").unwrap();
+    *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(
+        "while IFS= read -r line; do printf '%s\\n' '{\"plugin\":{\"revision\":1}}'; done",
+        &dir.0.join("calls"),
+    ));
+    let scoped = crate::tools::scoped_contextual_tools(
+        controller.clone(),
+        Arc::new(|| Ok(Some("chat:fixture".into()))),
+    );
+    let scoped_list = scoped
+        .iter()
+        .find(|t| t.definition["name"] == "browser_web_attempts")
+        .unwrap();
+    let scoped_close = scoped
+        .iter()
+        .find(|t| t.definition["name"] == "browser_web_close_unconfirmed")
+        .unwrap();
+    assert_eq!(
+        (scoped_list.call)(
+            json!({"plugin_id":"fixture"}),
+            gennie_mcp::CallContext::default()
+        )
+        .unwrap()["total"],
+        1
+    );
+    controller.set_automation_allowed(false);
+    assert!(
+        (scoped_close.call)(
+            json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":1}),
+            gennie_mcp::CallContext::default()
+        )
+        .is_err()
+    );
+    controller.set_automation_allowed(true);
+    let tools = crate::tools::tools(controller.clone());
+    let list = tools
+        .iter()
+        .find(|t| t.definition["name"] == "browser_web_attempts")
+        .unwrap();
+    let close = tools
+        .iter()
+        .find(|t| t.definition["name"] == "browser_web_close_unconfirmed")
+        .unwrap();
+    assert_eq!(
+        (list.call)(json!({"plugin_id":"fixture"})).unwrap()["total"],
+        1
+    );
+    assert!(
+        (close.call)(json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":2})).is_err()
+    );
+    let result = (scoped_close.call)(
+        json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":1}),
+        gennie_mcp::CallContext::default(),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "closed_unconfirmed");
+    assert_eq!(result["executed"], false);
+    assert_eq!(
+        (list.call)(json!({"plugin_id":"fixture"})).unwrap()["total"],
+        0
+    );
+    assert_eq!(
+        store.reviews("fixture").unwrap()[0]["resolution"],
+        "unknown"
+    );
+    assert!(store.quarantined("fixture", "send").unwrap());
+    assert!(
+        (close.call)(json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":1})).is_err()
+    );
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn assistant_attempt_lookup_recovers_confirmed_deleted_plugin_before_reporting() {
+    let (controller, db, dir) = fixture();
+    let store = attempts::Store(db.clone());
+    let attempt = store.reserve(&metadata(), "verify", None).unwrap();
+    store
+        .finish(attempt["id"].as_i64().unwrap(), "reported_failure")
+        .unwrap();
+    *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(
+        "while IFS= read -r line; do printf '%s\\n' '{\"status\":\"plugin_not_found\",\"revision\":2}'; done",
+        &dir.0.join("calls"),
+    ));
+    let scoped = crate::tools::scoped_contextual_tools(
+        controller.clone(),
+        Arc::new(|| Ok(Some("chat:fixture".into()))),
+    );
+    let lookup = scoped
+        .iter()
+        .find(|tool| tool.definition["name"] == "browser_web_attempts")
+        .unwrap();
+    let result = (lookup.call)(
+        json!({"plugin_id":"fixture"}),
+        gennie_mcp::CallContext::default(),
+    )
+    .unwrap();
+    assert_eq!(result["total"], 0);
+    assert_eq!(
+        store.reviews("fixture").unwrap()[0]["resolution"],
+        "unknown"
+    );
+    assert!(store.quarantined("fixture", "send").unwrap());
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+#[ignore = "Usa el runtime Node/Patchright instalado y un catálogo SQLite temporal; no abre cuentas ni usa red"]
+fn real_worker_recovers_deleted_plugin_before_assistant_lookup() {
+    let (controller, db, dir) = fixture();
+    let runtime = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/Gennie/browser/runtime-patchright-1.64.2");
+    std::os::unix::fs::symlink(runtime, dir.0.join("runtime-patchright-1.64.2")).unwrap();
+    let manifest = json!({"id":"fixture","name":"Prueba","origin":"https://example.com","functions":[{"name":"send","description":"Lectura ficticia","parameters":{},"transport":"page","path":"/","selector":"main","result_type":"string"}]});
+    assert_eq!(controller.call(json!({"method":"plugins","action":"save","manifest":manifest,"expected_revision":0})).unwrap()["status"],"saved");
+    assert_eq!(
+        controller
+            .delete_plugin_from_user("fixture", 1, || Ok(()))
+            .unwrap()["status"],
+        "deleted"
+    );
+    let store = attempts::Store(db.clone());
+    let old = store.reserve(&metadata(), "verify", Some("job_1")).unwrap();
+    store
+        .finish(old["id"].as_i64().unwrap(), "reported_failure")
+        .unwrap();
+    let tools = crate::tools::scoped_contextual_tools(
+        controller.clone(),
+        Arc::new(|| Ok(Some("chat:fixture".into()))),
+    );
+    let lookup = tools
+        .iter()
+        .find(|t| t.definition["name"] == "browser_web_attempts")
+        .unwrap();
+    assert_eq!(
+        (lookup.call)(
+            json!({"plugin_id":"fixture"}),
+            gennie_mcp::CallContext::default()
+        )
+        .unwrap()["total"],
+        0
+    );
+    assert_eq!(
+        store.reviews("fixture").unwrap()[0]["resolution"],
+        "unknown"
+    );
+    assert_eq!(controller.call(json!({"method":"plugins","action":"save","manifest":manifest,"expected_revision":0})).unwrap()["status"],"saved");
+    assert_eq!(
+        controller.automate(request()).unwrap()["status"],
+        "revision_conflict"
+    );
+    let mut current = request();
+    current["expected_revision"] = json!(3);
+    current["arguments"] = json!({});
+    assert_eq!(
+        controller.automate(current).unwrap()["status"],
+        "quarantined_recipe"
+    );
+    controller.stop().unwrap();
     db.close().unwrap();
 }
 
@@ -1592,7 +1790,7 @@ try {
 }
 
 #[test]
-fn confirmed_delete_allows_pending_without_resolving_or_replaying() {
+fn confirmed_delete_closes_pending_as_unknown_without_replaying() {
     let (controller, db, dir) = fixture();
     let store = attempts::Store(db.clone());
     let attempt = store.reserve(&metadata(), "run", None).unwrap();
@@ -1616,14 +1814,76 @@ fn confirmed_delete_allows_pending_without_resolving_or_replaying() {
     assert_eq!(deleted["status"], "deleted");
     assert_eq!(
         controller.web_attempts("fixture", None).unwrap()["total"],
-        1
+        0
     );
     assert_eq!(controller.web_attempts("other", None).unwrap()["total"], 1);
     assert_eq!(
-        controller.automate(request()).unwrap()["status"],
-        "review_required"
+        store.reviews("fixture").unwrap()[0]["resolution"],
+        "unknown"
     );
+    assert!(store.quarantined("fixture", "send").unwrap());
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "call\n");
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn deleted_tombstone_recovers_old_uncertainty_but_missing_or_active_plugin_does_not() {
+    let (controller, db, dir) = fixture();
+    let store = attempts::Store(db.clone());
+    let attempt = store.reserve(&metadata(), "verify", None).unwrap();
+    store
+        .finish(attempt["id"].as_i64().unwrap(), "reported_failure")
+        .unwrap();
+    let log = dir.0.join("calls");
+    for (response, expected) in [
+        (r#"{"status":"plugin_not_found","revision":0}"#, 0),
+        (r#"{"plugin":{"revision":2}}"#, 0),
+        (r#"{"status":"plugin_not_found","revision":2}"#, 1),
+    ] {
+        *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(
+            &format!("while IFS= read -r line; do printf '%s\\n' '{response}'; done"),
+            &log,
+        ));
+        assert_eq!(
+            controller.recover_deleted_web_attempts("fixture").unwrap(),
+            expected
+        );
+        assert_eq!(
+            controller.web_attempts("fixture", None).unwrap()["total"],
+            if expected == 0 { 1 } else { 0 }
+        );
+    }
+    assert_eq!(
+        store.reviews("fixture").unwrap()[0]["resolution"],
+        "unknown"
+    );
+    assert!(store.quarantined("fixture", "send").unwrap());
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn recreated_plugin_between_tombstone_checks_keeps_the_attempt_pending() {
+    let (controller, db, dir) = fixture();
+    let store = attempts::Store(db.clone());
+    let attempt = store.reserve(&metadata(), "verify", None).unwrap();
+    store
+        .finish(attempt["id"].as_i64().unwrap(), "reported_failure")
+        .unwrap();
+    let script = r#"IFS= read -r line || exit 1
+printf '%s\n' '{"status":"plugin_not_found","revision":2}'
+while IFS= read -r line; do printf '%s\n' '{"plugin":{"revision":3}}'; done"#;
+    *controller.inner.session.lock().unwrap() =
+        Some(process::Session::scripted(script, &dir.0.join("calls")));
+    assert_eq!(
+        controller.recover_deleted_web_attempts("fixture").unwrap(),
+        0
+    );
+    assert_eq!(
+        controller.web_attempts("fixture", None).unwrap()["total"],
+        1
+    );
     controller.stop().unwrap();
     db.close().unwrap();
 }

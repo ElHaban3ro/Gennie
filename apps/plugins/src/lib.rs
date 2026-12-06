@@ -493,10 +493,10 @@ impl Controller {
                 continue;
             }
             let origin = url.origin().ascii_serialization();
-            let existing =
-                records.and_then(|rows| rows.iter().find(|r| r["manifest"]["origin"] == origin));
+            let plugin_id = assignment_plugin_id(assignment, id, index)?;
             let prior = jobs.iter().find(|j| {
                 j.origin == origin
+                    && j.plugin_id == plugin_id
                     && matches!(
                         j.state.as_str(),
                         "queued" | "running" | "waiting_user" | "interrupted"
@@ -506,14 +506,6 @@ impl Controller {
                 sources.push(json!({"source":app["name"],"status":"not_started","message":"No se pudo consultar el catálogo de plugins; vuelve a intentarlo."}));
                 continue;
             }
-            let plugin_id = existing
-                .and_then(|r| r["manifest"]["id"].as_str())
-                .map(str::to_owned)
-                .or_else(|| prior.map(|j| j.plugin_id.clone()))
-                .unwrap_or_else(|| match assignment_instance(assignment) {
-                    Ok(Some(instance)) => format!("assignment_{instance}_{index}"),
-                    _ => format!("assignment_{id}_{index}"),
-                });
             let objective = assignment_objective(document);
             let request_key = match assignment_instance(assignment)? {
                 Some(instance) => format!("assignment_{id}_{revision}_{index}_{instance}"),
@@ -590,6 +582,12 @@ impl Controller {
             .0
             .browser
             .call(json!({"method":"plugins","action":"get","plugin_id":request.plugin_id}))?;
+        if current["status"] == "plugin_not_found" && current["revision"].as_i64().unwrap_or(0) > 0
+        {
+            self.0
+                .browser
+                .recover_deleted_web_attempts(&request.plugin_id)?;
+        }
         let revision = current["plugin"]["revision"]
             .as_u64()
             .or_else(|| current["revision"].as_u64())
@@ -893,6 +891,21 @@ impl Controller {
         mcp_result
     }
 }
+fn assignment_plugin_id(assignment: &Value, id: i64, index: usize) -> Result<String> {
+    if let Some(explicit) = assignment["document"]["method"]["plugin_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+    {
+        if !valid_id(explicit) {
+            return Err("Identificador de plugin del encargo inválido".into());
+        }
+        return Ok(explicit.to_owned());
+    }
+    Ok(match assignment_instance(assignment)? {
+        Some(instance) => format!("assignment_{instance}_{index}"),
+        None => format!("assignment_{id}_{index}"),
+    })
+}
 fn assignment_instance(assignment: &Value) -> Result<Option<&str>> {
     let Some(value) = assignment.get("instance_id") else {
         return Ok(None);
@@ -936,3 +949,21 @@ pub(crate) fn valid_id(value: &str) -> bool {
 
 #[cfg(test)]
 mod integration_tests;
+
+#[cfg(test)]
+mod identity_tests {
+    use super::*;
+    #[test]
+    fn assignment_plugin_identity_does_not_collapse_same_site_instances() {
+        let first =
+            json!({"instance_id":"923e84e506399cc918834b56935d29c8","document":{"method":null}});
+        let second =
+            json!({"instance_id":"ecdfcb49d626e5343d8aa4dccf3e8e23","document":{"method":null}});
+        assert_ne!(
+            assignment_plugin_id(&first, 1, 0).unwrap(),
+            assignment_plugin_id(&second, 2, 0).unwrap()
+        );
+        let linked = json!({"instance_id":"ecdfcb49d626e5343d8aa4dccf3e8e23","document":{"method":{"plugin_id":"shared"}}});
+        assert_eq!(assignment_plugin_id(&linked, 2, 0).unwrap(), "shared");
+    }
+}

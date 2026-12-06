@@ -16,6 +16,23 @@ pub use tools::{
     contextual_tools, scoped_contextual_tools, tool_output, tools, validate as validate_arguments,
 };
 
+/// Transportes de consulta implementados por Gennie, sin pasos de escritura del plugin.
+pub fn is_controlled_read_transport(transport: Option<&str>) -> bool {
+    matches!(
+        transport,
+        Some(
+            "http"
+                | "page"
+                | "observe"
+                | "gmail_inbox"
+                | "gmail_print"
+                | "gmail_importance"
+                | "linkedin_conversations"
+                | "linkedin_notifications"
+        )
+    )
+}
+
 #[derive(Debug)]
 pub struct BusyError;
 impl std::fmt::Display for BusyError {
@@ -385,12 +402,52 @@ impl Controller {
             .request_with_context(&delete, &context)
             .and_then(decode_response)
         {
-            Ok(value) => Ok(value),
+            Ok(value) => {
+                if value["status"] == "deleted" {
+                    self.attempt_store()?.close_deleted_unconfirmed(plugin_id)?;
+                    self.execution_changed();
+                }
+                Ok(value)
+            }
             Err(error) => {
                 guard.take();
                 Err(error)
             }
         }
+    }
+    /// Recupera solo marcas de eliminación ya confirmadas, sin atribuir efectos anteriores.
+    pub fn recover_deleted_web_attempts(&self, plugin_id: &str) -> Result<usize> {
+        let request = json!({"method":"plugins","action":"get","plugin_id":plugin_id});
+        let first = self.call(request.clone())?;
+        if first["status"] != "plugin_not_found" || first["revision"].as_i64().unwrap_or(0) < 1 {
+            return Ok(0);
+        }
+        let guard = self
+            .inner
+            .session
+            .try_lock()
+            .map_err(|_| Box::new(BusyError) as Box<dyn std::error::Error + Send + Sync>)?;
+        if self.inner.active_scoped.load(Ordering::Acquire) != 0 {
+            return Err(Box::new(BusyError));
+        }
+        let _execution = self
+            .inner
+            .web_execution_gate
+            .try_lock()
+            .map_err(|_| Box::new(BusyError) as Box<dyn std::error::Error + Send + Sync>)?;
+        let session = guard.as_ref().ok_or("Falta navegador")?;
+        let current = decode_response(session.request_with_context(
+            &request,
+            &gennie_mcp::CallContext::default().with_shutdown(self.inner.stopping.clone()),
+        )?)?;
+        if current["status"] != "plugin_not_found" || current["revision"] != first["revision"] {
+            return Ok(0);
+        }
+        let count = self.attempt_store()?.close_deleted_unconfirmed(plugin_id)?;
+        if count > 0 {
+            self.execution_changed();
+        }
+        Ok(count)
     }
     fn call_inner(&self, mut request: Value, context: gennie_mcp::CallContext) -> Result<Value> {
         let context = context.with_shutdown(self.inner.stopping.clone());

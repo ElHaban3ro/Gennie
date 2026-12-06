@@ -280,6 +280,10 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
         return Ok(());
     }
     let settings = controller.permitted()?;
+    controller
+        .0
+        .browser
+        .recover_deleted_web_attempts(&job.plugin_id)?;
     controller.0.store.report(job.id,"Estoy explorando la web y preparando funciones reutilizables; conservaré la versión publicada hasta verificar el candidato.")?;
     controller.notify();
     let page = controller
@@ -351,6 +355,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
     let mut session: Option<BuilderSession> = None;
     let mut idle_turns = IdleTurns::default();
     let mut busy_reported = false;
+    let mut publication_feedback = Value::Null;
     loop {
         let current = controller.0.store.get(job.id)?;
         if current.state != "running" || controller.0.stopping.load(Ordering::Acquire) {
@@ -440,7 +445,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
             .browser
             .web_attempts(&current.plugin_id, None)
             .ok();
-        let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. La ejecución periódica futura es independiente y su ausencia no bloquea por sí sola el plugin; no declares verificadas funciones que aún falten.","instruction":instruction,"stop_review":review}).to_string();
+        let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. La ejecución periódica futura es independiente y su ausencia no bloquea por sí sola el plugin; no declares verificadas funciones que aún falten.","publication_feedback":publication_feedback.take(),"instruction":instruction,"stop_review":review}).to_string();
         let mut steering_disabled = !messages.is_empty();
         let mut feedback = |event| -> Result<Option<String>> {
             use gennie_llm::builder::FeedbackEvent;
@@ -561,6 +566,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
                 controller.transition(job.id,"interrupted","El plugin cambió durante la construcción. Conservé el candidato sin sobrescribir la nueva revisión.")?;
                 break;
             }
+            publication_feedback = json!({"status":result["status"],"instruction":"La promoción fue rechazada y el trabajo continúa. Consulta el candidato y el diario, corrige la causa indicada y verifica las funciones pendientes antes de volver a informar ready. No repitas operaciones inciertas."});
         }
     }
     if let Some(session) = session.as_mut() {
@@ -575,6 +581,35 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
     drop(session);
     server.stop()?;
     Ok(())
+}
+
+fn candidate_readiness(candidate: &Value) -> Value {
+    let plugin = &candidate["plugin"];
+    let Some(functions) = plugin["manifest"]["functions"].as_array() else {
+        return json!({"status":"candidate_not_found","instruction":"Guarda y verifica el candidato antes de solicitar la publicación."});
+    };
+    let unverified: Vec<_> = functions
+        .iter()
+        .filter(|function| {
+            plugin["verified"][function["name"].as_str().unwrap_or("")]["revision"]
+                != plugin["revision"]
+        })
+        .map(|function| function["name"].clone())
+        .collect();
+    let legacy: Vec<_> = functions
+        .iter()
+        .filter(|function| function["transport"] == "program")
+        .map(|function| function["name"].clone())
+        .collect();
+    let status = if !legacy.is_empty() {
+        "migration_required"
+    } else if !unverified.is_empty() {
+        "verification_required"
+    } else {
+        "ready_for_promotion"
+    };
+    json!({"status":status,"candidate_revision":plugin["revision"],"unverified_functions":unverified,
+        "legacy_functions":legacy,"instruction":"Usa el contrato técnico actual de las herramientas. Migra las funciones program a transportes controlados. Verifica las funciones indicadas dentro de la autorización; ready_for_promotion solo acredita las verificaciones, la cobertura del objetivo debe comprobarse por separado."})
 }
 fn pause_for_web_review(controller: &Controller, job: &Job) -> Result<bool> {
     let attempts = controller.0.browser.web_attempts(&job.plugin_id, None)?;
@@ -609,7 +644,8 @@ fn pause_for_web_review(controller: &Controller, job: &Job) -> Result<bool> {
     controller.transition(job.id, "waiting_user", &summary)?;
     Ok(true)
 }
-fn reconcile_reviewed_builds(controller: &Controller) -> Result<bool> {
+
+pub(super) fn reconcile_reviewed_builds(controller: &Controller) -> Result<bool> {
     let mut changed = false;
     for job in controller.0.store.list()?.into_iter().filter(|job| {
         job.state == "waiting_user"
@@ -617,12 +653,65 @@ fn reconcile_reviewed_builds(controller: &Controller) -> Result<bool> {
                 .summary
                 .starts_with("Una prueba web quedó sin resultado confirmado.")
     }) {
+        let _ = recover_controlled_read_timeout(controller, &job);
         changed |= controller.0.store.resume_after_web_review(job.id)?;
     }
     if changed {
         controller.notify();
     }
     Ok(changed)
+}
+fn recoverable_read_timeout(job: &Job, attempt: &Value, candidate: &Value) -> bool {
+    if attempt["state"] != "uncertain"
+        || attempt["operation"] != "verify"
+        || attempt["reason"] != "reported_failure"
+        || attempt["failure_code"] != "timeout"
+        || attempt["failure_phase"] != "read"
+        || attempt["active"] == true
+        || attempt["candidate_id"] != format!("job_{}", job.id)
+        || candidate["plugin"]["revision"] != attempt["source_revision"]
+        || candidate["plugin"]["manifest"]["id"] != job.plugin_id
+        || candidate["plugin"]["manifest"]["origin"] != job.origin
+    {
+        return false;
+    }
+    candidate["plugin"]["manifest"]["functions"]
+        .as_array()
+        .is_some_and(|functions| {
+            functions.iter().any(|f| {
+                f["name"] == attempt["tool"]
+                    && matches!(f["transport"].as_str(), Some("page" | "http"))
+            })
+        })
+}
+fn recover_controlled_read_timeout(controller: &Controller, job: &Job) -> Result<Vec<i64>> {
+    let pending = controller.0.browser.web_attempts(&job.plugin_id, None)?;
+    let Some(rows) = pending["attempts"].as_array() else {
+        return Ok(Vec::new());
+    };
+    let mut closed = Vec::new();
+    for attempt in rows {
+        if attempt["failure_code"] != "timeout"
+            || attempt["failure_phase"] != "read"
+            || attempt["candidate_id"] != format!("job_{}", job.id)
+        {
+            continue;
+        }
+        let candidate=controller.0.browser.call(json!({"method":"candidate","action":"get","candidate_id":format!("job_{}",job.id),"plugin_id":job.plugin_id}))?;
+        if !recoverable_read_timeout(job, attempt, &candidate) {
+            continue;
+        }
+        let id = attempt["id"].as_i64().ok_or("Falta intento web")?;
+        controller.0.browser.close_unconfirmed_web(
+            &job.plugin_id,
+            id,
+            attempt["source_revision"]
+                .as_i64()
+                .ok_or("Falta revisión web")?,
+        )?;
+        closed.push(id);
+    }
+    Ok(closed)
 }
 fn prior_candidate(
     job: &Job,
@@ -801,8 +890,14 @@ fn scoped_tools(
             "Ejecuta y verifica una función del candidato (action verify/run). Solo verify satisfactorio deja evidencia. Usa plugin_id y revisión del candidato. runtime.read y runtime.action son funciones inyectadas en code, no herramientas MCP separadas. runtime.read ejecuta su bloque una sola vez y no garantiza que carezca de efectos. En Gmail conserva el estado de lectura: abrir conversaciones puede marcarlas como leídas; usa una vía de solo lectura comprobada y, si no está disponible, informa la limitación sin ejecutar esa navegación. authentication_required necesita acceso humano; no lo confundas con 403 o fallo de transporte."
         });
         if name == "plugin_candidate" {
+            if job.origin == "https://www.linkedin.com" {
+                definition["description"] = json!(format!(
+                    "{} Para el detalle de una conversación de LinkedIn ya abierta, usa observe con la ruta e identidad observadas y el selector comprobado del panel de mensajes. La receta page con /messaging/thread/{{id}}/ y main agotó el tiempo al abrir una pestaña nueva. Si el intento figura como unknown, la lectura sobre una pestaña abierta evita repetir esa navegación. Describe el alcance comprobado: lectura de hilos abiertos. Ni el listado ni el detalle verifican el envío de respuestas.",
+                    definition["description"].as_str().unwrap_or_default()
+                ));
+            }
             definition["description"] = json!(format!(
-                "{} Para recorridos fijos usa sequence con steps declarados: navigate primero y luego click, fill, press o scroll; completed cuenta pasos pero no demuestra el efecto. No sustituye bucles o lecturas dinámicas.",
+                "{} Para recorridos fijos usa sequence con steps declarados: navigate primero y luego click, fill, press, scroll, move o expect_text. expect_text exige un elemento único con el texto del argumento indicado; comprueba así el destinatario antes de escribir. Para confirmar un envío de texto usa postcondition con selector del mensaje propio confirmado, argument del contenido y empty_selector del editor: exige una coincidencia adicional respecto a antes de escribir y editor vacío. Usa selectores que distingan la identidad y el estado confirmado, no borradores ni texto anterior. completed sin confirmed solo cuenta pasos.",
                 definition["description"].as_str().unwrap_or_default()
             ));
             definition["description"] = json!(format!(
@@ -838,7 +933,16 @@ fn scoped_tools(
             let saving = name == "plugin_candidate" && args["action"] == "save";
             let mut response=controller.0.browser.automate_with_context(args,context.clone())?;
             if response["review_required"] == true {
-                response["instruction"] = json!("El resultado anterior sigue incierto y la función afectada permanece bloqueada. Investiga primero las capacidades independientes mediante observaciones controladas; no repitas la operación ni uses navegación, clics o consultas para sortear el bloqueo. Si después de agotar las alternativas aún necesitas una decisión humana, informa un bloqueo con la evidencia disponible.");
+                let id=response["web_attempt_id"].as_i64();
+                let recovered=recover_controlled_read_timeout(&controller,&job).unwrap_or_default();
+                if id.is_some_and(|id| recovered.contains(&id)) {
+                    response["review_required"]=json!(false);
+                    response["attempt"]["state"]=json!("completed");
+                    response["attempt"]["resolution"]=json!("unknown");
+                    response["instruction"]=json!("La consulta agotó el tiempo y su resultado queda desconocido. El bloqueo histórico quedó cerrado. Diagnostica y corrige la lectura mediante los transportes controlados antes de verificarla otra vez; esta prueba no acredita contenido ni éxito.");
+                } else {
+                    response["instruction"] = json!("El resultado anterior sigue incierto y la función afectada permanece bloqueada. Investiga primero las capacidades independientes mediante observaciones controladas; no repitas la operación ni uses navegación, clics o consultas para sortear el bloqueo. Si después de agotar las alternativas aún necesitas una decisión humana, informa un bloqueo con la evidencia disponible.");
+                }
             }
             if saving && response["status"] == "saved" {
                 strategy.lock().map_err(|_| "Estrategia de construcción inválida")?.candidate_changed();
@@ -905,6 +1009,9 @@ _context.check()?;
                     if controller.0.browser.web_attempts(&job.plugin_id,None)?["total"].as_i64().unwrap_or(0)>0 {
                         return Ok(json!({"status":"pending_effect","instruction":"El resultado anterior sigue incierto. No se puede publicar todavía; continúa investigando alternativas independientes o presenta un bloqueo con evidencia."}));
                     }
+                    let candidate=controller.0.browser.call(json!({"method":"candidate","action":"get","plugin_id":job.plugin_id,"candidate_id":format!("job_{}",job.id)}))?;
+                    let readiness=candidate_readiness(&candidate);
+                    if readiness["status"]!="ready_for_promotion" {return Ok(readiness);}
                     ready.store(true,Ordering::Release);controller.0.store.report(job.id,"El constructor terminó el candidato; comprobaré las verificaciones antes de publicarlo.")?;controller.notify();}
                 Some("progress")=>{controller.0.store.report(job.id,message)?;controller.notify();}
                 Some("blocked" | "waiting_user")=>{
@@ -974,7 +1081,7 @@ _context.check()?;
                         Err(_) => Some("tool_error"),
                         Ok(value) => match value["status"].as_str() {
                             Some("authentication_required") => Some("authentication_required"),
-                            Some("invalid_arguments" | "input_required" | "access_denied" | "site_changed" | "error") => Some("reported_failure"),
+                            Some("invalid_arguments" | "input_required" | "access_denied" | "site_changed" | "error" | "timeout" | "execution_failed" | "observation_failed") => Some("reported_failure"),
                             _ => None,
                         },
                     };
@@ -1090,6 +1197,33 @@ fn gate(controller: &Controller, job: &Job, calls: &AtomicU64) -> Result<()> {
 #[cfg(test)]
 mod retry_tests {
     use super::*;
+    #[test]
+    fn readiness_reports_missing_proofs_and_legacy_functions_before_publication() {
+        let mut candidate = json!({"plugin":{"revision":3,"manifest":{"functions":[
+            {"name":"list","transport":"page"},{"name":"reply","transport":"sequence"}]},
+            "verified":{"list":{"revision":2},"reply":{"revision":3}}}});
+        let missing = candidate_readiness(&candidate);
+        assert_eq!(missing["status"], "verification_required");
+        assert_eq!(missing["unverified_functions"], json!(["list"]));
+        candidate["plugin"]["verified"]["list"]["revision"] = json!(3);
+        assert_eq!(
+            candidate_readiness(&candidate)["status"],
+            "ready_for_promotion"
+        );
+        candidate["plugin"]["manifest"]["functions"][1]["transport"] = json!("program");
+        assert_eq!(
+            candidate_readiness(&candidate)["legacy_functions"],
+            json!(["reply"])
+        );
+        assert_eq!(
+            candidate_readiness(&candidate)["status"],
+            "migration_required"
+        );
+        assert_eq!(
+            candidate_readiness(&Value::Null)["status"],
+            "candidate_not_found"
+        );
+    }
     #[test]
     fn repeated_identical_failures_stop_but_alternatives_reset_the_counter() {
         let mut tracker = RepeatedFailures::default();
@@ -1366,6 +1500,70 @@ mod retry_tests {
         store.claim().unwrap();
         assert!(store.begin_attempt(job.id).unwrap());
         (store, request, job)
+    }
+    #[test]
+    fn query_timeout_recovery_requires_exact_candidate_and_a_controlled_query() {
+        let (_, _, mut job) = running_build();
+        job.origin = "https://example.com".into();
+        let attempt = json!({"state":"uncertain","operation":"verify","reason":"reported_failure","failure_code":"timeout","failure_phase":"read","active":false,"candidate_id":format!("job_{}",job.id),"source_revision":3,"tool":"inbox"});
+        let candidate = json!({"plugin":{"revision":3,"manifest":{"id":job.plugin_id,"origin":job.origin,"functions":[{"name":"inbox","transport":"page","path":"/messages/{id}","parameters":{"id":"string"},"query":{"filter":"unread"}}]}}});
+        assert!(recoverable_read_timeout(&job, &attempt, &candidate));
+        for (field, value) in [
+            ("reason", json!("transport_error")),
+            ("operation", json!("run")),
+            ("failure_phase", json!("action")),
+            ("failure_code", json!("program_error")),
+            ("candidate_id", json!("job_99")),
+            ("source_revision", json!(2)),
+            ("active", json!(true)),
+        ] {
+            let mut changed = attempt.clone();
+            changed[field] = value;
+            assert!(
+                !recoverable_read_timeout(&job, &changed, &candidate),
+                "{field}"
+            );
+        }
+        for transport in ["sequence", "program", "gmail_archive"] {
+            let mut changed = candidate.clone();
+            changed["plugin"]["manifest"]["functions"][0]["transport"] = json!(transport);
+            assert!(
+                !recoverable_read_timeout(&job, &attempt, &changed),
+                "{transport}"
+            );
+        }
+        let mut http = candidate.clone();
+        http["plugin"]["manifest"]["functions"][0]["transport"] = json!("http");
+        assert!(recoverable_read_timeout(&job, &attempt, &http));
+        http["plugin"]["manifest"]["origin"] = json!("https://other.example.com");
+        assert!(!recoverable_read_timeout(&job, &attempt, &http));
+    }
+    #[test]
+    fn job_list_can_scope_same_site_to_exact_plugin() {
+        let (store, mut request, job) = running_build();
+        request.plugin_id = "another".into();
+        request.request_key = "another".into();
+        store.create(&request, 7, 0).unwrap();
+        let root = std::env::temp_dir().join("gennie-job-filter-test");
+        let browser = gennie_browser::BrowserModule::new(root.clone());
+        let module = PluginsModule::new(
+            store.0.clone(),
+            browser.controller(),
+            Arc::new(TestJournal),
+            crate::AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
+            root.join("helper"),
+            root,
+        );
+        let controller = module.controller();
+        controller.0.enabled.store(true, Ordering::Release);
+        let tools = crate::tools::tools(controller);
+        let list = tools
+            .iter()
+            .find(|tool| tool.definition["name"] == "plugin_build_jobs")
+            .unwrap();
+        let result = (list.call)(json!({"action":"list","plugin_id":"mail"})).unwrap();
+        assert_eq!(result["jobs"].as_array().unwrap().len(), 1);
+        assert_eq!(result["jobs"][0]["id"], job.id);
     }
     #[test]
     fn uncertain_attempt_allows_independent_findings_but_blocks_actions_and_ready() {

@@ -350,6 +350,14 @@ pub(crate) fn from_notification(
                         outcome = ToolOutcome::Failed;
                         detail = Some(failure_category(item, Some(status)));
                     }
+                    Some(code @ ("timeout" | "observation_failed"))
+                        if result["review_required"] == false
+                            && result["attempt"]["observation_only"] == true
+                            && result["attempt"]["state"] == "completed" =>
+                    {
+                        outcome = ToolOutcome::Failed;
+                        detail = Some(code.to_owned());
+                    }
                     Some(
                         code @ ("result_uncertain" | "timeout" | "browser_closed"
                         | "response_too_large"),

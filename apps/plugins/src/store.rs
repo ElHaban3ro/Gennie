@@ -37,7 +37,7 @@ impl Store {
     pub fn resume_after_web_review(&self, id: i64) -> Result<bool> {
         self.0.with_connection(|c| {
             let tx = c.transaction()?;
-            let message = "La revisión quedó registrada. Continuaré con las operaciones permitidas, sin repetir efectos inciertos.";
+            let message = "El intento quedó registrado sin repetirse. Continuaré con las operaciones permitidas.";
             let changed = tx.execute("UPDATE plugin_build_jobs AS j SET state='queued',summary=?2,retry_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE j.id=?1 AND j.state='waiting_user' AND j.summary LIKE 'Una prueba web quedó sin resultado confirmado.%' AND NOT EXISTS(SELECT 1 FROM plugin_builder_messages m WHERE m.job_id=j.id AND m.state='uncertain') AND NOT EXISTS(SELECT 1 FROM browser_web_attempts a WHERE a.plugin_id=j.plugin_id AND a.state IN ('running','uncertain')) AND EXISTS(SELECT 1 FROM browser_web_attempts a WHERE a.plugin_id=j.plugin_id AND (a.reviewed_at>=j.updated_at OR a.closed_unconfirmed_at>=j.updated_at))", params![id,message])?;
             if changed == 1 {
                 tx.execute("INSERT INTO plugin_build_events(job_id,message,source_state,kind) VALUES(?1,?2,'queued','status')",params![id,message])?;

@@ -10,6 +10,40 @@ fn database() -> Database {
 }
 
 #[test]
+fn builder_migration_removes_obsolete_execution_contract_and_preserves_custom_text() {
+    let module = LlmModule::default();
+    let db = Database::memory().unwrap();
+    db.migrate(module.name(), &module.migrations()[..12])
+        .unwrap();
+    let mut helper = load(&db, Role::Helper).unwrap();
+    helper
+        .instructions
+        .push_str("\n\nPreferencia propia conservada.");
+    let saved = save(&db, &helper).unwrap();
+    db.migrate(module.name(), module.migrations()).unwrap();
+    let migrated = load(&db, Role::Helper).unwrap();
+    assert!(
+        !migrated
+            .instructions
+            .contains("Para cualquier lógica de lectura o escritura usa transport=program")
+    );
+    assert!(
+        !migrated
+            .instructions
+            .contains("reintenta hasta tres veces solo timeouts")
+    );
+    assert!(migrated.instructions.contains("postcondition"));
+    assert!(
+        migrated
+            .instructions
+            .ends_with("Preferencia propia conservada.")
+    );
+    assert_eq!(migrated.personality, saved.personality);
+    db.migrate(module.name(), module.migrations()).unwrap();
+    assert_eq!(load(&db, Role::Helper).unwrap(), migrated);
+}
+
+#[test]
 fn discovery_migration_preserves_existing_prompt_and_respects_length_limit() {
     let module = LlmModule::default();
     for full in [false, true] {
@@ -30,7 +64,8 @@ fn discovery_migration_preserves_existing_prompt_and_respects_length_limit() {
         })
         .unwrap();
         let helper = load(&db, Role::Helper).unwrap();
-        db.migrate(module.name(), module.migrations()).unwrap();
+        db.migrate(module.name(), &module.migrations()[..12])
+            .unwrap();
         let bot = load(&db, Role::Bot).unwrap();
         if full {
             assert_eq!(bot.instructions, original);
@@ -44,7 +79,8 @@ fn discovery_migration_preserves_existing_prompt_and_respects_length_limit() {
             assert!(bot.instructions.contains("browser_plugins"));
         }
         assert_eq!(load(&db, Role::Helper).unwrap(), helper);
-        db.migrate(module.name(), module.migrations()).unwrap();
+        db.migrate(module.name(), &module.migrations()[..12])
+            .unwrap();
         assert_eq!(load(&db, Role::Bot).unwrap(), bot);
     }
 }

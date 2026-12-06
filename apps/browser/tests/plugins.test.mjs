@@ -6,6 +6,58 @@ import path from 'node:path';
 import { createWebPlugins, validateWebPlugin } from '../src/plugins.mjs';
 
 const manifest = () => ({ id: 'mail', name: 'Correo de prueba', origin: 'https://example.com', login_url: 'https://example.com/login', login_urls: ['https://example.com/login'], functions: [{ name: 'list', description: 'Consulta de prueba', parameters: { after: 'string' }, transport: 'http', path: '/api/messages', query: { after: '{after}' }, result_type: 'array', result_pointer: '/messages', fields: { id: '/id', subject: '/subject' } }] });
+test('secuencia comprueba destinatario y exige un mensaje nuevo y editor vacío', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'gennie-sequence-confirm-'));
+  t.after(() => rm(directory, {recursive:true, force:true}));
+  let clicks = 0, confirmed = false, recipientMatches = true;
+  const events = [];
+  const page = {
+    url: () => 'https://example.com/',
+    goto: async () => events.push('navigate'),
+    locator: selector => ({
+      evaluateAll: async (read, text) => read([{textContent:text}], text),
+      fill: async () => events.push('fill'),
+      click: async () => { clicks++; },
+    }),
+    waitForFunction: async (_check, spec) => {
+      events.push(spec.before === undefined ? 'recipient' : 'postcondition');
+      if ((spec.before === undefined && !recipientMatches) || (spec.before !== undefined && !confirmed)) {
+        const error = new Error('PRIVATE_MESSAGE'); error.name = 'TimeoutError'; throw error;
+      }
+      if (spec.before !== undefined) assert.equal(spec.before, 1);
+    },
+    close: async () => {},
+  };
+  const plugins = createWebPlugins({directory, getContext: () => ({newPage:async () => page}),
+    interactionDelay:{choose:() => 0, wait:async () => {}}});
+  const fn = {name:'reply', description:'Prueba', parameters:{recipient:'string', message:'string'},
+    transport:'sequence', path:'/', result_type:'object',
+    steps:[{action:'navigate'},{action:'expect_text',selector:'#recipient',argument:'recipient'},
+      {action:'fill',selector:'#editor',argument:'message'},{action:'click',selector:'#send'}],
+    postcondition:{selector:'.outgoing',argument:'message',empty_selector:'#editor'}};
+  await plugins.dispatch({action:'save',manifest:{id:'fixture',name:'Prueba',origin:'https://example.com',functions:[fn]},expected_revision:0});
+  const request = {action:'verify',plugin_id:'fixture',function_name:'reply',expected_revision:1,
+    arguments:{recipient:'Persona de prueba',message:'Texto repetido'},program_allowed:true};
+  const failed = await plugins.dispatch(request);
+  assert.equal(failed.status, 'result_uncertain');
+  assert.equal(failed.diagnostic.phase, 'verify');
+  assert.equal(failed.diagnostic.code, 'postcondition_failed');
+  assert.equal(clicks, 1);
+  assert.ok(!JSON.stringify(failed).includes('PRIVATE_MESSAGE'));
+  assert.equal((await plugins.dispatch({action:'get',plugin_id:'fixture'})).plugin.verified.reply, undefined);
+  confirmed = true;
+  const result = await plugins.dispatch(request);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.data.confirmed, true);
+  assert.deepEqual(events.slice(-4), ['navigate','recipient','fill','postcondition']);
+  assert.equal(clicks, 2);
+  recipientMatches = false;
+  assert.equal((await plugins.dispatch(request)).status, 'result_uncertain');
+  assert.equal(clicks, 2);
+  const invalid = structuredClone(fn);
+  invalid.postcondition.argument = 'absent';
+  assert.throws(() => validateWebPlugin({id:'bad',name:'Prueba',origin:'https://example.com',functions:[invalid]}), {code:'invalid_plugin'});
+});
 test('fallo antes de la primera interacción se distingue del fallo tras comenzar', async t => {
   const directory=await mkdtemp(path.join(tmpdir(),'gennie-before-action-'));t.after(()=>rm(directory,{recursive:true,force:true}));
   let failBefore=true;const page={route:async()=>{},goto:async()=>{throw new Error('private');},close:async()=>{}};
@@ -29,6 +81,29 @@ test('timeout de extracción identifica la fase sin exponer detalles privados', 
   await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Prueba',origin:'https://example.com',functions:[{name:'read',description:'Prueba',parameters:{},transport:'page',path:'/',selector:'main',ready_selector:'[role="textbox"]',result_type:'string'}]}});
   const result=await plugins.dispatch({action:'verify',plugin_id:'fixture',function_name:'read',expected_revision:1,arguments:{}});
   assert.equal(result.status,'timeout');assert.equal(result.diagnostic.code,'timeout');assert.equal(result.diagnostic.phase,'read');assert.equal(result.diagnostic.stage,'ready');assert.ok(!JSON.stringify(result).includes('PRIVATE_SELECTOR'));
+});
+test('observa el detalle de LinkedIn abierto con el identificador canónico', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'gennie-linkedin-detail-'));
+  t.after(() => rm(directory, {recursive:true, force:true}));
+  const reads = [];
+  const page = url => ({
+    url: () => url,
+    locator: () => ({allTextContents: async () => { reads.push(url); return ['Mensaje de prueba']; }}),
+  });
+  const prefix = 'https://www.linkedin.com/messaging/thread/';
+  const open = prefix + '2-fixture=/';
+  const pages = [page(prefix + '2-other=/'), page(open + '?other=1'), page(open)];
+  const plugins = createWebPlugins({directory, getContext: () => ({pages: () => pages})});
+  const fn = {name:'detail', description:'Prueba', parameters:{id:'string'}, transport:'observe',
+    path:'/messaging/thread/{id}/', selector:'main', result_type:'string'};
+  await plugins.dispatch({action:'save', expected_revision:0, manifest:{
+    id:'fixture', name:'Prueba', origin:'https://www.linkedin.com', functions:[fn],
+  }});
+  const verify = id => plugins.dispatch({action:'verify', plugin_id:'fixture',
+    function_name:'detail', expected_revision:1, arguments:{id}});
+  assert.equal((await verify('2-fixture=')).data, 'Mensaje de prueba');
+  assert.equal((await verify('2-missing=')).status, 'page_not_available');
+  assert.deepEqual(reads, [open]);
 });
 test('lectura controlada de conversaciones de LinkedIn usa navegación mediada', async t => {
   const directory=await mkdtemp(path.join(tmpdir(),'gennie-linkedin-controlled-'));t.after(()=>rm(directory,{recursive:true,force:true}));

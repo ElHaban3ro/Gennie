@@ -421,6 +421,10 @@ impl AppModule for LlmModule {
                 version: 12,
                 sql: include_str!("../migrations/0012_discover_known_sources.sql"),
             },
+            Migration {
+                version: 13,
+                sql: include_str!("../migrations/0013_builder_execution_contract.sql"),
+            },
         ]
     }
     fn start(&self, state: &AppState) -> Result<()> {

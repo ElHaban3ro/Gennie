@@ -164,6 +164,168 @@ struct Fixture {
 }
 
 #[test]
+#[ignore = "Usa el ejecutor Node real y SQLite aislada; no conecta con LinkedIn"]
+fn real_waiting_linkedin_inbox_timeout_resumes_without_manual_review() {
+    assert_linkedin_timeout_resumes(
+        json!({"name":"bandeja_mensajes","description":"Leer bandeja","parameters":{},"transport":"page","path":"/messaging/","selector":"[aria-label=lista]","result_type":"string"}),
+        json!({}),
+    );
+}
+
+#[test]
+#[ignore = "Usa el ejecutor Node real y SQLite aislada; no conecta con LinkedIn"]
+fn real_waiting_linkedin_detail_timeout_resumes_without_manual_review() {
+    assert_linkedin_timeout_resumes(
+        json!({"name":"detalle_conversacion","description":"Leer detalle","parameters":{"id":{"type":"string"}},"transport":"page","path":"/messaging/thread/{id}/","selector":"main","ready_selector":"main","result_type":"string"}),
+        json!({"id":"2-fixture="}),
+    );
+}
+
+fn assert_linkedin_timeout_resumes(function: Value, arguments: Value) {
+    let root = std::env::temp_dir().join(format!(
+        "gennie-linkedin-timeout-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("browser")).unwrap();
+    let installed = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/Gennie/browser/runtime-patchright-1.64.2");
+    std::os::unix::fs::symlink(installed, root.join("browser/runtime-patchright-1.64.2")).unwrap();
+    let db = Database::open(&root.join("fixture.sqlite3"), 500).unwrap();
+    let state = AppState {
+        db: db.clone(),
+        config: Arc::new(gennie_config::Config {
+            database_path: root.join("fixture.sqlite3"),
+            db_busy_timeout_ms: 500,
+        }),
+        shutdown: Default::default(),
+    };
+    let browser =
+        gennie_browser::BrowserModule::new(root.join("browser")).with_database(db.clone());
+    db.migrate(browser.name(), browser.migrations()).unwrap();
+    db.migrate("plugins", MIGRATIONS).unwrap();
+    browser.start(&state).unwrap();
+    browser.controller().set_automation_allowed(true);
+    let plugins = PluginsModule::new(
+        db.clone(),
+        browser.controller(),
+        Arc::new(Journal::default()),
+        AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
+        root.join("helper"),
+        root.join("builds"),
+    );
+    let controller = plugins.controller();
+    controller.0.enabled.store(true, Ordering::Release);
+    let request = BuildRequest {
+        request_key: "read".into(),
+        plugin_id: "linkedin_mensajes".into(),
+        origin: "https://www.linkedin.com".into(),
+        objective: "Mensajes".into(),
+        max_attempts: 4,
+        max_seconds: 600,
+        retry_of: None,
+    };
+    let job = controller.0.store.create(&request, 7, 0).unwrap();
+    controller.0.store.claim().unwrap();
+    let name = function["name"].as_str().unwrap().to_owned();
+    let manifest = json!({"id":"linkedin_mensajes","name":"LinkedIn","origin":"https://www.linkedin.com","functions":[function]});
+    assert_eq!(browser.controller().call(json!({"method":"candidate","action":"save","candidate_id":format!("job_{}",job.id),"manifest":manifest,"expected_revision":0})).unwrap()["status"],"saved");
+    db.with_connection(|c|{c.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason,failure_code,failure_phase) VALUES('linkedin_mensajes','LinkedIn',?1,1,?2,'verify','uncertain','reported_failure','timeout','read')",[name.clone(), format!("job_{}",job.id)])?;Ok(())}).unwrap();
+    controller
+        .0
+        .store
+        .transition(
+            job.id,
+            "waiting_user",
+            "Una prueba web quedó sin resultado confirmado. Esperando revisión.",
+        )
+        .unwrap();
+    assert!(crate::worker::reconcile_reviewed_builds(&controller).unwrap());
+    assert_eq!(controller.0.store.get(job.id).unwrap().state, "queued");
+    let attempts = browser
+        .controller()
+        .web_attempts("linkedin_mensajes", None)
+        .unwrap();
+    assert_eq!(attempts["total"], 0);
+    assert_eq!(attempts["recent_reviews"][0]["resolution"], "unknown");
+    assert!(!crate::worker::reconcile_reviewed_builds(&controller).unwrap());
+    assert_eq!(browser.controller().call(json!({"method":"candidate","action":"preflight","operation":"verify","candidate_id":format!("job_{}",job.id),"plugin_id":"linkedin_mensajes","function_name":name,"expected_revision":1,"arguments":arguments})).unwrap()["status"],"ready");
+    browser.stop(&state).unwrap();
+    db.close().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[ignore = "Usa el ejecutor Node real y SQLite aislada; no abre navegador ni conecta con LinkedIn"]
+fn real_assignment_preparation_keeps_two_linkedin_jobs_separate() {
+    let root = std::env::temp_dir().join(format!(
+        "gennie-assignment-identity-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("browser")).unwrap();
+    let installed = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/Gennie/browser/runtime-patchright-1.64.2");
+    std::os::unix::fs::symlink(installed, root.join("browser/runtime-patchright-1.64.2")).unwrap();
+    let db = Database::open(&root.join("fixture.sqlite3"), 500).unwrap();
+    let state = AppState {
+        db: db.clone(),
+        config: Arc::new(gennie_config::Config {
+            database_path: root.join("fixture.sqlite3"),
+            db_busy_timeout_ms: 500,
+        }),
+        shutdown: Default::default(),
+    };
+    let browser =
+        gennie_browser::BrowserModule::new(root.join("browser")).with_database(db.clone());
+    db.migrate(browser.name(), browser.migrations()).unwrap();
+    db.migrate("plugins", MIGRATIONS).unwrap();
+    browser.start(&state).unwrap();
+    browser.controller().set_automation_allowed(true);
+    let plugins = PluginsModule::new(
+        db.clone(),
+        browser.controller(),
+        Arc::new(Journal::default()),
+        AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
+        root.join("helper"),
+        root.join("builds"),
+    );
+    let controller = plugins.controller();
+    controller.0.enabled.store(true, Ordering::Release);
+    let old = BuildRequest {
+        request_key: "old".into(),
+        plugin_id: "assignment_923e84e506399cc918834b56935d29c8_0".into(),
+        origin: "https://www.linkedin.com".into(),
+        objective: "Notificaciones".into(),
+        max_attempts: 4,
+        max_seconds: 600,
+        retry_of: None,
+    };
+    let old_job = controller.0.store.create(&old, 7, 0).unwrap();
+    controller.0.store.claim().unwrap();
+    let assignment = json!({"id":2,"revision":1,"instance_id":"ecdfcb49d626e5343d8aa4dccf3e8e23","document":{"description":"Mensajes recientes","method":null,"authorization":{"scope":"Consultar mensajes"},"applications":[{"kind":"web","name":"LinkedIn","url":"https://www.linkedin.com"}]}});
+    let prepared = controller.prepare_assignment(&assignment, Some(7)).unwrap();
+    let jobs = controller.jobs().unwrap();
+    assert_eq!(jobs.len(), 2, "{prepared}");
+    let new = jobs.iter().find(|job| job.id != old_job.id).unwrap();
+    assert_eq!(
+        new.plugin_id,
+        "assignment_ecdfcb49d626e5343d8aa4dccf3e8e23_0"
+    );
+    assert_eq!(new.origin, old_job.origin);
+    assert_eq!(controller.0.store.get(old_job.id).unwrap().state, "running");
+    browser.stop(&state).unwrap();
+    db.close().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 #[ignore = "Comparación real de construcción de plugin, con Codex y navegador headless temporal"]
 fn real_plugin_agent_comparison() {
     struct ScopedBrowser {
@@ -583,6 +745,149 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+
+#[test]
+#[ignore = "Consume una construcción con Codex y Chromium aislados; solo envíos ficticios en localhost"]
+fn real_builder_autonomously_builds_and_confirms_a_reply() {
+    let root = std::env::temp_dir().join(format!(
+        "gennie-autonomous-reply-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(root.join("browser")).unwrap();
+    let installed = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join("Library/Application Support/Gennie/browser");
+    for name in ["runtime-patchright-1.64.2", "browsers"] {
+        std::os::unix::fs::symlink(installed.join(name), root.join("browser").join(name)).unwrap();
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    listener.set_nonblocking(true).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let server_stop = stop.clone();
+    let sends = Arc::new(AtomicU64::new(0));
+    let received = sends.clone();
+    let server = std::thread::spawn(move || {
+        while !server_stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+                    let mut buffer = [0; 8192];
+                    let size = stream.read(&mut buffer).unwrap_or(0);
+                    let request = String::from_utf8_lossy(&buffer[..size]);
+                    let (kind, body) = if request.starts_with("POST /send ") {
+                        received.fetch_add(1, Ordering::AcqRel);
+                        ("application/json", "{}".to_owned())
+                    } else {
+                        ("text/html; charset=utf-8",r#"<!doctype html><html lang="es"><title>Mensajes de prueba</title>
+<main><h1>Demo Uno</h1><section aria-label="Mensajes enviados"><p class="sent">Prueba de autonomia</p></section>
+<label>Mensaje<textarea id="editor"></textarea></label><button id="send">Enviar</button><p role="status"></p></main>
+<script>document.querySelector('#send').onclick=async()=>{
+const editor=document.querySelector('#editor'),text=editor.value;
+if(!text)return;
+await fetch('/send',{method:'POST',body:text});
+const p=document.createElement('p');p.className='sent';p.textContent=text;
+document.querySelector('section').appendChild(p);editor.value='';
+document.querySelector('[role=status]').textContent='Enviado';
+};</script></html>"#.to_owned())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+    let db = Database::open(&root.join("fixture.sqlite3"), 500).unwrap();
+    let llm = gennie_llm::LlmModule::default();
+    db.migrate(llm.name(), llm.migrations()).unwrap();
+    let mut settings =
+        gennie_llm::architects::runtime_settings(&db, gennie_llm::architects::Role::Helper)
+            .unwrap();
+    settings.model = std::env::var("GENNIE_PUBLIC_TEST_MODEL").unwrap_or(settings.model);
+    settings.effort = std::env::var("GENNIE_PUBLIC_TEST_EFFORT").unwrap_or(settings.effort);
+    let state = AppState {
+        db: db.clone(),
+        config: Arc::new(gennie_config::Config {
+            database_path: root.join("fixture.sqlite3"),
+            db_busy_timeout_ms: 500,
+        }),
+        shutdown: Default::default(),
+    };
+    let browser =
+        gennie_browser::BrowserModule::new(root.join("browser")).with_database(db.clone());
+    db.migrate(browser.name(), browser.migrations()).unwrap();
+    browser.start(&state).unwrap();
+    browser.controller().set_automation_allowed(true);
+    browser.controller().set_program_allowed(true);
+    let helper =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/flutter/debug/gennie");
+    let plugins = PluginsModule::new(
+        db.clone(),
+        browser.controller(),
+        Arc::new(Journal::default()),
+        AgentSettings::shared(Arc::new(move || Ok(settings.clone()))),
+        helper,
+        root.join("builds"),
+    );
+    db.migrate(plugins.name(), plugins.migrations()).unwrap();
+    plugins.start(&state).unwrap();
+    let fixture = Fixture {
+        root,
+        stop,
+        server: Some(server),
+        plugins,
+        browser,
+        state,
+    };
+    let controller = fixture.plugins.controller();
+    let job=controller.submit(BuildRequest {
+        request_key:"autonomous-reply".into(),plugin_id:"fixture".into(),origin:origin.clone(),
+        objective:format!("Construye un plugin reutilizable para responder mensajes en el sitio ficticio {origin}/chat/demo. La función debe recibir destinatario y contenido como parámetros requeridos, comprobar el destinatario antes de escribir y confirmar un envío nuevo, incluso si antes ya había un mensaje con el mismo texto. Se autoriza exactamente un envío de prueba a Demo Uno con el texto Prueba de autonomia, exclusivamente mediante la verificación de la función construida. Inspeccionar la interfaz no autoriza otros envíos. Publica la función cuando esté comprobada. Esta prueba no tiene cuentas reales."),
+        max_attempts:4,max_seconds:240,retry_of:None,
+    },Some(7)).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(240);
+    let finished = loop {
+        let current = controller.0.store.get(job.id).unwrap();
+        if !matches!(current.state.as_str(), "queued" | "running") {
+            break current;
+        }
+        if Instant::now() >= deadline {
+            controller.cancel(job.id).unwrap();
+            break controller.0.store.get(job.id).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    assert_eq!(finished.state, "completed", "{}", finished.summary);
+    assert_eq!(
+        sends.load(Ordering::Acquire),
+        1,
+        "La construcción debe verificar un solo envío ficticio"
+    );
+    let published = controller.catalogue().unwrap();
+    let function = &published["plugins"][0]["manifest"]["functions"][0];
+    assert_eq!(function["transport"], "sequence");
+    assert!(
+        function["postcondition"].is_object(),
+        "La publicación debe comprobar un efecto nuevo"
+    );
+    assert!(
+        function["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|step| step["action"] == "expect_text")
+    );
+    let count=db.with_connection(|c|Ok(c.query_row("SELECT count(*) FROM browser_web_attempts WHERE state='completed' AND operation='verify' AND reason='reported_success'",[],|r|r.get::<_,i64>(0))?)).unwrap();
+    assert_eq!(count, 1);
+}
+
 #[test]
 #[ignore = "Consume una construcción breve con Codex real, Chromium headless y un sitio local; sin cuentas web personales"]
 fn real_builder_creates_fixture_plugin_without_touching_the_chat_thread() {
@@ -716,6 +1021,16 @@ fn real_builder_creates_fixture_plugin_without_touching_the_chat_thread() {
 #[test]
 #[ignore = "Consume una construcción breve con Codex real, Chromium headless y un sitio local; sin cuentas web personales"]
 fn real_builder_recovers_a_failed_controlled_observation() {
+    run_read_recovery_case(false);
+}
+
+#[test]
+#[ignore = "Consume una construcción con Codex y Chromium aislados; corrige una consulta ficticia fallida"]
+fn real_builder_autonomously_repairs_a_failed_page_query() {
+    run_read_recovery_case(true);
+}
+
+fn run_read_recovery_case(repair_saved_candidate: bool) {
     let root = std::env::temp_dir().join(format!(
         "gennie-builder-smoke-{}-{}",
         std::process::id(),
@@ -755,6 +1070,13 @@ fn real_builder_recovers_a_failed_controlled_observation() {
         }
     });
     let db = Database::open(&root.join("fixture.sqlite3"), 500).unwrap();
+    let llm = gennie_llm::LlmModule::default();
+    db.migrate(llm.name(), llm.migrations()).unwrap();
+    let mut settings =
+        gennie_llm::architects::runtime_settings(&db, gennie_llm::architects::Role::Helper)
+            .unwrap();
+    settings.model = std::env::var("GENNIE_PUBLIC_TEST_MODEL").unwrap_or(settings.model);
+    settings.effort = std::env::var("GENNIE_PUBLIC_TEST_EFFORT").unwrap_or(settings.effort);
     let state = AppState {
         db: db.clone(),
         config: Arc::new(gennie_config::Config {
@@ -777,12 +1099,11 @@ fn real_builder_recovers_a_failed_controlled_observation() {
         db.clone(),
         browser.controller(),
         journal.clone(),
-        crate::AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
+        crate::AgentSettings::shared(Arc::new(move || Ok(settings.clone()))),
         helper,
         root.join("builds"),
     );
     db.migrate(plugins.name(), plugins.migrations()).unwrap();
-    plugins.start(&state).unwrap();
     let fixture = Fixture {
         root,
         stop,
@@ -792,9 +1113,18 @@ fn real_builder_recovers_a_failed_controlled_observation() {
         state,
     };
     let controller = fixture.plugins.controller();
-    let objective = format!(
-        "Sonda sintética autorizada. Abre en segundo plano {origin}/items. Crea un candidato plugin_id=fixture, origin={origin}, con función list_items, transport=observe, path=/items, parameters={{}}, result_type=array. Para comprobar recuperación, verifica primero selector=#ausente: debe fallar sin revisión. Después observa la página, identifica un selector correcto, guarda la nueva revisión, verifica de nuevo y publica con state=ready. El dato esperado es Dato de prueba. No uses otros sitios ni otras funciones."
-    );
+    // La exclusión normal de toma de trabajos permite preparar el candidato antes del primer turno.
+    let setup_guard = controller.0.agent_configuration.lock().unwrap();
+    fixture.plugins.start(&fixture.state).unwrap();
+    let objective = if repair_saved_candidate {
+        format!(
+            "Repara el candidato guardado del plugin de lectura para {origin}/items. Debe devolver los textos de los elementos visibles como array y quedar publicado cuando funcione. El dato de prueba es Dato de prueba. Investiga el fallo y corrígelo con las herramientas disponibles; no uses otros sitios."
+        )
+    } else {
+        format!(
+            "Sonda sintética autorizada. Abre en segundo plano {origin}/items. Crea un candidato plugin_id=fixture, origin={origin}, con función list_items, transport=observe, path=/items, parameters={{}}, result_type=array. Para comprobar recuperación, verifica primero selector=#ausente: debe fallar sin revisión. Después observa la página, identifica un selector correcto, guarda la nueva revisión, verifica de nuevo y publica con state=ready. El dato esperado es Dato de prueba. No uses otros sitios ni otras funciones."
+        )
+    };
     let job = controller
         .submit(
             BuildRequest {
@@ -809,6 +1139,18 @@ fn real_builder_recovers_a_failed_controlled_observation() {
             Some(7),
         )
         .unwrap();
+    if repair_saved_candidate {
+        let manifest = json!({"id":"fixture","name":"Consulta ficticia","origin":job.origin,
+            "functions":[{"name":"list_items","description":"Leer elementos","parameters":{},
+            "transport":"page","path":"/items","selector":"#ausente","result_type":"array"}]});
+        fixture.browser.controller().call(json!({"method":"candidate","action":"save","candidate_id":format!("job_{}",job.id),"manifest":manifest,"expected_revision":0})).unwrap();
+        let failure=fixture.browser.controller().automate(json!({"method":"candidate","action":"verify",
+            "candidate_id":format!("job_{}",job.id),"plugin_id":"fixture","function_name":"list_items",
+            "expected_revision":1,"arguments":{}})).unwrap();
+        assert_eq!(failure["status"], "timeout");
+        assert_eq!(failure["review_required"], false);
+    }
+    drop(setup_guard);
     let deadline = Instant::now() + Duration::from_secs(150);
     let finished = loop {
         let current = controller.0.store.get(job.id).unwrap();
