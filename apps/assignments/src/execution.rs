@@ -144,11 +144,43 @@ struct Inner {
     runner_active: bool,
     wake: mpsc::SyncSender<()>,
 }
+/// Reserva exclusiva del ejecutor, adquirida antes de iniciar servicios que comparten la base.
+pub struct ExecutionLock {
+    _file: std::fs::File,
+}
+impl ExecutionLock {
+    pub fn acquire(path: &std::path::Path) -> Result<Self> {
+        use std::{fs::TryLockError, os::unix::fs::OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|error| {
+                format!(
+                    "No se pudo abrir el bloqueo de ejecuciones ({}): {error}",
+                    path.display()
+                )
+            })?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => Err(format!(
+                "Otra instancia controla las ejecuciones de esta base ({}). Cierra la otra instancia de Gennie y vuelve a abrirlo.",
+                path.display()
+            ).into()),
+            Err(TryLockError::Error(error)) => Err(format!(
+                "No se pudo adquirir el bloqueo de ejecuciones ({}): {error}", path.display()
+            ).into()),
+        }
+    }
+}
+
 pub struct Runner {
     controller: Controller,
     handle: Option<JoinHandle<()>>,
-    // El lock del archivo permanece retenido durante toda la vida del runner.
-    _lock: std::fs::File,
+    _lock: ExecutionLock,
 }
 impl Runner {
     pub fn start(
@@ -156,16 +188,14 @@ impl Runner {
         runtime: Arc<dyn Runtime>,
         lock_path: &std::path::Path,
     ) -> Result<Self> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let lock = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .mode(0o600)
-            .open(lock_path)?;
-        lock.try_lock()
-            .map_err(|_| "Otra instancia controla las ejecuciones de esta base")?;
+        Self::start_locked(store, runtime, ExecutionLock::acquire(lock_path)?)
+    }
+
+    pub fn start_locked(
+        store: Store,
+        runtime: Arc<dyn Runtime>,
+        lock: ExecutionLock,
+    ) -> Result<Self> {
         let (wake, signal) = mpsc::sync_channel(1);
         let execution_available = runtime.execution_available();
         let controller = Controller(Arc::new(Inner {
