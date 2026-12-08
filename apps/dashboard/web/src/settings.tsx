@@ -164,7 +164,6 @@ export function Settings({ snapshot, busy, onAction }: {
             if (bot && await onAction({ action: "set_telegram_access", user: decision.account.id, access: decision.access, bot })) setDecision(null)
           }}>{decision.access === "approved" ? <Check /> : <ShieldX />}{decision.access === "approved" ? "Aprobar" : "Bloquear"}</Button>
         </DialogFooter>
-        {snapshot.error && <p role="alert" className="text-destructive">{snapshot.error}</p>}
       </DialogContent>}
     </Dialog>
   </div>

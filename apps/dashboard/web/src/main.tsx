@@ -4,8 +4,8 @@ import "./index.css"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import {
-  ArrowRight, ArrowUpRight, Boxes, ChevronRight, CircleAlert, ClipboardList, Command as CommandIcon,
-  Ellipsis, Eye, Globe2, Inbox, LayoutDashboard, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, Users,
+  ArrowRight, ArrowUpRight, Boxes, Check, ChevronRight, CircleAlert, ClipboardList, Command as CommandIcon,
+  Ellipsis, Eye, Globe2, Inbox, LayoutDashboard, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, Users, X,
 } from "lucide-react"
 import { Tooltip } from "radix-ui"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -37,12 +37,13 @@ type Page = keyof typeof pages
 const navigation = Object.keys(pages) as Page[]
 const mac = /Mac/.test(navigator.platform)
 
+type Notification = { kind: "error" | "success"; message: string }
+const notificationDuration = 8_000
+
 function App() {
   const [page, setPage] = useState<Page>("overview")
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
-  const [loadError, setLoadError] = useState("")
-  const [operationError, setOperationError] = useState("")
-  const [notice, setNotice] = useState("")
+  const [notification, setNotification] = useState<Notification | null>(null)
   const [pendingAction, setPendingAction] = useState<DashboardAction["action"] | null>(null)
   const busy = pendingAction !== null
   const openingBrowser = pendingAction === "open_browser"
@@ -56,7 +57,22 @@ function App() {
   const search = useRef<HTMLButtonElement>(null)
   const acting = useRef(false)
   const actionRevision = useRef(0)
+  const lastSnapshotError = useRef<string | null>(null)
+  const lastPollFailure = useRef("")
+  const lastOperationFailure = useRef("")
 
+  const receiveSnapshot = useCallback((latest: Snapshot, operation?: { confirmation?: string }) => {
+    setSnapshot(latest)
+    const incomingError = latest.error
+    if (incomingError && (operation || (incomingError !== lastSnapshotError.current && incomingError !== lastOperationFailure.current))) {
+      setNotification({ kind: "error", message: incomingError })
+    } else if (!incomingError && operation?.confirmation) {
+      setNotification({ kind: "success", message: operation.confirmation })
+    }
+    lastSnapshotError.current = incomingError
+    lastOperationFailure.current = ""
+    lastPollFailure.current = ""
+  }, [])
   useEffect(() => {
     let mounted = true
     let timer: number | undefined
@@ -66,18 +82,28 @@ function App() {
         if (acting.current) return
         const latest = await request<Snapshot>({ action: "snapshot" })
         if (mounted && watched === actionRevision.current) {
-          setSnapshot(latest)
-          setLoadError("")
+          receiveSnapshot(latest)
         }
       } catch (error) {
-        if (mounted && watched === actionRevision.current) setLoadError((error as Error).message)
+        if (mounted && watched === actionRevision.current) {
+          const message = (error as Error).message
+          if (message !== lastPollFailure.current) setNotification({ kind: "error", message })
+          lastPollFailure.current = message
+        }
       } finally {
         if (mounted) timer = window.setTimeout(poll, 550)
       }
     }
     void poll()
     return () => { mounted = false; window.clearTimeout(timer) }
-  }, [])
+  }, [receiveSnapshot])
+  useEffect(() => {
+    if (!notification) return
+    const timer = window.setTimeout(() => {
+      setNotification(current => current === notification ? null : current)
+    }, notificationDuration)
+    return () => window.clearTimeout(timer)
+  }, [notification])
   useEffect(() => {
     document.documentElement.dataset.reducedMotion = String(!!snapshot?.reduced_motion)
   }, [snapshot?.reduced_motion])
@@ -92,22 +118,23 @@ function App() {
     acting.current = true
     actionRevision.current += 1
     setPendingAction(command.action)
-    setOperationError("")
-    setNotice("")
     try {
       const updated = await request<Snapshot>(command)
-      setSnapshot(updated)
-      if (command.action === "set_telegram_access") setNotice("Acceso actualizado")
-      if (["delete_chat", "delete_all_chats", "delete_assignment", "save_assignment", "save_general", "set_telegram_profile"].includes(command.action) && updated.confirmation) setNotice(updated.confirmation)
+      let confirmation = updated.confirmation ?? undefined
+      if (command.action === "set_telegram_access") confirmation = "Acceso actualizado"
+      else if (!["delete_chat", "delete_all_chats", "delete_assignment", "save_assignment", "save_general", "set_telegram_profile"].includes(command.action)) confirmation = undefined
+      receiveSnapshot(updated, { confirmation })
       return updated
     } catch (error) {
-      setOperationError((error as Error).message)
+      const message = (error as Error).message
+      lastOperationFailure.current = message
+      setNotification({ kind: "error", message })
       return null
     } finally {
       acting.current = false
       setPendingAction(null)
     }
-  }, [])
+  }, [receiveSnapshot])
   const openChat = (id: string) => {
     navigate("chats")
     void action({ action: "select_chat", id })
@@ -172,7 +199,6 @@ function App() {
   const connect = () => void action({ action: "connect" })
   const title = pages[page].title
   const chatEnabled = snapshot?.chat_available === true
-  const warning = operationError || loadError || snapshot?.error
   const selectedAssignment = snapshot?.assignments.find(item => item.id === detail) ?? null
   const query = assignmentSearch.trim().toLocaleLowerCase()
   const filtered = (snapshot?.assignments ?? []).filter(item =>
@@ -236,12 +262,7 @@ function App() {
             <h1 className="text-[27px] leading-tight font-semibold tracking-[-0.035em]">{title}</h1>
             {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-md border bg-white px-2 py-1">{snapshot.timezone}</span>}
           </div>
-          {warning && <Alert variant="destructive" className="mb-4 bg-white">
-            <CircleAlert /><AlertTitle>{!snapshot ? "Gennie no está disponible" : "Aviso de Gennie"}</AlertTitle>
-            <AlertDescription className="break-words">{warning}</AlertDescription>
-          </Alert>}
-          {notice && <Alert className="mb-4 bg-white"><AlertTitle className="line-clamp-none break-words">{notice}</AlertTitle></Alert>}
-          {!snapshot && !loadError && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
+          {!snapshot && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
           {snapshot && <>
             {page === "overview" && <Overview assignmentActions={assignmentActions} conversationActions={conversationActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
               onAssignments={() => navigate("assignments")} onChats={() => navigate("chats")} onSettings={() => navigate("settings")}
@@ -302,6 +323,17 @@ function App() {
         </div>
       </main>
     </div>
+    {notification && <Alert role={notification.kind === "error" ? "alert" : "status"}
+      variant={notification.kind === "error" ? "destructive" : "default"}
+      className="pointer-events-none fixed top-16 right-3 z-[60] w-[calc(100%-1.5rem)] max-w-sm pr-12 shadow-lg sm:right-6">
+      {notification.kind === "error" ? <CircleAlert aria-hidden /> : <Check aria-hidden />}
+      {notification.kind === "error" ? <>
+        <AlertTitle>Aviso de Gennie</AlertTitle>
+        <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">{notification.message}</AlertDescription>
+      </> : <AlertTitle className="line-clamp-none [overflow-wrap:anywhere]">{notification.message}</AlertTitle>}
+      <Button type="button" variant="ghost" size="icon-sm" className="pointer-events-auto absolute top-2 right-2"
+        aria-label="Cerrar aviso" onClick={() => setNotification(null)}><X /></Button>
+    </Alert>}
     <CommandDialog open={palette} onOpenChange={open => { setPalette(open); if (!open) requestAnimationFrame(() => search.current?.focus()) }}
       title="Buscar en Gennie" description="Abre una sección, conversación o encargo." showCloseButton={false}>
       <CommandInput placeholder="Buscar en Gennie…" aria-label="Buscar en Gennie" />
