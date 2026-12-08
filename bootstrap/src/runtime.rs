@@ -670,12 +670,14 @@ impl Backend {
             Ok(records)
         }));
 
+        let desktop_tools = Arc::new(gennie_tools::ToolsModule::default());
         let mut modules = registry::build(
             presence,
             transcription.clone(),
             llm.clone(),
             tts.clone(),
             browser_module,
+            desktop_tools.clone(),
         );
         modules.push(plugins_module);
         let guide_db = state.db.clone();
@@ -808,6 +810,18 @@ impl Backend {
             }
             let mut tools = gennie_mcp::Registry::default();
             let attachment_observations = crate::attachments::Observations::default();
+            if active.contains("tools")
+                && active.contains("llm")
+                && let Some(tool) = desktop_tools.screen_tool()
+            {
+                tools.register([crate::attachments::scope_desktop_capture(
+                    tool,
+                    state.db.clone(),
+                    llm.invocation_context(),
+                    telegram_control.clone(),
+                    attachment_observations.clone(),
+                )])?;
+            }
             if active.contains("telegram") && active.contains("llm") {
                 tools.register(crate::attachments::tools(
                     telegram_control.clone(),

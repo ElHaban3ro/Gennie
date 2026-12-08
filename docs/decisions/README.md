@@ -8,6 +8,7 @@ Estado actual: interfaz de terminal Rust; ver [arquitectura](../architecture/ove
 - [Plugins web D-027](web-plugins.md): recetas HTTP/DOM verificadas, sesión bajo demanda y plan del constructor aislado.
 - [Plugins MCP D-028](mcp-plugins.md): conexiones, catálogo/permisos, gestión visual y diario de revisión de llamadas sin inferencia; comprobación nativa pendiente.
 
+- [Captura del escritorio por MCP](desktop-capture.md): captura de un monitor o región desde el host local y entrega con el cauce de adjuntos de Telegram.
 - [Navegador persistente D-026](browser.md): perfil exclusivo, apertura desde chat, herramientas compatibles con Playwright mediante Patchright y preparación del runtime local.
 
 - [Encargos y MCP modular D-025](assignments.md): registro de planes y políticas contextuales de seguimiento, preparación/aviso separados y transporte local compartido.

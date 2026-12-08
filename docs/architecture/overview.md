@@ -4,11 +4,12 @@ Gennie ejecuta la interfaz de terminal y el backend local en Rust. El coordinado
 
 ```text
 apps/tui → API Rust (bootstrap/src/api.rs) → runtime.rs
-bootstrap → assignments, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, transcription, tts
+bootstrap → assignments, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, tools, transcription, tts
 browser → core, db, mcp
 plugins → browser, core, db, employees, llm, mcp
 proactivity → core
 telegram → core, db, mcp
+tools → core, mcp
 assignments → core, db, mcp
 llm → configs, core, db, employees, mcp
 live → configs, core, llm, transcription, tts

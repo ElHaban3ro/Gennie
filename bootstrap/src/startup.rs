@@ -152,6 +152,7 @@ mod tests {
             Arc::new(gennie_llm::LlmModule::default()),
             Arc::new(gennie_tts::TtsModule::default()),
             Arc::new(gennie_browser::BrowserModule::default()),
+            Arc::new(gennie_tools::ToolsModule::default()),
         );
         assert!(register(&state.db, &modules).unwrap().contains("presence"));
         state
@@ -191,6 +192,7 @@ mod tests {
             Arc::new(gennie_llm::LlmModule::default()),
             Arc::new(gennie_tts::TtsModule::default()),
             Arc::new(gennie_browser::BrowserModule::default()),
+            Arc::new(gennie_tools::ToolsModule::default()),
         );
         assert!(!register(&state.db, &modules).unwrap().contains("llm"));
     }

@@ -380,6 +380,7 @@ impl Fixture {
                 "plugins",
                 "proactivity",
                 "telegram",
+                "tools",
             ] {
                 tx.execute(
                     "INSERT INTO modules(name,active) VALUES(?1,?2)",

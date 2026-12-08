@@ -771,6 +771,7 @@ dependencies = [
  "gennie-presence",
  "gennie-proactivity",
  "gennie-telegram",
+ "gennie-tools",
  "gennie-transcription",
  "gennie-tts",
  "serde",
@@ -925,6 +926,16 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "gennie-tools"
+version = "0.1.0"
+dependencies = [
+ "gennie-core",
+ "gennie-mcp",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

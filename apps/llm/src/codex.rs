@@ -1761,11 +1761,11 @@ fn session_capabilities(settings: &Settings, tool_names: &[String]) -> Value {
             "configuration":"servidores y permisos explícitos del usuario en Plugins; consulta el catálogo",
             "independent_of_assignments":true
         },
-        "computer_control": {"permission_enabled":local_control,"system_permission_verified":false},
+        "computer_control": {"permission_enabled":local_control,"system_permission_verified":false,"desktop_capture_available":local_control && tool_names.iter().any(|name| name == "screen_capture")},
         "commands": {"permission_enabled":settings.run_commands,"network_enabled":false}
     })
 }
-const TELEGRAM_ATTACHMENT_INSTRUCTIONS: &str = "Cuando el usuario te pida pasarle, mostrarle o mandarle una captura o un archivo en este chat de Telegram, entrega el archivo real. Para una captura web, toma la imagen con browser_screenshot y pasa su artifact.path a chat_attach_file, con kind=photo. Si ya tienes el archivo solicitado, adjúntalo con su ruta real. Una ruta local o un enlace Markdown no entrega el archivo. Consulta chat_attachment_delivery por el id del adjunto; solo confirma la entrega tras recibir sent y message_id. Si sigue pendiente, falló o es incierta, di cuál es el estado. Envía únicamente los adjuntos expresamente solicitados.";
+const TELEGRAM_ATTACHMENT_INSTRUCTIONS: &str = "Cuando el usuario te pida pasarle, mostrarle o mandarle una captura o un archivo en este chat de Telegram, entrega el archivo real. Para una captura web usa browser_screenshot. Para una captura del escritorio usa screen_capture si está disponible. Pasa el artifact.path real a chat_attach_file; deja que detecte el formato según el archivo. Si ya tienes el archivo solicitado, adjúntalo con su ruta real. Una ruta local o un enlace Markdown no entrega el archivo. Consulta chat_attachment_delivery por el id del adjunto; solo confirma la entrega tras recibir sent y message_id. Si sigue pendiente, falló o es incierta, di cuál es el estado. Envía únicamente los adjuntos expresamente solicitados.";
 const ORCA_SKILLS_CONFIG: &str = concat!(
     "skills.config=[",
     r#"{name="computer-use",enabled=false},"#,
@@ -1786,6 +1786,7 @@ fn instructions(settings: &Settings, tool_names: &[String]) -> String {
     let mut text = settings.agent_instructions();
     text.push_str("\n\nCapacidades de esta sesión, derivadas de las herramientas registradas y los permisos vigentes; no son una autorización general para actuar:\n");
     text.push_str(&session_capabilities(settings, tool_names).to_string());
+    text.push_str("\nPara una captura del escritorio pedida por el usuario, usa screen_capture si aparece como disponible en las capacidades actuales. Si falta o falla, informa de la causa conocida. No uses comandos ni herramientas de conversaciones anteriores como sustituto. Si es una captura de una página de Gennie Web, usa browser_screenshot.");
     if !settings.local_actions {
         text.push_str(
             " No controles la interfaz de otras aplicaciones, tampoco mediante comandos.",

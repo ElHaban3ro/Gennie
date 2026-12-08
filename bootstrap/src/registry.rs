@@ -11,6 +11,7 @@ pub fn build(
     llm: Arc<gennie_llm::LlmModule>,
     tts: Arc<gennie_tts::TtsModule>,
     browser: Arc<gennie_browser::BrowserModule>,
+    tools: Arc<gennie_tools::ToolsModule>,
 ) -> Vec<Arc<dyn AppModule>> {
     vec![
         Arc::new(gennie_configs::ConfigsModule),
@@ -22,6 +23,7 @@ pub fn build(
         Arc::new(gennie_employees::EmployeesModule),
         Arc::new(gennie_assignments::AssignmentsModule),
         browser,
+        tools,
     ]
 }
 
