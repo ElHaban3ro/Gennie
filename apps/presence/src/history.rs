@@ -28,10 +28,17 @@ pub struct UserTurn {
 }
 /// Fuente local para una herramienta del turno activo; no sigue la selección de lectura.
 pub fn user_turn_for_thread(db: &Database, thread: &str) -> Result<UserTurn> {
-    db.with_connection(|c|Ok(c.query_row("SELECT h.id,c.id,c.delivery_epoch,substr(h.text,1,4000),length(h.text)>4000,h.created_at FROM presence_history h JOIN presence_conversations c ON c.id=h.conversation_id JOIN presence_current_conversation a ON a.conversation_id=c.id WHERE c.provider='codex' AND c.provider_thread_id=?1 AND c.deleted=0 AND h.speaker='user' ORDER BY h.id DESC LIMIT 1",[thread],|r|Ok(UserTurn{message_id:r.get(0)?,conversation_id:r.get(1)?,epoch:r.get(2)?,text:r.get(3)?,truncated:r.get(4)?,created_at:r.get(5)?}))?))
+    db.with_connection(|c|Ok(c.query_row("SELECT h.id,c.id,c.delivery_epoch,substr(h.text,1,4000),length(h.text)>4000,h.created_at FROM presence_history h JOIN presence_conversations c ON c.id=h.conversation_id WHERE (EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=c.id) OR EXISTS(SELECT 1 FROM presence_channel_conversations r WHERE r.conversation_id=c.id)) AND c.provider='codex' AND c.provider_thread_id=?1 AND c.deleted=0 AND h.speaker='user' ORDER BY h.id DESC LIMIT 1",[thread],|r|Ok(UserTurn{message_id:r.get(0)?,conversation_id:r.get(1)?,epoch:r.get(2)?,text:r.get(3)?,truncated:r.get(4)?,created_at:r.get(5)?}))?))
 }
 
 impl gennie_llm::ConversationJournal for Journal {
+    fn channel_thread(&self, key: &str) -> Result<Option<String>> {
+        crate::channels::thread(&self.db, key)
+    }
+    fn activate_channel(&self, c: &SqliteConnection, key: &str, thread: &str) -> Result<()> {
+        crate::channels::activate(c, key, thread)
+    }
+
     fn delegation_origin(
         &self,
         conversation: i64,
@@ -117,6 +124,20 @@ impl gennie_llm::ConversationJournal for Journal {
         if crate::tool_evidence::append_interrupted_response(
             &self.db, provider, thread, turn, item, text, reason,
         )? {
+            self.committed();
+        }
+        Ok(())
+    }
+    fn finish_turn_with_result(
+        &self,
+        provider: &str,
+        thread: &str,
+        turn: &str,
+        completed: bool,
+    ) -> Result<()> {
+        self.finish_turn(provider, thread, turn)?;
+        if completed {
+            crate::channels::complete_turn(&self.db, provider, thread, turn)?;
             self.committed();
         }
         Ok(())

@@ -1,0 +1,66 @@
+//! Hilos de otros canales: comparten diario y herramientas, sin cambiar el chat local activo.
+use gennie_core::Result;
+use gennie_db::{Database, SqliteConnection, params};
+
+fn validate(key: &str) -> Result<()> {
+    if key.is_empty() || key.len() > 200 || key.chars().any(char::is_control) {
+        return Err("Origen de canal inválido".into());
+    }
+    Ok(())
+}
+pub(crate) fn thread(db: &Database, key: &str) -> Result<Option<String>> {
+    validate(key)?;
+    db.with_connection(|c| {
+        let mut q=c.prepare("SELECT c.provider_thread_id FROM presence_channel_conversations r JOIN presence_conversations c ON c.id=r.conversation_id WHERE r.channel_key=?1 AND c.deleted=0")?;
+        Ok(q.query_map([key],|r|r.get(0))?.next().transpose()?)
+    })
+}
+pub(crate) fn activate(c: &SqliteConnection, key: &str, thread: &str) -> Result<()> {
+    validate(key)?;
+    c.execute("INSERT INTO presence_conversations(provider,provider_thread_id,title) VALUES('codex',?1,'Chat externo') ON CONFLICT(provider,provider_thread_id) DO NOTHING",[thread])?;
+    let id: i64=c.query_row("SELECT id FROM presence_conversations WHERE provider='codex' AND provider_thread_id=?1 AND deleted=0",[thread],|r|r.get(0))?;
+    c.execute("INSERT INTO presence_channel_conversations(channel_key,conversation_id) VALUES(?1,?2) ON CONFLICT(channel_key) DO NOTHING",params![key,id])?;
+    let bound: i64 = c.query_row(
+        "SELECT conversation_id FROM presence_channel_conversations WHERE channel_key=?1",
+        [key],
+        |r| r.get(0),
+    )?;
+    if bound != id {
+        return Err("El canal pertenece a otro hilo; no se sustituye su contexto".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Notice {
+    pub id: i64,
+    pub text: String,
+    pub is_response: bool,
+    pub created_at: String,
+}
+/// Mensajes completos confirmados de este canal, incluidos respuestas y avisos; no expone otros chats.
+pub fn notices(db: &Database, key: &str, after: i64) -> Result<Vec<Notice>> {
+    validate(key)?;
+    db.with_connection(|c| {
+        let mut q=c.prepare("SELECT h.id,h.text,(h.provider_turn_id IS NOT NULL),h.created_at FROM presence_channel_conversations r JOIN presence_conversations c ON c.id=r.conversation_id JOIN presence_history h ON h.conversation_id=c.id WHERE r.channel_key=?1 AND c.deleted=0 AND h.id>?2 AND h.speaker='assistant' AND h.interruption IS NULL AND (EXISTS(SELECT 1 FROM presence_turn_outputs o WHERE o.message_id=h.id) OR EXISTS(SELECT 1 FROM presence_execution_messages e WHERE e.message_id=h.id) OR EXISTS(SELECT 1 FROM presence_delegation_messages d WHERE d.message_id=h.id AND d.state IN ('completed','blocked','waiting_user','interrupted','cancelled'))) ORDER BY h.id LIMIT 32")?;
+        Ok(q.query_map(params![key,after],|r|Ok(Notice{id:r.get(0)?,text:r.get(1)?,is_response:r.get(2)?,created_at:r.get(3)?}))?.collect::<std::result::Result<Vec<_>,_>>()?)
+    })
+}
+
+pub(crate) fn complete_turn(db: &Database, provider: &str, thread: &str, turn: &str) -> Result<()> {
+    db.with_connection(|c| {
+        c.execute("INSERT INTO presence_turn_outputs(conversation_id,provider_turn_id,message_id) SELECT c.id,?3,max(h.id) FROM presence_conversations c JOIN presence_history h ON h.conversation_id=c.id WHERE c.provider=?1 AND c.provider_thread_id=?2 AND c.deleted=0 AND h.provider_turn_id=?3 AND h.speaker='assistant' AND h.interruption IS NULL GROUP BY c.id ON CONFLICT(conversation_id,provider_turn_id) DO NOTHING",params![provider,thread,turn])?;Ok(())
+    })
+}
+
+/// Origen externo de un hilo comprobado; no activa otra conversación.
+pub fn key_for_thread(db: &Database, thread: &str) -> Result<Option<String>> {
+    db.with_connection(|c| {
+        let mut q=c.prepare("SELECT r.channel_key FROM presence_channel_conversations r JOIN presence_conversations c ON c.id=r.conversation_id WHERE c.provider='codex' AND c.provider_thread_id=?1 AND c.deleted=0")?;
+        Ok(q.query_map([thread],|r|r.get::<_,String>(0))?.next().transpose()?)
+    })
+}
+
+#[cfg(test)]
+#[path = "channels_tests.rs"]
+mod tests;

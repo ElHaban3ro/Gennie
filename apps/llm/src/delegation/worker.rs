@@ -15,11 +15,22 @@ pub(crate) struct Worker {
     handle: Option<JoinHandle<()>>,
 }
 impl Worker {
+    #[cfg(test)]
     pub fn start(
         db: Database,
         journal: Option<Arc<dyn ConversationJournal>>,
         events: Sender<Event>,
         guide: Option<crate::notices::guidance::GuideFactory>,
+    ) -> Result<Self> {
+        Self::start_with_completion(db, journal, events, guide, None, None)
+    }
+    pub fn start_with_completion(
+        db: Database,
+        journal: Option<Arc<dyn ConversationJournal>>,
+        events: Sender<Event>,
+        guide: Option<crate::notices::guidance::GuideFactory>,
+        completion: Option<CompletionFactory>,
+        helper: Option<std::path::PathBuf>,
     ) -> Result<Self> {
         let (receiver, signal) = Receiver::new(db, journal);
         receiver.0.store.recover()?;
@@ -34,7 +45,19 @@ impl Worker {
             let mut recovering = false;
             while !thread_stopping.load(Ordering::Acquire) {
                 let recovery = if recovering { thread_receiver.0.store.recover().and_then(|()|crate::notices::Store(thread_receiver.0.store.0.clone()).recover()) } else { Ok(()) };
-                let result = recovery.and_then(|()| step(&thread_receiver, Some(&events), &|settings, prompt| {
+                let result = recovery.and_then(|()| step(&thread_receiver, Some(&events), &|settings, prompt, update| {
+                    if update.state==State::Completed
+                        && let Some(factory)=completion.as_ref()
+                        && let Some(plan)=factory(update,&thread_stopping)? {
+                        let helper=helper.as_ref().ok_or("Helper de continuación ausente")?;
+                        let mut server=gennie_mcp::Server::start(plan.registry,helper)?;
+                        let launch=server.launch();
+                        thread_receiver.0.store.record_completion_tools(update,&launch.tool_names)?;
+                        let prompt=serde_json::json!({"delegation":serde_json::from_str::<serde_json::Value>(prompt)?,"completion":plan.context}).to_string();
+                        let result=codex::Session::render_completion(thread_process.clone(),settings,launch,&prompt);
+                        server.stop()?;
+                        return result;
+                    }
                     codex::Session::render_delegation(thread_process.clone(), settings, prompt)
                 })).and_then(|processed| {
                     if processed { return Ok(true); }
@@ -95,7 +118,7 @@ impl Drop for Worker {
 fn step(
     receiver: &Receiver,
     events: Option<&Sender<Event>>,
-    render: &impl Fn(&Settings, &str) -> Result<String>,
+    render: &impl Fn(&Settings, &str, &Update) -> Result<String>,
 ) -> Result<bool> {
     let Some((update, ready)) = receiver.0.store.next()? else {
         return Ok(false);
@@ -127,7 +150,7 @@ fn step(
             .and_then(|prompt| {
                 receiver.0.store.reserve_render(&update, &bot)?;
                 let started = std::time::Instant::now();
-                let result = render(&bot.settings(), &prompt);
+                let result = render(&bot.settings(), &prompt, &update);
                 duration_ms =
                     Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
                 result
@@ -174,6 +197,16 @@ fn step(
 pub(super) fn test_step(
     receiver: &Receiver,
     render: &impl Fn(&Settings, &str) -> Result<String>,
+) -> Result<bool> {
+    step(receiver, None, &|settings, prompt, _| {
+        render(settings, prompt)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn test_step_with_update(
+    receiver: &Receiver,
+    render: &impl Fn(&Settings, &str, &Update) -> Result<String>,
 ) -> Result<bool> {
     step(receiver, None, render)
 }

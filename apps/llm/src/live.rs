@@ -78,6 +78,117 @@ impl Audio {
         Ok(())
     }
 }
+// El app-server puede delegar antes de publicar la transcripción final.
+#[derive(Default)]
+struct LiveTurns {
+    fresh_speech: bool,
+    bound: std::collections::HashSet<String>,
+    pending: std::collections::HashMap<String, PendingTurn>,
+}
+struct PendingTurn {
+    started: Instant,
+    tools: Vec<crate::ToolUse>,
+    finished: bool,
+}
+impl LiveTurns {
+    fn speech(
+        &mut self,
+        journal: &dyn ConversationJournal,
+        thread: &str,
+        attributed_turn: Option<&str>,
+    ) -> Result<()> {
+        self.pending
+            .retain(|_, turn| turn.started.elapsed() < Duration::from_secs(8));
+        let candidate = match attributed_turn {
+            Some(id) => self.pending.remove_entry(id),
+            None if self.pending.len() == 1 => {
+                let id = self
+                    .pending
+                    .keys()
+                    .next()
+                    .cloned()
+                    .expect("Un turno pendiente");
+                self.pending.remove_entry(&id)
+            }
+            None => None,
+        };
+        if let Some((id, pending)) = candidate {
+            journal.begin_turn("codex", thread, &id)?;
+            for tool in pending.tools {
+                journal.record_tool("codex", thread, &id, &tool)?;
+            }
+            if pending.finished {
+                journal.finish_turn("codex", thread, &id)?;
+            } else {
+                self.bound.insert(id);
+            }
+            self.fresh_speech = false;
+        } else {
+            // Si varias delegaciones compiten por una transcripción sin identidad,
+            // no asignar su evidencia a una solicitud por suposición.
+            self.fresh_speech = self.pending.is_empty() && attributed_turn.is_none();
+        }
+        Ok(())
+    }
+
+    fn event(
+        &mut self,
+        journal: &dyn ConversationJournal,
+        thread: &str,
+        event: &Value,
+    ) -> Result<()> {
+        match event["method"].as_str() {
+            Some("turn/started") => {
+                let Some(id) = event.pointer("/params/turn/id").and_then(Value::as_str) else {
+                    return Ok(());
+                };
+                if self.bound.contains(id) || self.pending.contains_key(id) {
+                    return Ok(());
+                }
+                self.pending
+                    .retain(|_, turn| turn.started.elapsed() < Duration::from_secs(8));
+                if self.fresh_speech && self.pending.is_empty() {
+                    journal.begin_turn("codex", thread, id)?;
+                    self.bound.insert(id.to_owned());
+                    self.fresh_speech = false;
+                } else if self.pending.len() < 16 {
+                    self.pending.insert(
+                        id.to_owned(),
+                        PendingTurn {
+                            started: Instant::now(),
+                            tools: Vec::new(),
+                            finished: false,
+                        },
+                    );
+                }
+            }
+            Some("turn/completed") => {
+                if let Some(id) = event.pointer("/params/turn/id").and_then(Value::as_str) {
+                    if self.bound.remove(id) {
+                        journal.finish_turn("codex", thread, id)?;
+                    } else if let Some(turn) = self.pending.get_mut(id) {
+                        turn.finished = true;
+                    }
+                }
+            }
+            _ => {
+                if let Some(id) = event.pointer("/params/turnId").and_then(Value::as_str)
+                    && let Some(tool) = crate::tool_use::from_notification(event, thread, id)?
+                {
+                    if self.bound.contains(id) {
+                        journal.record_tool("codex", thread, id, &tool)?;
+                    } else if let Some(turn) = self.pending.get_mut(id)
+                        && turn.tools.len() < 512
+                    {
+                        turn.tools.push(tool);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Session {
     pub(crate) fn live(
         &mut self,
@@ -121,22 +232,15 @@ impl Session {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         };
-        status("Conectando GPT Live…");
-        self.send(json!({"jsonrpc":"2.0","id":70,"method":"thread/realtime/start","params":{
-            "threadId":self.thread_id,"model":"gpt-live-1-codex","version":"v3","outputModality":"audio",
-            "transport":{"type":"webrtc","sdp":offer},"flushTranscriptTailOnSessionEnd":false
-        }}))?;
-        let mut answered = false;
-        let mut connected = false;
-        let mut seen = std::collections::HashSet::new();
-        let mut transcript_source = None;
-        let mut transcript_count = 0;
-        let mut active_turns = std::collections::HashSet::new();
-        let result = (|| -> Result<()> {
-            loop {
-                if stop.load(Ordering::Acquire) {
-                    break;
+        self.live_with_peer(
+            &offer,
+            stop,
+            false,
+            &mut |answer| {
+                if let Some(sdp) = answer {
+                    audio.send(json!({"type":"answer","sdp":sdp}))?;
                 }
+                let mut connected = false;
                 while let Ok(line) = audio.events.try_recv() {
                     let event: Value = serde_json::from_str(&line)?;
                     if event["type"] == "error"
@@ -147,10 +251,7 @@ impl Session {
                     {
                         return Err("Se interrumpió el audio de GPT Live".into());
                     }
-                    if event["state"] == "connected" {
-                        connected = true;
-                        status("GPT Live conectado");
-                    }
+                    connected |= event["state"] == "connected";
                 }
                 if audio
                     .reader
@@ -161,6 +262,63 @@ impl Session {
                 }
                 if audio.child.try_wait()?.is_some() {
                     return Err("El proceso de audio terminó".into());
+                }
+                Ok(connected)
+            },
+            status,
+        )
+    }
+
+    pub(crate) fn live_with_peer(
+        &mut self,
+        offer: &str,
+        stop: &AtomicBool,
+        remote: bool,
+        peer: &mut impl FnMut(Option<&str>) -> Result<bool>,
+        status: &mut impl FnMut(&str),
+    ) -> Result<()> {
+        if stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut request = json!({
+            "threadId":self.thread_id, "model":"gpt-live-1-codex", "version":"v3",
+            "outputModality":"audio", "transport":{"type":"webrtc","sdp":offer},
+            "includeStartupContext":true, "flushTranscriptTailOnSessionEnd":false
+        });
+        if remote {
+            peer(None)?;
+            if stop.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // El perfil completo ya se carga al abrir el hilo. Live limita este mensaje de arranque.
+            request["realtimeStartInstructions"] = json!(
+                "Continúa esta conversación por voz con los permisos del hilo. Espera una petición hablada. Si pide una captura o archivo para el chat de Telegram, adjúntalo con chat_attach_file y verifica sent y message_id con chat_attachment_delivery. Devuelve el estado real a la voz. El chat recibe solo los adjuntos solicitados."
+            );
+            // El contexto inicial guía al modelo de voz sin sustituir su prompt de delegación.
+            request["initialItems"] = json!([{
+                "role":"developer",
+                "text":"Esta es una llamada desde el chat del usuario en Telegram. Si pide que le pases una captura o archivo, delega la petición a Codex de inmediato, indicando que debe enviarlo como adjunto real al chat de origen y comprobar el recibo. Espera su resultado antes de afirmar que llegó. Responde por voz y mantén en la llamada los comentarios de progreso y la conversación."
+            }]);
+        }
+        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        status("Conectando GPT Live…");
+        self.send(
+            json!({"jsonrpc":"2.0","id":70,"method":"thread/realtime/start","params":request}),
+        )?;
+        let mut answered = false;
+        let mut connected = false;
+        let mut seen = std::collections::HashSet::new();
+        let mut transcript_source = None;
+        let mut transcript_count = 0;
+        let mut turns = LiveTurns::default();
+        let result = (|| -> Result<()> {
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if peer(None)? && !connected {
+                    connected = true;
+                    status("GPT Live conectado");
                 }
                 if (!answered || !connected) && Instant::now() >= deadline {
                     return Err("GPT Live no respondió a tiempo".into());
@@ -190,7 +348,9 @@ impl Session {
                             .pointer("/params/sdp")
                             .and_then(Value::as_str)
                             .ok_or("Respuesta de audio inválida")?;
-                        audio.send(json!({"type":"answer","sdp":sdp}))?;
+                        if !answered {
+                            connected |= peer(Some(sdp))?;
+                        }
                         answered = true;
                     }
                     Some("thread/realtime/error") => {
@@ -243,43 +403,27 @@ impl Session {
                         if let Some(journal) = &self.journal {
                             journal.append("codex", &self.thread_id, role, text)?;
                             journal.committed();
-                        }
-                    }
-                    Some("turn/started") => {
-                        if let Some(id) = event.pointer("/params/turn/id").and_then(Value::as_str) {
-                            active_turns.insert(id.to_owned());
-                            if let Some(j) = &self.journal {
-                                j.begin_turn("codex", &self.thread_id, id)?;
-                            }
-                        }
-                    }
-                    Some("turn/completed") => {
-                        if let Some(id) = event.pointer("/params/turn/id").and_then(Value::as_str) {
-                            active_turns.remove(id);
-                            if let Some(j) = &self.journal {
-                                j.finish_turn("codex", &self.thread_id, id)?;
+                            if role == "user" {
+                                let turn = item["turnId"]
+                                    .as_str()
+                                    .or_else(|| event["params"]["turnId"].as_str());
+                                turns.speech(journal.as_ref(), &self.thread_id, turn)?;
                             }
                         }
                     }
                     _ => {
-                        if let (Some(j), Some(turn)) = (
-                            &self.journal,
-                            event.pointer("/params/turnId").and_then(Value::as_str),
-                        ) && let Some(usage) =
-                            crate::tool_use::from_notification(&event, &self.thread_id, turn)?
-                        {
-                            j.record_tool("codex", &self.thread_id, turn, &usage)?;
+                        if let Some(journal) = &self.journal {
+                            turns.event(journal.as_ref(), &self.thread_id, &event)?;
                         }
                     }
                 }
             }
             Ok(())
         })();
-        drop(audio);
         let _ = self.send(json!({"jsonrpc":"2.0","id":71,"method":"thread/realtime/stop","params":{"threadId":self.thread_id}}));
         // La finalización del proceso impide que una delegación tardía siga actuando.
         self.process.kill();
-        for turn in active_turns {
+        for turn in turns.bound {
             if let Some(j) = &self.journal {
                 let _ = j.finish_turn("codex", &self.thread_id, &turn);
             }
@@ -292,9 +436,31 @@ impl Session {
 mod tests {
     use super::*;
     #[derive(Default)]
-    struct Journal(Mutex<Vec<(String, String)>>);
+    struct Journal(Mutex<Vec<(String, String)>>, Mutex<Vec<String>>);
     impl ConversationJournal for Journal {
         fn committed(&self) {}
+        fn begin_turn(&self, _: &str, _: &str, turn: &str) -> Result<()> {
+            assert!(
+                self.0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(role, _)| role == "user")
+            );
+            self.1.lock().unwrap().push(format!("begin:{turn}"));
+            Ok(())
+        }
+        fn record_tool(&self, _: &str, _: &str, turn: &str, tool: &crate::ToolUse) -> Result<()> {
+            self.1
+                .lock()
+                .unwrap()
+                .push(format!("tool:{turn}:{}", tool.tool));
+            Ok(())
+        }
+        fn finish_turn(&self, _: &str, _: &str, turn: &str) -> Result<()> {
+            self.1.lock().unwrap().push(format!("finish:{turn}"));
+            Ok(())
+        }
         fn activate(
             &self,
             _: &gennie_db::SqliteConnection,
@@ -388,6 +554,67 @@ IFS= read -r stop
                 .success()
         );
     }
+    #[test]
+    fn remote_peer_exchanges_sdp_without_opening_desktop_audio() {
+        let journal = Arc::new(Journal::default());
+        let mut session = fixture(
+            r#"
+IFS= read -r request
+if [ "${#request}" -gt 4096 ]; then
+    printf '%s\n' '{"method":"thread/realtime/error","params":{"threadId":"test"}}'
+    exit 1
+fi
+case "$request" in
+    *thread/realtime/start*remote-offer*) ;;
+    *) exit 1 ;;
+esac
+case "$request" in
+    *'"initialItems"'*'delega la petición a Codex'*) ;;
+    *) exit 1 ;;
+esac
+case "$request" in
+    *'"realtimeStartInstructions"'*chat_attach_file*chat_attachment_delivery*) ;;
+    *) exit 1 ;;
+esac
+printf '%s\n' '{"method":"thread/realtime/sdp","params":{"threadId":"other","sdp":"ignored"}}' '{"method":"thread/realtime/sdp","params":{"threadId":"test","sdp":"remote-answer"}}'
+printf '%s\n' '{"method":"turn/started","params":{"threadId":"test","turn":{"id":"live-turn"}}}' '{"method":"item/started","params":{"threadId":"test","turnId":"live-turn","item":{"type":"mcpToolCall","id":"call","server":"gennie","tool":"channel_probe"}}}'
+printf '%s\n' '{"method":"thread/realtime/transcript/done","params":{"threadId":"test","role":"user","text":"Hola desde Telegram"}}' '{"method":"turn/completed","params":{"threadId":"test","turn":{"id":"live-turn"}}}' '{"method":"thread/realtime/closed","params":{"threadId":"test"}}'
+IFS= read -r stop
+"#,
+            journal.clone(),
+        );
+        session.settings.instructions = "Perfil extenso de Gennie. ".repeat(1900);
+        let mut answers = Vec::new();
+        session
+            .live_with_peer(
+                "remote-offer",
+                &AtomicBool::new(false),
+                true,
+                &mut |answer| {
+                    if let Some(answer) = answer {
+                        answers.push(answer.to_owned());
+                    }
+                    Ok(!answers.is_empty())
+                },
+                &mut |_| {},
+            )
+            .unwrap();
+        assert_eq!(answers, ["remote-answer"]);
+        assert_eq!(
+            *journal.0.lock().unwrap(),
+            [("user".into(), "Hola desde Telegram".into())]
+        );
+        assert_eq!(
+            *journal.1.lock().unwrap(),
+            [
+                "begin:live-turn",
+                "tool:live-turn:channel_probe",
+                "finish:live-turn"
+            ]
+        );
+        assert!(session.process.0.lock().unwrap().is_none());
+    }
+
     #[test]
     fn legacy_final_transcripts_are_saved_without_merging_equal_utterances() {
         let journal = Arc::new(Journal::default());

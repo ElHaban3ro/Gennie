@@ -286,3 +286,38 @@ fn shutdown_retains_interrupted_render_for_delivery_without_a_second_model_call(
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(messages(&db).len(), 1);
 }
+
+#[test]
+fn scheduled_report_delivers_ten_summaries_instead_of_a_status_acknowledgement() {
+    let (db, journal, mut update) = fixture();
+    update.state = "succeeded".into();
+    update.reference.state = "succeeded".into();
+    update.code = "outcome_recorded".into();
+    update.observation = Some(format!("{} registro-10", "dato ".repeat(11000)));
+    let report = (1..=10)
+        .map(|id| format!("{id}. Remitente y fecha: {}", "resumen ".repeat(30)))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_owned();
+    Store(db.clone()).accept(&update).unwrap();
+    let render = |_: &Settings, _: &str, input: &str| -> Result<String> {
+        assert!(input.contains("registro-10"));
+        Ok(json!({"message":report}).to_string())
+    };
+    assert!(step(&db, journal.as_ref(), &render).unwrap());
+    assert_eq!(messages(&db), vec![report.clone()]);
+    assert!(!step(&db, journal.as_ref(), &render).unwrap());
+}
+
+#[test]
+fn report_bounds_still_reject_unbounded_observations_and_messages() {
+    let (_, _, mut update) = fixture();
+    update.observation = Some("x".repeat(128 * 1024 + 1));
+    assert!(update.validate().is_err());
+    let report = json!({"message":"x".repeat(6001)}).to_string();
+    assert!(delegation::validate_rendered_with_limit(&report, 6000).is_err());
+    assert!(
+        delegation::validate_rendered(&json!({"message":"x".repeat(1201)}).to_string()).is_err()
+    );
+}

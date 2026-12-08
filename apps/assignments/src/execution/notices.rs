@@ -2,6 +2,9 @@
 use super::*;
 use gennie_db::{SqliteConnection, params};
 
+// La observación conserva el resultado acotado que persiste execution/store.
+const MAX_OBSERVATION_CHARACTERS: usize = 128 * 1024;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Delivery {
@@ -93,7 +96,7 @@ impl Notice {
             || self
                 .observation
                 .as_ref()
-                .is_some_and(|s| s.chars().count() > 8000 || s.contains('\0'))
+                .is_some_and(|s| s.chars().count() > MAX_OBSERVATION_CHARACTERS || s.contains('\0'))
         {
             return Err("El hecho de ejecución no es válido".into());
         }
@@ -135,7 +138,10 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
     let original = output
         .filter(|_| state == "succeeded")
         .map(|s| s.replace('\0', ""));
-    let truncated = omitted || original.as_ref().is_some_and(|s| s.chars().count() > 8000);
+    let truncated = omitted
+        || original
+            .as_ref()
+            .is_some_and(|s| s.chars().count() > MAX_OBSERVATION_CHARACTERS);
     let notice = Notice {
         guidance,
         event_key: format!("assignment-execution:{run_id}"),
@@ -149,7 +155,7 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
         scheduled_at: at,
         state,
         code: code.unwrap_or_else(|| "outcome_recorded".into()),
-        observation: original.map(|s| s.chars().take(8000).collect()),
+        observation: original.map(|s| s.chars().take(MAX_OBSERVATION_CHARACTERS).collect()),
         observation_truncated: truncated,
     };
     notice.validate()?;

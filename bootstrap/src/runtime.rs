@@ -496,6 +496,21 @@ fn assignment_tool_with_preparation(
                     serde_json::json!({"status":"not_started","message":error.to_string()})
                 }
             };
+            if matches!(
+                response["plugin_preparation"]["status"].as_str(),
+                Some("started" | "existing")
+            ) || response["plugin_preparation"]["sources"]
+                .as_array()
+                .is_some_and(|sources| {
+                    sources.iter().any(|source| {
+                        matches!(source["status"].as_str(), Some("started" | "existing_job"))
+                    })
+                })
+            {
+                response["plugin_preparation"]["chat_wait_required"] = serde_json::json!(false);
+                response["plugin_preparation"]["completion"] =
+                    serde_json::json!("bot_background_continuation");
+            }
         }
         Ok(response)
     });
@@ -722,18 +737,89 @@ impl Backend {
             store: assignments.clone(),
             guide: guide.clone(),
         }))?;
+        let conversation_ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let conversation_started = conversation_ready.clone();
         let telegram_db = state.db.clone();
-        let telegram = Arc::new(gennie_telegram::Telegram::new(
-            secrets.telegram_bot_token,
-            move |profile, history, text, stopping| {
-                let settings = telegram_settings(&telegram_db, profile)?;
-                let prompt = serde_json::json!({"historial": history, "mensaje_actual": text});
-                gennie_llm::reply_in_isolation(&settings, &prompt.to_string(), stopping)
-            },
-        ));
+        let telegram_llm = llm.clone();
+        let telegram_notices_db = state.db.clone();
+        let telegram_transcription = transcription.clone();
+        let telegram_audio_db = state.db.clone();
+        let telegram_live_db = state.db.clone();
+        let telegram_live_llm = llm.clone();
+        let telegram_live_ready = conversation_ready.clone();
+        let telegram = Arc::new(
+            gennie_telegram::Telegram::new(secrets.telegram_bot_token, |_, _, _, _| {
+                Err("La integración conversacional de Telegram no está disponible".into())
+            })
+            .with_integration(
+                move |request, stopping| {
+                    while !conversation_started.load(std::sync::atomic::Ordering::Acquire) {
+                        if stopping.load(std::sync::atomic::Ordering::Acquire) {
+                            return Err("Gennie se está cerrando".into());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    let settings = telegram_settings(&telegram_db, request.profile_id.as_deref())?;
+                    telegram_llm.reply_in_channel_with_media(
+                        &request.channel_key,
+                        &request.text,
+                        &request.images,
+                        request.attachment_context.as_deref(),
+                        &settings,
+                        stopping,
+                    )
+                },
+                move |key, after| {
+                    Ok(
+                        gennie_presence::channels::notices(&telegram_notices_db, key, after)?
+                            .into_iter()
+                            .map(|n| gennie_telegram::channels::Notice {
+                                id: n.id,
+                                text: n.text,
+                                is_response: n.is_response,
+                                created_at: n.created_at,
+                            })
+                            .collect(),
+                    )
+                },
+            )
+            .with_audio_transcription(move |bytes, stop| {
+                telegram_transcription.transcribe_audio(&telegram_audio_db, bytes, stop)
+            })?
+            .with_attachment_storage(state.config.database_path.with_extension("telegram-files"))?
+            .with_live(
+                secrets.telegram_live_url,
+                secrets.telegram_live_secret,
+                move |request, offer, stop, peer| {
+                    if !telegram_live_ready.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("La conversación de Gennie todavía no está disponible".into());
+                    }
+                    let settings =
+                        telegram_settings(&telegram_live_db, request.profile_id.as_deref())?;
+                    telegram_live_llm.live_in_channel(
+                        &request.channel_key,
+                        offer,
+                        &settings,
+                        stop,
+                        &mut |answer| peer(answer),
+                    )
+                },
+            )?,
+        );
         let telegram_control = telegram.controller(state.db.clone());
         modules.push(telegram);
         modules.push(proactivity);
+        let chat_executions = Arc::new(std::sync::Mutex::new(
+            None::<gennie_assignments::execution::Controller>,
+        ));
+        llm.configure_completion(crate::completions::factory(
+            state.db.clone(),
+            assignments.clone(),
+            plugins.clone(),
+            browser.clone(),
+            chat_executions.clone(),
+            conversation_ready.clone(),
+        ))?;
         let setup = (|| {
             let order = registry::order(&modules)?;
             let active = startup::register(&state.db, &modules)?;
@@ -754,11 +840,21 @@ impl Backend {
                     .migrate(modules[*i].migration_namespace(), modules[*i].migrations())?;
             }
             let mut tools = gennie_mcp::Registry::default();
+            let attachment_observations = crate::attachments::Observations::default();
+            if active.contains("telegram") && active.contains("llm") {
+                tools.register(crate::attachments::tools(
+                    telegram_control.clone(),
+                    state.db.clone(),
+                    llm.invocation_context(),
+                    browser.clone(),
+                    state.config.database_path.with_extension("telegram-files"),
+                    attachment_observations.clone(),
+                ))?;
+            }
             if active.contains("assignments") {
                 let scope_db = state.db.clone();
                 let scope_invocation = llm.invocation_context();
-                let mut assignment_tools = gennie_assignments::tools_with_origin(
-                    assignments.clone(),
+                let chat_origin: gennie_assignments::execution::chat::OriginProvider =
                     Arc::new(move || {
                         let thread = scope_invocation
                             .lock()
@@ -774,8 +870,21 @@ impl Backend {
                             conversation_id: id,
                             epoch: origin.epoch,
                         }))
-                    }),
-                );
+                    });
+                let mut assignment_tools =
+                    gennie_assignments::tools_with_origin(assignments.clone(), chat_origin.clone());
+                if active.contains("llm") {
+                    let slot = chat_executions.clone();
+                    assignment_tools.extend(gennie_assignments::execution::chat::tools(
+                        Arc::new(move || {
+                            slot.lock()
+                                .map_err(|_| "Estado del ejecutor inválido")?
+                                .clone()
+                                .ok_or_else(|| "El ejecutor todavía no está disponible".into())
+                        }),
+                        chat_origin,
+                    ));
+                }
                 for tool in &mut assignment_tools {
                     if matches!(
                         tool.definition["name"].as_str(),
@@ -844,10 +953,18 @@ impl Backend {
                         }
                     }
                 }
+                crate::attachments::observe_browser_tools(
+                    &mut browser_tools,
+                    state.db.clone(),
+                    llm.invocation_context(),
+                    browser.clone(),
+                    attachment_observations.clone(),
+                );
                 tools.register(browser_tools)?;
             }
             if active.contains("plugins") && active.contains("llm") {
                 let mut plugin_tools = gennie_plugins::contextual_tools(plugins.clone());
+                plugin_tools.retain(|tool| tool.definition["name"] != "plugin_build_wait");
                 if !active.contains("browser") {
                     // Las fuentes MCP no necesitan el navegador del constructor web.
                     plugin_tools.retain(|tool| {
@@ -978,6 +1095,10 @@ impl Backend {
                 }),
             ));
         }
+        *chat_executions
+            .lock()
+            .map_err(|_| "Estado del ejecutor inválido")? = backend.execution_control.clone();
+        conversation_ready.store(true, std::sync::atomic::Ordering::Release);
         Ok(backend)
     }
     fn refresh(&mut self) -> Result<()> {
@@ -1472,6 +1593,7 @@ impl Backend {
                     match chat {
                         None => "Encargo guardado. Selecciona un chat para delegar la preparación del plugin.".to_owned(),
                         Some(chat) => match self.plugins.prepare_assignment(&serde_json::to_value(record)?, Some(chat)) {
+                            Ok(result) if result["sources"].as_array().is_some_and(|s| !s.is_empty() && s.iter().all(|v| v["status"] == "ready")) => "Encargo guardado. Su método verificado sigue disponible; la ejecución requiere activar una política.".to_owned(),
                             Ok(result) if result["sources"].as_array().is_some_and(|s| s.iter().all(|v| v["status"] == "started")) => "Encargo guardado. Delegué la preparación del plugin; sus avances llegarán al chat seleccionado.".to_owned(),
                             Ok(_) => "Encargo guardado. La preparación del plugin necesita atención; revisa Plugins.".to_owned(),
                             Err(e) => format!("Encargo guardado. No pude iniciar el plugin: {e}"),
@@ -2044,27 +2166,19 @@ impl Drop for Backend {
         }
     }
 }
-fn telegram_settings(db: &Database, profile: Option<&str>) -> Result<gennie_llm::Settings> {
-    let mut settings = if let Some(id) = profile {
+pub(crate) fn telegram_settings(
+    db: &Database,
+    profile: Option<&str>,
+) -> Result<gennie_llm::Settings> {
+    if let Some(id) = profile {
         let selected = gennie_llm::architects::load_by_id(db, id)?;
         if selected.is_base() {
             return Err("Selecciona un arquitecto dedicado a Telegram".into());
         }
-        gennie_llm::architects::runtime_settings_by_id(db, id)?
+        gennie_llm::architects::runtime_settings_by_id(db, id)
     } else {
-        let local =
-            gennie_llm::architects::runtime_settings(db, gennie_llm::architects::Role::Bot)?;
-        gennie_llm::Settings {
-            model: local.model,
-            effort: local.effort,
-            ..gennie_llm::Settings::default()
-        }
-    };
-    settings.read_files = false;
-    settings.write_files = false;
-    settings.run_commands = false;
-    settings.local_actions = false;
-    Ok(settings)
+        gennie_llm::architects::runtime_settings(db, gennie_llm::architects::Role::Bot)
+    }
 }
 
 fn voice_settings(s: VoiceSettings) -> gennie_tts::Settings {

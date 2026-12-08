@@ -87,6 +87,53 @@ fn fixture() -> (Receiver, Arc<Journal>, Update) {
 }
 
 #[test]
+fn completion_is_reserved_once_and_a_failed_delivery_cannot_repeat_its_actions() {
+    let (receiver, _, mut update) = fixture();
+    update.state = State::Completed;
+    update.kind = Kind::Status;
+    receiver.accept(&update).unwrap();
+    receiver.0.store.0.with_connection(|c|{c.execute_batch("CREATE TRIGGER stop_completion_delivery BEFORE UPDATE OF state ON llm_delegation_updates WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT,'fixture'); END;")?;Ok(())}).unwrap();
+    let actions = std::sync::atomic::AtomicUsize::new(0);
+    assert!(
+        worker::test_step_with_update(&receiver, &|_, _, event| {
+            assert_eq!(event.state, State::Completed);
+            actions.fetch_add(1, Ordering::SeqCst);
+            receiver
+                .0
+                .store
+                .record_completion_tools(event, &["assignments_execution_activate".into()])?;
+            Ok(r#"{"message":"El trabajo terminó y la programación quedó confirmada."}"#.into())
+        })
+        .is_err()
+    );
+    assert_eq!(actions.load(Ordering::SeqCst), 1);
+    receiver
+        .0
+        .store
+        .0
+        .with_connection(|c| {
+            c.execute_batch("DROP TRIGGER stop_completion_delivery")?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(
+        worker::test_step_with_update(&receiver, &|_, _, _| panic!(
+            "No repetir acciones al recuperar el envío"
+        ))
+        .unwrap()
+    );
+    assert_eq!(actions.load(Ordering::SeqCst), 1);
+    assert_eq!(messages(&receiver).len(), 1);
+    receiver.accept(&update).unwrap();
+    assert!(
+        !worker::test_step_with_update(&receiver, &|_, _, _| panic!(
+            "No repetir una delegación finalizada"
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
 fn delivered_progress_emits_speech_once_after_commit() {
     let (fixture_receiver, journal, mut update) = fixture();
     update.state = State::Queued;

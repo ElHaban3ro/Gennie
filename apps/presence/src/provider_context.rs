@@ -36,7 +36,7 @@ pub(crate) fn prepare(
     }
     db.with_connection(|c| {
         let tx=c.transaction()?;
-        let (conversation,epoch):(i64,i64)=tx.query_row("SELECT c.id,c.delivery_epoch FROM presence_conversations c JOIN presence_current_conversation a ON a.conversation_id=c.id JOIN presence_assistant_conversations s ON s.conversation_id=c.id WHERE c.provider=?1 AND c.provider_thread_id=?2 AND s.assistant_id='gennie'",params![provider,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (conversation,epoch):(i64,i64)=tx.query_row("SELECT c.id,c.delivery_epoch FROM presence_conversations c JOIN presence_assistant_conversations s ON s.conversation_id=c.id WHERE c.provider=?1 AND c.provider_thread_id=?2 AND s.assistant_id='gennie' AND (EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=c.id) OR EXISTS(SELECT 1 FROM presence_channel_conversations r WHERE r.conversation_id=c.id))",params![provider,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
         // El worker de conversación es serial. Una reserva previa no confirmada
         // pertenece a un envío interrumpido, incluso si falló guardar su incertidumbre.
         tx.execute("UPDATE presence_provider_inputs SET state='uncertain' WHERE conversation_id=?1 AND delivery_epoch=?2 AND provider=?3 AND provider_thread=?4 AND state='reserved'",params![conversation,epoch,provider,thread])?;
@@ -81,7 +81,7 @@ pub(crate) fn prepare(
 pub(crate) fn confirm(db: &Database, provider: &str, thread: &str, batch: i64) -> Result<()> {
     db.with_connection(|c| {
         let tx=c.transaction()?;
-        let row={let mut q=tx.prepare("SELECT b.conversation_id,b.delivery_epoch,b.state,b.warning_before_id FROM presence_provider_inputs b JOIN presence_conversations c ON c.id=b.conversation_id JOIN presence_current_conversation a ON a.conversation_id=c.id WHERE b.user_message_id=?1 AND b.provider=?2 AND b.provider_thread=?3 AND c.provider=?2 AND c.provider_thread_id=?3 AND c.delivery_epoch=b.delivery_epoch AND c.deleted=0")?;q.query_map(params![batch,provider,thread],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?)))?.next().transpose()?};
+        let row={let mut q=tx.prepare("SELECT b.conversation_id,b.delivery_epoch,b.state,b.warning_before_id FROM presence_provider_inputs b JOIN presence_conversations c ON c.id=b.conversation_id WHERE b.user_message_id=?1 AND b.provider=?2 AND b.provider_thread=?3 AND c.provider=?2 AND c.provider_thread_id=?3 AND c.delivery_epoch=b.delivery_epoch AND c.deleted=0 AND (EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=c.id) OR EXISTS(SELECT 1 FROM presence_channel_conversations r WHERE r.conversation_id=c.id))")?;q.query_map(params![batch,provider,thread],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<i64>>(3)?)))?.next().transpose()?};
         let Some((conversation,epoch,state,before))=row else{return Err("La reserva de contexto ya no pertenece a esta sesión".into());};
         if state=="accepted" {return Ok(());}
         if state!="reserved" {return Err("La recepción anterior quedó incierta; no se reenviará automáticamente".into());}

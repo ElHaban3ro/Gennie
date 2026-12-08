@@ -27,7 +27,7 @@ pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
                 document.insert("timezone".into(), json!(zone));
             }
             normalize_action_scope(&mut v)?;
-            let a:Create=serde_json::from_value(v)?; Ok(json!({"assignment":create.create_guarded(&a.request_key,a.document,create_origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"human_interface_only"})) }),
+            let a:Create=serde_json::from_value(v)?; Ok(json!({"assignment":create.create_guarded(&a.request_key,a.document,create_origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),
     });
     let executions = store.clone();
     let activity = store.clone();
@@ -65,12 +65,12 @@ pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
             let rows=list.list(a.offset,a.limit)?;
             let next=(rows.len()==a.limit as usize).then(|| a.offset.saturating_add(a.limit));
             let rows:Vec<_>=rows.into_iter().map(|r| json!({"id":r.id,"instance_id":r.instance_id,"revision":r.revision,"title":r.document.title,"kind":r.document.kind,"status":r.document.status,"priority":r.document.priority,"updated_at":r.updated_at})).collect();
-            Ok(json!({"assignments":rows,"next_offset":next,"execution_enabled":false,"execution_configuration":"human_interface_only","clock":list.clock_context()?}))
+            Ok(json!({"assignments":rows,"next_offset":next,"execution_enabled":false,"execution_configuration":"explicit_configuration","clock":list.clock_context()?}))
         }),
     });
     tools.push(Tool {
         definition: definition("assignments_update","Sustituye el plan completo de un encargo después de consultarlo. expected_revision evita sobrescribir cambios concurrentes. También permite pausar, completar o cancelar el registro; cambiar su revisión invalida la configuración programada anterior antes de otro envío. Esta herramienta no activa ejecuciones.",json!({"type":"object","properties":{"id":{"type":"integer","minimum":1},"expected_revision":{"type":"integer","minimum":1},"document":document},"required":["id","expected_revision","document"],"additionalProperties":false}),false),
-        call:Box::new(move |v| { let a:Update=serde_json::from_value(v)?; Ok(json!({"assignment":store.update_guarded(a.id,a.expected_revision,a.document,origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"human_interface_only"})) }),
+        call:Box::new(move |v| { let a:Update=serde_json::from_value(v)?; Ok(json!({"assignment":store.update_guarded(a.id,a.expected_revision,a.document,origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),
     });
     tools
 }

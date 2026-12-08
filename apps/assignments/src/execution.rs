@@ -1,4 +1,5 @@
 //! Ejecución periódica explícita. El calendario no concede permisos ni repite efectos inciertos.
+pub mod chat;
 pub mod notices;
 mod store;
 use crate::{

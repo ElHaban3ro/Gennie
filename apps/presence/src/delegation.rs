@@ -120,7 +120,7 @@ pub(crate) fn deliver(c: &SqliteConnection, update: &Update, text: &str) -> Resu
         params![update.origin.conversation_id, text],
     )?;
     let message = c.last_insert_rowid();
-    c.execute("INSERT INTO presence_delegation_messages(message_id,event_key,delegation_id,source_id,job_id,source_sequence,plugin_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![message,update.event_key,update.delegation_id,update.source_id,update.job_id,update.sequence,update.plugin_id])?;
+    c.execute("INSERT INTO presence_delegation_messages(message_id,event_key,delegation_id,source_id,job_id,source_sequence,plugin_id,state) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![message,update.event_key,update.delegation_id,update.source_id,update.job_id,update.sequence,update.plugin_id,serde_json::to_value(update.state)?.as_str().ok_or("Estado de delegación inválido")?])?;
     crate::provider_context::track(c, message, update.origin.conversation_id)?;
     c.execute("UPDATE presence_conversations SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",[update.origin.conversation_id])?;
     Ok(true)

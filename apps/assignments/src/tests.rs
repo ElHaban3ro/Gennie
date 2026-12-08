@@ -490,8 +490,19 @@ fn method_resolution_uses_current_evidence_and_permission_without_mutating_the_p
 }
 
 #[test]
-fn gmail_controlled_reads_still_require_web_authorization() {
-    for transport in ["gmail_inbox", "gmail_print", "gmail_importance"] {
+fn controlled_web_transports_still_require_authorization() {
+    for transport in [
+        "page",
+        "observe",
+        "sequence",
+        "read_flow",
+        "gmail_inbox",
+        "gmail_print",
+        "gmail_archive",
+        "gmail_importance",
+        "linkedin_conversations",
+        "linkedin_notifications",
+    ] {
         let mut d = document();
         d.method = Some(Method {
             plugin_id: "mail".into(),

@@ -145,6 +145,25 @@ impl Store {
         revision: u64,
         queue: bool,
     ) -> Result<Job> {
+        self.create_target_with_completion(request, target, revision, queue, false)
+    }
+    pub fn chat_completion(&self, id: i64) -> Result<bool> {
+        self.0.with_connection(|c| {
+            Ok(c.query_row(
+                "SELECT chat_completion FROM plugin_build_jobs WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+    pub fn create_target_with_completion(
+        &self,
+        request: &crate::BuildRequest,
+        target: &gennie_llm::delegation::Origin,
+        revision: u64,
+        queue: bool,
+        chat_completion: bool,
+    ) -> Result<Job> {
         target.validate()?;
         if request.request_key.trim().is_empty()
             || request.request_key.len() > 200
@@ -162,7 +181,8 @@ impl Store {
             let existing={let mut s=tx.prepare("SELECT id,plugin_id,origin,objective,trigger_conversation_id,retry_of,delegation_origin FROM plugin_build_jobs WHERE request_key=?1")?;s.query_map([&request.request_key], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,i64>(4)?,r.get::<_,Option<i64>>(5)?,r.get::<_,Option<String>>(6)?)))?.next().transpose()?};
             if let Some((id,plugin_id,url,objective,chat,retry_of,saved_target))=existing {
                 if plugin_id!=request.plugin_id || url!=request.origin || objective!=request.objective || chat!=origin || retry_of!=request.retry_of || saved_target.as_deref()!=Some(target_document.as_str()) { return Err("La clave del trabajo ya pertenece a otra solicitud".into()); }
-                return Ok(id);
+                if chat_completion {tx.execute("UPDATE plugin_build_jobs SET chat_completion=1 WHERE id=?1 AND state IN ('queued','running')",[id])?;}
+                tx.commit()?;return Ok(id);
             }
             if let Some(source) = request.retry_of {
                 let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM plugin_build_jobs WHERE id=?1 AND plugin_id=?2 AND origin=?3 AND objective=?4 AND trigger_conversation_id=?5 AND base_revision=?6 AND state IN ('blocked','cancelled'))",params![source,request.plugin_id,request.origin,request.objective,origin,i64::try_from(revision)?],|r|r.get(0))?;
@@ -176,6 +196,8 @@ impl Store {
             tx.execute("INSERT INTO plugin_build_jobs(request_key,plugin_id,origin,objective,trigger_conversation_id,base_revision,state,max_attempts,max_seconds,summary,retry_of,delegation_origin,legacy_origin) VALUES(?1,?2,?3,?4,?5,?6,'queued',?7,?8,?9,?10,?11,0)", params![request.request_key,request.plugin_id,request.origin,request.objective,origin,i64::try_from(revision)?,request.max_attempts,i64::try_from(request.max_seconds)?,message,request.retry_of,target_document])?;
             let id=tx.last_insert_rowid();
             if queue { tx.execute("UPDATE plugin_build_jobs SET refresh_base=1 WHERE id=?1",[id])?; }
+            if let Some(source)=request.retry_of {tx.execute("UPDATE plugin_build_jobs SET chat_completion=(SELECT chat_completion FROM plugin_build_jobs WHERE id=?2) WHERE id=?1",params![id,source])?;}
+            if chat_completion {tx.execute("UPDATE plugin_build_jobs SET chat_completion=1 WHERE id=?1",[id])?;}
             tx.execute("INSERT INTO plugin_build_events(job_id,message,source_state,kind) VALUES(?1,?2,'queued','status')",params![id,message])?;
             tx.commit()?; Ok(id)
         })?;
@@ -428,6 +450,63 @@ mod tests {
             max_seconds: 30,
             retry_of: None,
         }
+    }
+    #[test]
+    fn completion_requires_chat_provenance_and_the_current_assignment_instance_and_revision() {
+        let store = fixture();
+        let module = crate::PluginsModule::new(
+            store.0.clone(),
+            gennie_browser::BrowserModule::default().controller(),
+            std::sync::Arc::new(Journal::default()),
+            crate::AgentSettings::shared(std::sync::Arc::new(|| Err("sin proveedor".into()))),
+            Default::default(),
+            Default::default(),
+        );
+        let controller = module.controller();
+        let mut assignment = json!({"id":9,"revision":2,"instance_id":"0123456789abcdef0123456789abcdef","document":{"description":"Revisar datos","authorization":{"scope":"Leer"},"applications":[{"name":"Web","kind":"web","url":"https://example.com"}]}});
+        let mut build = request("mail");
+        build.request_key = "assignment_9_2_0_0123456789abcdef0123456789abcdef".into();
+        let manual = store
+            .create_target(&build, &test_origin(7), 0, true)
+            .unwrap();
+        store
+            .transition(manual.id, "completed", "Publicado")
+            .unwrap();
+        assert!(
+            !controller
+                .preparation_matches(&assignment, manual.id)
+                .unwrap(),
+            "Una preparación de ficha no autoriza activar de fondo"
+        );
+        assignment["revision"] = json!(3);
+        build.request_key = "assignment_9_3_0_0123456789abcdef0123456789abcdef".into();
+        let chat = store
+            .create_target_with_completion(&build, &test_origin(7), 0, true, true)
+            .unwrap();
+        assert!(
+            !controller
+                .preparation_matches(&assignment, chat.id)
+                .unwrap()
+        );
+        store.transition(chat.id, "completed", "Publicado").unwrap();
+        assert!(
+            controller
+                .preparation_matches(&assignment, chat.id)
+                .unwrap()
+        );
+        assignment["revision"] = json!(4);
+        assert!(
+            !controller
+                .preparation_matches(&assignment, chat.id)
+                .unwrap()
+        );
+        assignment["revision"] = json!(3);
+        assignment["instance_id"] = json!("fedcba9876543210fedcba9876543210");
+        assert!(
+            !controller
+                .preparation_matches(&assignment, chat.id)
+                .unwrap()
+        );
     }
     #[test]
     fn reviewed_web_pause_recovers_after_reopening_without_replaying() {

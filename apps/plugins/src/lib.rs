@@ -64,6 +64,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 10,
         sql: include_str!("../migrations/0010_hidden_jobs.sql"),
     },
+    Migration {
+        version: 11,
+        sql: include_str!("../migrations/0011_chat_completion.sql"),
+    },
 ];
 pub use store::{BuildEvent, Job};
 pub use tools::{contextual_tools, tools};
@@ -266,6 +270,25 @@ impl Controller {
             .lock()
             .map_err(|_| "Revisión de encargos inválida")? = Some(source);
         Ok(())
+    }
+    pub fn preparation_matches(&self, assignment: &Value, job_id: i64) -> Result<bool> {
+        if !self.0.store.chat_completion(job_id)? {
+            return Ok(false);
+        }
+        let id = assignment["id"].as_i64().ok_or("Encargo inválido")?;
+        let revision = assignment["revision"].as_u64().ok_or("Revisión inválida")?;
+        let apps = assignment["document"]["applications"]
+            .as_array()
+            .ok_or("Fuentes inválidas")?;
+        for (index, app) in apps.iter().enumerate() {
+            if self
+                .assignment_job_for(assignment, app, id, revision, index)?
+                .is_some_and(|(id, state)| id == job_id && state == "completed")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub fn assignment_sources(&self, assignment: &Value) -> Result<Vec<Value>> {
         let id = assignment["id"].as_i64().ok_or("Encargo inválido")?;
@@ -494,6 +517,14 @@ impl Controller {
             }
             let origin = url.origin().ascii_serialization();
             let plugin_id = assignment_plugin_id(assignment, id, index)?;
+            if let Some(function) = records.and_then(|records| {
+                ready_assignment_function(document, records, &plugin_id, &origin)
+            }) {
+                if !pending_only {
+                    sources.push(json!({"source":app["name"],"status":"ready","plugin_id":plugin_id,"function":function,"execution_enabled":false}));
+                }
+                continue;
+            }
             let prior = jobs.iter().find(|j| {
                 j.origin == origin
                     && j.plugin_id == plugin_id
@@ -530,7 +561,13 @@ impl Controller {
                     return Err("El chat de origen ya no está disponible".into());
                 }
                 let target = self.0.journal.target(chat)?;
-                let job = self.0.store.create_target(&request, &target, 0, true)?;
+                let job = self.0.store.create_target_with_completion(
+                    &request,
+                    &target,
+                    0,
+                    true,
+                    conversation.is_none(),
+                )?;
                 self.notify();
                 Ok(job)
             })();
@@ -891,6 +928,51 @@ impl Controller {
         mcp_result
     }
 }
+// Reutilizar solo el método elegido explícitamente y su prueba vigente, sin activar horarios.
+fn ready_assignment_function<'a>(
+    document: &Value,
+    records: &'a [Value],
+    plugin_id: &str,
+    origin: &str,
+) -> Option<&'a str> {
+    if document["method"]["plugin_id"].as_str()? != plugin_id {
+        return None;
+    }
+    let requested = document["method"]["functions"].as_array()?;
+    let allowed = document["authorization"]["allowed_routes"].as_array()?;
+    let plugin = records
+        .iter()
+        .find(|p| p["manifest"]["id"] == plugin_id && p["manifest"]["origin"] == origin)?;
+    let revision = plugin["revision"].as_u64().filter(|r| *r > 0)?;
+    plugin["manifest"]["functions"]
+        .as_array()?
+        .iter()
+        .find_map(|f| {
+            let name = f["name"].as_str()?;
+            if !requested.iter().any(|v| v == name) {
+                return None;
+            }
+            let route = match f["transport"].as_str()? {
+                "http" => "http",
+                "page"
+                | "observe"
+                | "sequence"
+                | "read_flow"
+                | "gmail_inbox"
+                | "gmail_print"
+                | "gmail_archive"
+                | "gmail_importance"
+                | "linkedin_conversations"
+                | "linkedin_notifications" => "web",
+                _ => return None,
+            };
+            let proof = &plugin["verified"][name];
+            (allowed.iter().any(|v| v == route)
+                && proof["revision"].as_u64() == Some(revision)
+                && proof["verified_at"].is_string())
+            .then_some(name)
+        })
+}
 fn assignment_plugin_id(assignment: &Value, id: i64, index: usize) -> Result<String> {
     if let Some(explicit) = assignment["document"]["method"]["plugin_id"]
         .as_str()
@@ -953,6 +1035,58 @@ mod integration_tests;
 #[cfg(test)]
 mod identity_tests {
     use super::*;
+    #[test]
+    fn explicit_assignment_method_requires_current_proof_origin_and_permission() {
+        let document = json!({"method":{"plugin_id":"shared","functions":["report"]},"authorization":{"allowed_routes":["web"]}});
+        let plugin = json!({"manifest":{"id":"shared","origin":"https://example.test","functions":[{"name":"report","transport":"sequence"}]},"revision":3,"verified":{"report":{"revision":3,"verified_at":"2026-12-06T00:00:00Z"}}});
+        assert_eq!(
+            ready_assignment_function(
+                &document,
+                std::slice::from_ref(&plugin),
+                "shared",
+                "https://example.test"
+            ),
+            Some("report")
+        );
+        assert_eq!(
+            ready_assignment_function(
+                &document,
+                std::slice::from_ref(&plugin),
+                "shared",
+                "https://other.test"
+            ),
+            None
+        );
+        for (pointer, value) in [
+            ("/method", Value::Null),
+            ("/method/functions", json!(["other"])),
+            ("/authorization/allowed_routes", json!([])),
+        ] {
+            let mut changed = document.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(
+                ready_assignment_function(
+                    &changed,
+                    std::slice::from_ref(&plugin),
+                    "shared",
+                    "https://example.test"
+                ),
+                None
+            );
+        }
+        for (pointer, value) in [
+            ("/revision", json!(4)),
+            ("/verified/report/verified_at", Value::Null),
+            ("/manifest/functions/0/transport", json!("program")),
+        ] {
+            let mut changed = plugin.clone();
+            *changed.pointer_mut(pointer).unwrap() = value;
+            assert_eq!(
+                ready_assignment_function(&document, &[changed], "shared", "https://example.test"),
+                None
+            );
+        }
+    }
     #[test]
     fn assignment_plugin_identity_does_not_collapse_same_site_instances() {
         let first =

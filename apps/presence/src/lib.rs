@@ -1,3 +1,4 @@
+pub mod channels;
 // Datos del escritorio. La presentación vive en frontend y no posee SQLite.
 mod answer;
 pub mod assistants;
@@ -117,6 +118,14 @@ impl AppModule for PresenceModule {
             Migration {
                 version: 20,
                 sql: include_str!("../migrations/0020_tool_failure_reason.sql"),
+            },
+            Migration {
+                version: 21,
+                sql: include_str!("../migrations/0021_channel_conversations.sql"),
+            },
+            Migration {
+                version: 22,
+                sql: include_str!("../migrations/0022_concise_channel_outputs.sql"),
             },
         ]
     }

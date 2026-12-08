@@ -298,7 +298,7 @@ impl Store {
         pause: bool,
     ) -> Result<()> {
         let encoded = output.map(|v| serde_json::to_string(&v)).transpose()?;
-        let omitted = encoded.as_ref().is_some_and(|s| s.len() > 32768);
+        let omitted = encoded.as_ref().is_some_and(|s| s.len() > 128 * 1024);
         self.db.with_connection(|c| {
             let tx=c.transaction()?;
             let id:String=tx.query_row("SELECT policy_id FROM assignment_execution_runs WHERE id=?1",[run_id],|r|r.get(0))?;

@@ -395,4 +395,41 @@ mod tests {
         assert_eq!(c.0.store.message_counts(job).unwrap()["delivered"], 1);
         eprintln!("real_builder_steer: {:?}", started.elapsed());
     }
+    #[test]
+    fn build_wait_preserves_jobs_and_observes_completion_scope_and_cancellation() {
+        let (module, job) = fixture(7);
+        let c = module.controller();
+        let context = gennie_mcp::CallContext::default();
+        context.cancel();
+        assert!(crate::tools::wait_for_job(&c, json!({"job_id":job}), context).is_err());
+        assert_eq!(c.0.store.get(job).unwrap().state, "queued");
+        let timed = crate::tools::wait_for_job(
+            &c,
+            json!({"job_id":job,"timeout_seconds":1}),
+            gennie_mcp::CallContext::default(),
+        )
+        .unwrap();
+        assert_eq!(timed["timeout_expired"], true);
+        assert_eq!(timed["job"]["state"], "queued");
+        c.0.store
+            .transition(job, "waiting_user", "Falta un dato")
+            .unwrap();
+        let ready = crate::tools::wait_for_job(
+            &c,
+            json!({"job_id":job}),
+            gennie_mcp::CallContext::default(),
+        )
+        .unwrap();
+        assert_eq!(ready["timeout_expired"], false);
+        assert_eq!(ready["job"]["state"], "waiting_user");
+        let (other, other_job) = fixture(9);
+        assert!(
+            crate::tools::wait_for_job(
+                &other.controller(),
+                json!({"job_id":other_job}),
+                gennie_mcp::CallContext::default()
+            )
+            .is_err()
+        );
+    }
 }

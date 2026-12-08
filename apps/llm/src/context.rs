@@ -113,7 +113,11 @@ impl Context {
             if u.message_id <= 0
                 || u.text.trim().is_empty()
                 || u.text.contains('\0')
-                || u.text.chars().count() > 1600
+                || u.text.chars().count()
+                    > match &u.reference {
+                        Reference::AssignmentExecution { .. } => notices::MAX_REPORT_CHARACTERS,
+                        Reference::PluginBuild { .. } => 1600,
+                    }
                 || u.created_at.len() > 64
             {
                 return Err("Mensaje local de contexto inválido".into());

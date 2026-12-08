@@ -59,6 +59,112 @@ fn scalar(db: &Database, sql: &str) -> i64 {
 }
 
 #[test]
+fn channel_uses_same_journal_context_and_notices_without_switching_local_chat() {
+    let j = setup();
+    let local = activate(&j, "local");
+    for (key, thread) in [
+        ("telegram:alice:9", "remote-a"),
+        ("telegram:bob:9", "remote-b"),
+    ] {
+        j.db.with_connection(|c| {
+            let tx = c.transaction()?;
+            j.activate_channel(&tx, key, thread)?;
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(j.channel_thread(key).unwrap().as_deref(), Some(thread));
+        j.prepare_user(
+            "codex",
+            thread,
+            "Quiero revisar LinkedIn todos los días a las 08:00",
+            None,
+        )
+        .unwrap();
+        let turn = crate::history::user_turn_for_thread(&j.db, thread).unwrap();
+        assert_eq!(
+            turn.text,
+            "Quiero revisar LinkedIn todos los días a las 08:00"
+        );
+    }
+    assert_eq!(
+        crate::history::active_conversation(&j.db).unwrap(),
+        Some(local)
+    );
+    let remote = crate::history::conversation_for_thread(&j.db, "remote-a").unwrap();
+    j.begin_turn("codex", "remote-a", "channel-turn").unwrap();
+    j.append_response(
+        "codex",
+        "remote-a",
+        "channel-turn",
+        Some("preparation"),
+        "Estoy preparando tu revisión",
+    )
+    .unwrap();
+    // Solo la respuesta de cierre del turno se selecciona, no la narración intermedia.
+    j.append_response(
+        "codex",
+        "remote-a",
+        "channel-turn",
+        Some("start-reply"),
+        "Ya inicié el trabajo; te aviso al terminar",
+    )
+    .unwrap();
+    j.finish_turn_with_result("codex", "remote-a", "channel-turn", true)
+        .unwrap();
+    let report = "ñ".repeat(6000);
+    notice(&j, remote, 901, &report);
+    notice(&j, local, 902, "LOCAL_PRIVATE_NOTICE");
+    let outgoing = crate::channels::notices(&j.db, "telegram:alice:9", 0).unwrap();
+    assert_eq!(outgoing.len(), 2);
+    assert_eq!(
+        outgoing[0].text,
+        "Ya inicié el trabajo; te aviso al terminar"
+    );
+    assert!(outgoing[0].is_response);
+    assert_eq!(outgoing[1].text, report);
+    assert!(
+        crate::channels::notices(&j.db, "telegram:bob:9", 0)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        crate::channels::notices(&j.db, "telegram:alice:9", outgoing[1].id)
+            .unwrap()
+            .is_empty()
+    );
+    let next = j
+        .prepare_user("codex", "remote-a", "Pausa el informe", None)
+        .unwrap();
+    assert_eq!(next.context.as_ref().unwrap().updates[0].text, report);
+    j.confirm_context("codex", "remote-a", next.batch_id.unwrap())
+        .unwrap();
+    assert!(
+        j.prepare_user("codex", "remote-a", "Consulta su estado", None)
+            .unwrap()
+            .context
+            .is_none()
+    );
+    assert!(
+        j.db.with_connection(|c| {
+            let tx = c.transaction()?;
+            j.activate_channel(&tx, "telegram:alice:9", "wrong-thread")?;
+            tx.commit()?;
+            Ok(())
+        })
+        .is_err()
+    );
+    assert_eq!(
+        j.channel_thread("telegram:alice:9").unwrap().as_deref(),
+        Some("remote-a")
+    );
+    assert_eq!(
+        crate::history::active_conversation(&j.db).unwrap(),
+        Some(local)
+    );
+}
+
+#[test]
 fn only_attributed_notices_from_the_active_session_are_injected_once() {
     let j = setup();
     let old = activate(&j, "old");
@@ -459,5 +565,38 @@ fn eligibility_write_failure_rolls_back_the_notice_and_its_receipt() {
     assert_eq!(
         scalar(&j.db, "SELECT count(*) FROM presence_delegation_messages"),
         0
+    );
+}
+
+#[test]
+fn next_user_request_after_a_complete_scheduled_report_is_preserved_and_injected_once() {
+    let j = setup();
+    let conversation = activate(&j, "current");
+    let report = "á".repeat(gennie_llm::notices::MAX_REPORT_CHARACTERS);
+    notice(&j, conversation, 1, &report);
+    let prepared = j
+        .prepare_user("codex", "current", "Pausa este informe", None)
+        .unwrap();
+    let context = prepared.context.unwrap();
+    assert_eq!(context.updates.len(), 1);
+    assert_eq!(context.updates[0].text, report);
+    assert!(context.validate().is_ok());
+    let batch = prepared.batch_id.unwrap();
+    j.confirm_context("codex", "current", batch).unwrap();
+    assert!(
+        j.prepare_user("codex", "current", "Gracias", None)
+            .unwrap()
+            .context
+            .is_none()
+    );
+    let messages = crate::history::load(&j.db, Some(conversation))
+        .unwrap()
+        .selected_messages;
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|m| m.text == "Pausa este informe")
+            .count(),
+        1
     );
 }

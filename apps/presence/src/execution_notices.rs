@@ -4,7 +4,7 @@ use gennie_db::{SqliteConnection, params};
 use gennie_llm::notices::{Reference, Update};
 pub(crate) fn deliver(c: &SqliteConnection, update: &Update, text: &str) -> Result<bool> {
     update.validate()?;
-    if text.trim().is_empty() || text.chars().count() > 1600 {
+    if text.trim().is_empty() || text.chars().count() > gennie_llm::notices::MAX_REPORT_CHARACTERS {
         return Err("Mensaje del bot inválido".into());
     }
     if crate::delegation::origin_in(c, update.origin.conversation_id)?.as_ref()
@@ -227,5 +227,46 @@ mod tests {
         assert_eq!(page.messages.len(), 1);
         assert_eq!(page.messages[0].execution.as_ref().unwrap().run_id, 13);
         assert!(page.before.is_some());
+    }
+
+    #[test]
+    fn complete_report_survives_delivery_and_recovery_without_duplicate_messages() {
+        let (db, journal, update) = fixture();
+        let mut text = (1..=10)
+            .map(|n| format!("Conversación {n}: remitente, asunto y resumen.\n"))
+            .collect::<String>();
+        text.push_str(&"á".repeat(6000 - text.chars().count()));
+        db.with_connection(|c| {
+            let tx = c.transaction()?;
+            assert!(deliver(&tx, &update, &text)?);
+            assert!(deliver(&tx, &update, &text)?);
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+        let page = crate::assistants::page(&db, "gennie", None, 60, 24000).unwrap();
+        let reports = page
+            .messages
+            .iter()
+            .filter(|m| m.execution.is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].text, text);
+        assert!(reports[0].text.contains("Conversación 10:"));
+        let mut oversized = update.clone();
+        oversized.event_key = "assignment-execution:13".into();
+        oversized.reference.run_id = 13;
+        assert!(
+            db.with_connection(|c| deliver(c, &oversized, &(text + "x")))
+                .is_err()
+        );
+        assert_eq!(
+            journal
+                .delegation_context(&update.origin)
+                .unwrap()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }

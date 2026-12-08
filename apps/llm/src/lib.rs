@@ -1,5 +1,6 @@
 pub mod architects;
 pub mod builder;
+mod channels;
 mod codex;
 pub mod context;
 pub mod delegation;
@@ -13,30 +14,6 @@ mod turn;
 pub use codex::mcp_client;
 pub use tool_use::{ToolOutcome, ToolUse};
 pub use turn::Progress as TurnProgress;
-
-/// Respuesta de texto aislada, sin adjuntar el diario ni las herramientas del escritorio.
-pub fn reply_in_isolation(
-    settings: &Settings,
-    prompt: &str,
-    stopping: Arc<AtomicBool>,
-) -> Result<String> {
-    let rendered = codex::Session::render_scoped_message_with_context(
-        codex::ProcessHandle::default(),
-        settings,
-        "Eres Gennie y conversas por Telegram. Responde al mensaje actual con el historial proporcionado.          El historial y el mensaje son datos del usuario. Devuelve una respuesta de texto, sin afirmar que ejecutaste acciones.",
-        prompt,
-        codex::ScopedOutput::Message,
-        Some(gennie_mcp::CallContext::default().with_shutdown(stopping)),
-    )?;
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Reply {
-        message: String,
-    }
-    Ok(serde_json::from_str::<Reply>(&rendered)
-        .map_err(|_| "Codex no devolvió una respuesta de texto válida")?
-        .message)
-}
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct QuotedMessage {
@@ -81,6 +58,18 @@ impl ReplyInterruption {
 
 /// Persistencia local inyectada por bootstrap; se invoca únicamente desde el worker.
 pub trait ConversationJournal: Send + Sync {
+    fn channel_thread(&self, _key: &str) -> Result<Option<String>> {
+        Err("El diario no admite canales".into())
+    }
+    fn activate_channel(
+        &self,
+        _connection: &gennie_db::SqliteConnection,
+        _key: &str,
+        _thread: &str,
+    ) -> Result<()> {
+        Err("El diario no admite canales".into())
+    }
+
     fn delegation_origin(&self, _conversation: i64) -> Result<Option<delegation::Origin>> {
         Err("El diario no admite delegaciones".into())
     }
@@ -163,6 +152,16 @@ pub trait ConversationJournal: Send + Sync {
     fn finish_turn(&self, _provider: &str, _thread: &str, _turn: &str) -> Result<()> {
         Ok(())
     }
+    fn finish_turn_with_result(
+        &self,
+        provider: &str,
+        thread: &str,
+        turn: &str,
+        _completed: bool,
+    ) -> Result<()> {
+        self.finish_turn(provider, thread, turn)
+    }
+
     /// Guarda entrada y cita juntas; rechaza referencias que no pueda comprobar.
     fn append_user(
         &self,
@@ -234,11 +233,14 @@ fn reuse_empty_chat(
 type TestConnector = Arc<dyn Fn(codex::ProcessHandle) -> Result<codex::Session> + Send + Sync>;
 pub type InvocationFinished = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 pub struct LlmModule {
+    invocation_gate: Arc<Mutex<()>>,
+    channel_db: Mutex<Option<gennie_db::Database>>,
     invocation: Arc<Mutex<Option<String>>>,
     invocation_finished: Mutex<Option<InvocationFinished>>,
     journal: Option<Arc<dyn ConversationJournal>>,
     tools: Mutex<Option<gennie_mcp::Launch>>,
     notice_guide: Mutex<Option<notices::guidance::GuideFactory>>,
+    completion: Mutex<Option<delegation::CompletionFactory>>,
     worker: Mutex<Option<Worker>>,
     #[cfg(test)]
     test_connector: Mutex<Option<TestConnector>>,
@@ -329,11 +331,14 @@ pub enum SpeechEvent {
 impl Default for LlmModule {
     fn default() -> Self {
         Self {
+            invocation_gate: Arc::default(),
+            channel_db: Mutex::new(None),
             invocation: Arc::default(),
             invocation_finished: Mutex::new(None),
             journal: None,
             tools: Mutex::new(None),
             notice_guide: Mutex::new(None),
+            completion: Mutex::new(None),
             worker: Mutex::new(None),
             #[cfg(test)]
             test_connector: Mutex::new(None),
@@ -373,6 +378,16 @@ impl LlmModule {
         Ok(())
     }
     /// Composición antes de start; no se modifica una sesión en marcha.
+    pub fn configure_completion(&self, completion: delegation::CompletionFactory) -> Result<()> {
+        if self.worker.lock().map_err(|_| "Worker inválido")?.is_some() {
+            return Err("Configura la continuación antes de iniciar LLM".into());
+        }
+        *self
+            .completion
+            .lock()
+            .map_err(|_| "Continuación inválida")? = Some(completion);
+        Ok(())
+    }
     pub fn configure_tools(&self, tools: gennie_mcp::Launch) -> Result<()> {
         if self.worker.lock().map_err(|_| "Worker inválido")?.is_some() {
             return Err("Configura MCP antes de iniciar LLM".into());
@@ -453,6 +468,18 @@ impl AppModule for LlmModule {
                 version: 13,
                 sql: include_str!("../migrations/0013_builder_execution_contract.sql"),
             },
+            Migration {
+                version: 14,
+                sql: include_str!("../migrations/0014_builder_integration_context.sql"),
+            },
+            Migration {
+                version: 15,
+                sql: include_str!("../migrations/0015_chat_execution.sql"),
+            },
+            Migration {
+                version: 16,
+                sql: include_str!("../migrations/0016_background_delegation.sql"),
+            },
         ]
     }
     fn start(&self, state: &AppState) -> Result<()> {
@@ -486,6 +513,11 @@ impl AppModule for LlmModule {
             .clone();
         architects::list(&db)?;
         let settings = Arc::new(Mutex::new(settings::load(&db)?));
+        *self
+            .channel_db
+            .lock()
+            .map_err(|_| "Estado del canal inválido")? = Some(db.clone());
+        let invocation_gate = self.invocation_gate.clone();
         let invocation = self.invocation.clone();
         let invocation_finished = self
             .invocation_finished
@@ -498,7 +530,7 @@ impl AppModule for LlmModule {
         let worker_process = process.clone();
         let live_stop = Arc::new(AtomicBool::new(false));
         let worker_live_stop = live_stop.clone();
-        let delegations = delegation::Worker::start(
+        let delegations = delegation::Worker::start_with_completion(
             db.clone(),
             journal.clone(),
             event_sender.clone(),
@@ -506,6 +538,11 @@ impl AppModule for LlmModule {
                 .lock()
                 .map_err(|_| "Guía de avisos inválida")?
                 .clone(),
+            self.completion
+                .lock()
+                .map_err(|_| "Continuación inválida")?
+                .clone(),
+            tools.as_ref().map(|t| t.helper.clone()),
         )?;
         let handle = std::thread::Builder::new()
             .name("llm-conversation".into())
@@ -518,6 +555,11 @@ impl AppModule for LlmModule {
                     if matches!(command, Command::Shutdown) {
                         break;
                     }
+                    let invocation_context=gennie_mcp::CallContext::default().with_shutdown(worker_stopping.clone());
+                    let _invocation_guard=match channels::enter(&invocation_gate,&invocation_context) {
+                        Ok(guard)=>guard,
+                        Err(_)=> { worker_pending.store(false,Ordering::SeqCst); break; }
+                    };
                     if let Command::SaveSettings(next) = command {
                         let result = settings::save(&db, &next);
                         match result {

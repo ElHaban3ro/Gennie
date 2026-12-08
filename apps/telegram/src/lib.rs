@@ -1,6 +1,13 @@
 //! Canal de Telegram con autorización local, diario y destinos independientes de la TUI.
 mod api;
+pub mod attachments;
+mod audio;
+pub mod channels;
+mod formatting;
+mod live;
+mod live_identity;
 mod store;
+pub mod tools;
 
 use api::{Api, Bot, Error, Transport};
 use gennie_core::{AppModule, AppState, Migration, Result};
@@ -76,6 +83,7 @@ type Respond =
 pub struct Telegram {
     token: Option<String>,
     respond: Arc<Respond>,
+    integration: Option<Arc<channels::Integration>>,
     shared: Arc<Shared>,
     worker: Mutex<Option<Worker>>,
 }
@@ -136,6 +144,7 @@ impl Telegram {
         Self {
             token,
             respond: Arc::new(respond),
+            integration: None,
             shared,
             worker: Mutex::new(None),
         }
@@ -154,11 +163,40 @@ impl AppModule for Telegram {
         "telegram"
     }
 
+    fn optional_dependencies(&self) -> &'static [&'static str] {
+        &["llm", "transcription"]
+    }
     fn migrations(&self) -> &'static [Migration] {
-        &[Migration {
-            version: 1,
-            sql: include_str!("../migrations/0001_telegram.sql"),
-        }]
+        &[
+            Migration {
+                version: 1,
+                sql: include_str!("../migrations/0001_telegram.sql"),
+            },
+            Migration {
+                version: 2,
+                sql: include_str!("../migrations/0002_channel_routes.sql"),
+            },
+            Migration {
+                version: 3,
+                sql: include_str!("../migrations/0003_live_channel_delivery.sql"),
+            },
+            Migration {
+                version: 4,
+                sql: include_str!("../migrations/0004_concise_delivery.sql"),
+            },
+            Migration {
+                version: 5,
+                sql: include_str!("../migrations/0005_formatted_delivery.sql"),
+            },
+            Migration {
+                version: 6,
+                sql: include_str!("../migrations/0006_audio_input.sql"),
+            },
+            Migration {
+                version: 7,
+                sql: include_str!("../migrations/0007_attachments.sql"),
+            },
+        ]
     }
 
     fn start(&self, state: &AppState) -> Result<()> {
@@ -201,15 +239,22 @@ impl AppModule for Telegram {
         let shared = self.shared.clone();
         let store = Store(state.db.clone());
         let reply = self.respond.clone();
+        let integration = self.integration.clone();
         let (wake, signal) = mpsc::sync_channel(1);
         shared.status("Conectando con Telegram…");
         let handle = std::thread::Builder::new()
             .name("telegram".into())
             .spawn(move || {
                 let _lock = lock;
-                if let Err(error) =
-                    work(&api, &store, &shared, &worker_stop, &signal, reply.as_ref())
-                {
+                if let Err(error) = work_integrated(
+                    &api,
+                    &store,
+                    &shared,
+                    &worker_stop,
+                    &signal,
+                    reply.as_ref(),
+                    integration.as_ref(),
+                ) {
                     shared.status(error.label());
                 }
             })?;
@@ -305,6 +350,17 @@ fn delay(signal: &mpsc::Receiver<()>, seconds: u64) {
     let _ = signal.recv_timeout(Duration::from_secs(seconds));
 }
 
+// Solo reintenta la lectura; nunca vuelve a enviar un efecto no confirmado.
+fn conflict_delay(shared: &Shared, signal: &mpsc::Receiver<()>, attempts: &mut u32) {
+    let seconds = 30_u64.saturating_mul(1_u64 << (*attempts).min(4)).min(300);
+    *attempts = attempts.saturating_add(1);
+    shared.status(&format!(
+        "Conflicto con otro receptor o webhook de Telegram; nueva comprobación en {seconds} s"
+    ));
+    delay(signal, seconds);
+}
+
+#[cfg(test)]
 fn work(
     api: &dyn Transport,
     store: &Store,
@@ -313,6 +369,18 @@ fn work(
     signal: &mpsc::Receiver<()>,
     reply: &Respond,
 ) -> std::result::Result<(), Error> {
+    work_integrated(api, store, shared, stop, signal, reply, None)
+}
+fn work_integrated(
+    api: &dyn Transport,
+    store: &Store,
+    shared: &Shared,
+    stop: &Arc<AtomicBool>,
+    signal: &mpsc::Receiver<()>,
+    reply: &Respond,
+    integration: Option<&Arc<channels::Integration>>,
+) -> std::result::Result<(), Error> {
+    let mut conflicts = 0;
     let bot = loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -320,7 +388,8 @@ fn work(
         match api.identity() {
             Ok(bot) if bot.id > 0 => break bot,
             Ok(_) => return Err(Error::Rejected),
-            Err(error @ (Error::Unauthorized | Error::Rejected | Error::Conflict)) => {
+            Err(Error::Conflict) => conflict_delay(shared, signal, &mut conflicts),
+            Err(error @ (Error::Unauthorized | Error::Rejected)) => {
                 return Err(error);
             }
             Err(error) => {
@@ -341,13 +410,35 @@ fn work(
         return Ok(());
     }
     shared.connected(&bot);
+    conflicts = 0;
     let mut offset = None;
+    let mut generation: Option<channels::Generation> = None;
+    let mut next_menu_poll = std::time::Instant::now();
     while !stop.load(Ordering::Acquire) {
+        if generation.as_ref().is_some_and(|g| g.finished()) {
+            if generation
+                .take()
+                .expect("Generación terminada")
+                .finish(store)
+                .is_err()
+            {
+                shared.status("No se pudo confirmar la respuesta generada de Telegram");
+                return Ok(());
+            }
+            shared.changed();
+        }
+        if let Some(integration) = integration
+            && store.forward_notices(bot.id, integration).is_err()
+        {
+            shared.status("No se pudieron preparar los avisos de Gennie para Telegram");
+            delay(signal, 3);
+            continue;
+        }
         for _ in 0..8 {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            match step(api, store, &bot, stop, reply) {
+            match step_integrated(api, store, &bot, stop, reply, integration, &mut generation) {
                 Ok(true) => shared.changed(),
                 Ok(false) => break,
                 Err(_) => {
@@ -359,10 +450,22 @@ fn work(
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        if generation.is_none()
+            && std::time::Instant::now() >= next_menu_poll
+            && let Some(live) = integration.and_then(|integration| integration.live.as_ref())
+        {
+            next_menu_poll = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            // El servicio de voz es opcional; un fallo de red no interrumpe al bot.
+            if let Ok(Some(offer)) = live.poll_menu(bot.id) {
+                generation =
+                    channels::Generation::start_menu(live.clone(), store, bot.id, offer).ok();
+            }
+        }
         match api.updates(offset) {
             Ok(updates) => match store.ingest(bot.id, &updates) {
                 Ok(next) => {
-                    offset = next;
+                    conflicts = 0;
+                    offset = next.or(offset);
                     shared.status("Conectado");
                     if next.is_some() {
                         shared.changed();
@@ -373,7 +476,8 @@ fn work(
                     delay(signal, 3);
                 }
             },
-            Err(error @ (Error::Unauthorized | Error::Conflict | Error::Rejected)) => {
+            Err(Error::Conflict) => conflict_delay(shared, signal, &mut conflicts),
+            Err(error @ (Error::Unauthorized | Error::Rejected)) => {
                 return Err(error);
             }
             Err(error) => {
@@ -392,6 +496,7 @@ fn work(
     Ok(())
 }
 
+#[cfg(test)]
 fn step(
     api: &dyn Transport,
     store: &Store,
@@ -399,22 +504,79 @@ fn step(
     stop: &Arc<AtomicBool>,
     reply: &Respond,
 ) -> Result<bool> {
+    step_integrated(api, store, bot, stop, reply, None, &mut None)
+}
+fn step_integrated(
+    api: &dyn Transport,
+    store: &Store,
+    bot: &Bot,
+    stop: &Arc<AtomicBool>,
+    reply: &Respond,
+    integration: Option<&Arc<channels::Integration>>,
+    generation: &mut Option<channels::Generation>,
+) -> Result<bool> {
     if let Some(job) = store.claim(bot.id, true)? {
-        match api.send(&job.destination(), &job.text) {
+        let message = match &job.formatted_reply {
+            Some(value) => serde_json::from_str(value)?,
+            None => formatting::Message::render(&job.text).bounded(),
+        };
+        let result = if let Some(id) = job.attachment_id {
+            api.send_attachment(&job.destination(), &store.attachment_for_delivery(id)?)
+        } else {
+            api.send(&job.destination(), &message.text, &message.entities)
+        };
+        match result {
             Ok(message_id) => store.sent(job.id, message_id)?,
             Err(Error::RateLimited(seconds)) => store.defer(job.id, seconds)?,
             Err(error) => store.failed(job.id, error == Error::Uncertain)?,
         }
         return Ok(true);
     }
+    if generation.is_some() {
+        return Ok(false);
+    }
     let Some(job) = store.claim(bot.id, false)? else {
         return Ok(false);
     };
-    let command = job.text.split_whitespace().next().unwrap_or_default();
+    let command_text = if job.audio_input.is_some() || job.media_input.is_some() {
+        ""
+    } else {
+        job.text.trim_start()
+    };
+    let command = command_text.split_whitespace().next().unwrap_or_default();
     let (text, remember, reset) = match command {
-        "/nuevo" if bot.has_topics_enabled => {
-            let name: String = job.text[command.len()..].trim().chars().filter(|c| !c.is_control()).take(128).collect();
-            let name = if name.is_empty() { "Nueva conversación" } else { &name };
+        "/live" => {
+            let Some(live) = integration.and_then(|integration| integration.live.as_ref()) else {
+                store.ready(
+                    job.id,
+                    "GPT Live aún no está configurado en Telegram.",
+                    false,
+                    false,
+                )?;
+                return Ok(true);
+            };
+            *generation = Some(channels::Generation::start_live(
+                live.clone(),
+                api,
+                store,
+                bot.id,
+                &job,
+            )?);
+            return Ok(true);
+        }
+
+        "/new" if bot.has_topics_enabled => {
+            let name: String = command_text[command.len()..]
+                .trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(128)
+                .collect();
+            let name = if name.is_empty() {
+                "Nueva conversación"
+            } else {
+                &name
+            };
             let message = match api.create_topic(job.chat_id, name) {
                 Ok(topic) => match bot.username.as_deref().filter(|name| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
                     Some(username) => format!("Creé el tema «{name}». Ábrelo aquí: https://t.me/{username}/{topic}"),
@@ -425,13 +587,67 @@ fn step(
             };
             (message, false, false)
         }
-        "/nuevo" => ("Inicié una conversación nueva en este tema.".into(), false, true),
-        "/start" | "/ayuda" => ("Escríbeme en este chat privado. Cada tema tiene su propio contexto. Usa /nuevo para empezar de cero en el tema actual.".into(), false, false),
+        "/new" => (
+            "Inicié una conversación nueva en este chat.".into(),
+            false,
+            true,
+        ),
+        "/start" | "/help" => {
+            let help = if bot.has_topics_enabled {
+                "Cada tema tiene su propio contexto. Usa /new Nombre para crear un tema."
+            } else {
+                "Escríbeme en este chat privado. Usa /new para empezar de cero."
+            };
+            let help = if integration.is_some_and(|integration| integration.live.is_some()) {
+                format!("{help} Usa /live para hablar en tiempo real.")
+            } else {
+                help.into()
+            };
+            (help, false, false)
+        }
         _ => {
+            if let Some(integration) = integration {
+                let request = store.channel_request(bot.id, &job)?;
+                *generation = Some(channels::Generation::start(
+                    job.id,
+                    (*integration).clone(),
+                    request,
+                    job.audio_input.as_ref().map(|reference| audio::Ingress {
+                        reference: reference.clone(),
+                        download: api.audio_download(),
+                        store: store.clone(),
+                        bot: bot.id,
+                        user: job.user_id,
+                        id: job.id,
+                    }),
+                    job.media_input
+                        .as_ref()
+                        .map(|reference| attachments::Ingress {
+                            reference: reference.clone(),
+                            download: api.audio_download(),
+                            store: store.clone(),
+                            bot: bot.id,
+                            user: job.user_id,
+                            id: job.id,
+                            root: integration.media_root.clone(),
+                        }),
+                )?);
+                return Ok(true);
+            }
+            if job.audio_input.is_some() || job.media_input.is_some() {
+                store.ready(job.id, "La transcripción local de audios no está disponible en esta integración de Telegram.", false, false)?;
+                return Ok(true);
+            }
             let history = store.history(bot.id, &job)?;
-            match reply(job.profile_id.as_deref(), &history, &job.text, stop.clone()) {
+            let response = reply(job.profile_id.as_deref(), &history, &job.text, stop.clone());
+            match response {
                 Ok(text) if !text.trim().is_empty() => (bounded_reply(&text), true, false),
-                _ => ("Gennie no pudo generar una respuesta. Puedes enviar una nueva consulta.".into(), false, false),
+                _ => (
+                    "Gennie no pudo generar una respuesta. Puedes enviar una nueva consulta."
+                        .into(),
+                    false,
+                    false,
+                ),
             }
         }
     };

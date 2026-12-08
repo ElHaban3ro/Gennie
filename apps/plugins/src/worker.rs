@@ -4,6 +4,15 @@ use gennie_mcp::{Registry, Server};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
+#[derive(Debug)]
+struct TurnBudgetExhausted;
+impl std::fmt::Display for TurnBudgetExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Se agotó solo el presupuesto de herramientas de este turno. Termina el turno; el host continuará con presupuesto nuevo.")
+    }
+}
+impl std::error::Error for TurnBudgetExhausted {}
+
 pub(crate) fn run(controller: Controller) {
     controller.notify();
     let mut next_reconciliation = Instant::now();
@@ -885,11 +894,33 @@ fn scoped_tools(
             .clone();
         definition["name"] = json!(name);
         definition["description"] = json!(if name == "plugin_candidate" {
-            "Lee/guarda únicamente el candidato de este trabajo (action get/save). Incluye cobertura en description, capacidades en capabilities y límites en limitations. No modifica el plugin publicado; expected_revision=0 si no existe candidato. El transporte http exige una respuesta JSON y extrae con JSON Pointer; no sirve para HTML o texto sin JSON. Para una página HTML utiliza transport page con selector CSS observado y result_type string o array. Para leer la bandeja de Gmail, usa gmail_inbox (origin https://mail.google.com, path /mail/u/0/, parameters pagina entero 1..100, result_type object); busca in:inbox y pagina sin editar mensajes; cada conversación indica no_leida true/false o null si no se conoce, y sus fallos no requieren revisión. Si ya hay una pestaña abierta con URL exacta y basta extraer texto, usa observe: no navega ni hace clic, y los fallos no necesitan revisión humana. Usa sequence para pasos fijos controlados. Las funciones antiguas program pueden guardarse durante la migración, pero no ejecutarse ni publicarse: sustitúyelas por transportes controlados compatibles con el objetivo; si ninguno lo cubre, explica la limitación. Comprueba el tipo real de respuesta antes de guardar y verificar."
+            "Lee/guarda únicamente el candidato de este trabajo (action get/save). Incluye cobertura en description, capacidades en capabilities y límites en limitations. No modifica el plugin publicado; expected_revision=0 si no existe candidato. El transporte http exige una respuesta JSON y extrae con JSON Pointer; no sirve para HTML o texto sin JSON. Para una página HTML utiliza transport page con selector CSS observado y result_type string o array. Para leer la bandeja de Gmail, usa gmail_inbox (origin https://mail.google.com, path /mail/u/0/, parameters pagina entero 1..100, result_type object); busca in:inbox por defecto y pagina sin editar mensajes; puede declarar el parámetro consulta string para representar una búsqueda nativa, sin código ni selectores; un vacío requiere evidencia explícita de la vista; cada conversación indica no_leida true/false o null si no se conoce, y sus fallos no requieren revisión. Si ya hay una pestaña abierta con URL exacta y basta extraer texto, usa observe: no navega ni hace clic, y los fallos no necesitan revisión humana. Usa sequence para pasos fijos controlados. Las funciones antiguas program pueden guardarse durante la migración, pero no ejecutarse ni publicarse: sustitúyelas por transportes controlados compatibles con el objetivo; si ninguno lo cubre, explica la limitación. Comprueba el tipo real de respuesta antes de guardar y verificar."
         } else {
-            "Ejecuta y verifica una función del candidato (action verify/run). Solo verify satisfactorio deja evidencia. Usa plugin_id y revisión del candidato. runtime.read y runtime.action son funciones inyectadas en code, no herramientas MCP separadas. runtime.read ejecuta su bloque una sola vez y no garantiza que carezca de efectos. En Gmail conserva el estado de lectura: abrir conversaciones puede marcarlas como leídas; usa una vía de solo lectura comprobada y, si no está disponible, informa la limitación sin ejecutar esa navegación. authentication_required necesita acceso humano; no lo confundas con 403 o fallo de transporte."
+            "Ejecuta y verifica una función del candidato (action verify/run). Solo verify satisfactorio deja evidencia. Usa plugin_id y revisión del candidato. Usa los transportes controlados del esquema vigente; el código programable anterior no se ejecuta. Respeta las restricciones acordadas con el usuario: abrir conversaciones puede marcarlas como leídas. Si pidió conservar ese estado, usa una vía comprobada que lo preserve o informa la limitación; si autorizó la lectura normal, no impongas esa restricción adicional. La autorización de lectura no autoriza envíos ni cambios de etiquetas. authentication_required necesita acceso humano; no lo confundas con 403 o fallo de transporte."
         });
         if name == "plugin_candidate" {
+            // El adaptador restringe el alcance, pero conserva el contrato técnico vivo.
+            let properties = &definition["inputSchema"]["properties"]["manifest"]["properties"]["functions"]
+                ["items"]["properties"];
+            let details = properties
+                .as_object()
+                .into_iter()
+                .flat_map(|properties| properties.values())
+                .filter_map(|property| property["description"].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let shared = source
+                .iter()
+                .find(|tool| tool.definition["name"] == original)
+                .unwrap();
+            definition["description"] = json!(format!(
+                "{} Contrato técnico vigente (las operaciones siguen restringidas a get/save del candidato): {} {}",
+                definition["description"].as_str().unwrap_or_default(),
+                shared.definition["description"]
+                    .as_str()
+                    .unwrap_or_default(),
+                details
+            ));
             if job.origin == "https://www.linkedin.com" {
                 definition["description"] = json!(format!(
                     "{} Para el detalle de una conversación de LinkedIn ya abierta, usa observe con la ruta e identidad observadas y el selector comprobado del panel de mensajes. La receta page con /messaging/thread/{{id}}/ y main agotó el tiempo al abrir una pestaña nueva. Si el intento figura como unknown, la lectura sobre una pestaña abierta evita repetir esa navegación. Describe el alcance comprobado: lectura de hilos abiertos. Ni el listado ni el detalle verifican el envío de respuestas.",
@@ -1077,7 +1108,7 @@ _context.check()?;
                     let observed_args = args.clone();
                     let result = (tool.call)(args, context);
                     let category = match &result {
-                        Err(error) if error.is::<gennie_browser::BusyError>() => None,
+                        Err(error) if error.is::<gennie_browser::BusyError>() || error.is::<TurnBudgetExhausted>() => None,
                         Err(_) => Some("tool_error"),
                         Ok(value) => match value["status"].as_str() {
                             Some("authentication_required") => Some("authentication_required"),
@@ -1098,6 +1129,13 @@ _context.check()?;
                     result
                 }),
             }
+        })
+        .map(|tool| Tool {
+            definition:tool.definition,
+            call:Box::new(move |args,context| match (tool.call)(args,context) {
+                Err(error) if error.is::<TurnBudgetExhausted>() => Ok(json!({"status":"turn_budget_exhausted","executed":false,"instruction":"Esta respuesta es control de flujo, no datos ni fallo de la web. Termina el turno conservando candidato y próximo experimento; el host continuará automáticamente con presupuesto nuevo."})),
+                result=>result,
+            }),
         })
         .collect()
 }
@@ -1189,7 +1227,7 @@ fn gate(controller: &Controller, job: &Job, calls: &AtomicU64) -> Result<()> {
         return Err("El trabajo está pausado, cancelado o terminado".into());
     }
     if calls.fetch_add(1, Ordering::AcqRel) >= 80 {
-        return Err("Se agotó solo el presupuesto de herramientas de este turno. No es un bloqueo del trabajo: termina el turno y el host continuará automáticamente con presupuesto nuevo".into());
+        return Err(TurnBudgetExhausted.into());
     }
     Ok(())
 }
@@ -1290,6 +1328,20 @@ mod retry_tests {
         assert!(description.contains("página HTML utiliza transport page"));
         assert!(description.contains("Investiga si la cuenta o perfil activo"));
         assert!(description.contains("Si no corresponde"));
+        assert!(description.contains("read_flow"));
+        assert!(description.contains("/steps/nombre/data"));
+        assert!(description.contains("max_items:1..100"));
+        assert!(description.contains("read_only"));
+        let run_description = tools
+            .iter()
+            .find(|t| t.definition["name"] == "plugin_candidate_test")
+            .unwrap()
+            .definition["description"]
+            .as_str()
+            .unwrap();
+        assert!(run_description.contains("restricciones acordadas"));
+        assert!(!run_description.contains("En Gmail conserva el estado de lectura"));
+
         let tool = tools
             .iter()
             .find(|t| t.definition["name"] == "browser_navigate")
@@ -1303,6 +1355,60 @@ mod retry_tests {
         assert!(saved.summary.contains("falló repetidamente"));
         assert!(!saved.summary.contains("private-value"));
         assert_eq!(saved.attempts, 1);
+    }
+    #[test]
+    fn turn_budget_control_preserves_build_and_next_turn() {
+        let (store, _, job) = running_build();
+        let root = std::env::temp_dir().join("gennie-turn-budget-test");
+        let browser =
+            gennie_browser::BrowserModule::new(root.clone()).with_database(store.0.clone());
+        store
+            .0
+            .migrate("browser", gennie_core::AppModule::migrations(&browser))
+            .unwrap();
+        let module = PluginsModule::new(
+            store.0.clone(),
+            browser.controller(),
+            Arc::new(TestJournal),
+            crate::AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
+            root.join("unused"),
+            root,
+        );
+        let controller = module.controller();
+        controller.0.enabled.store(true, Ordering::Release);
+        controller.0.mcp.start().unwrap();
+        let calls = Arc::new(AtomicU64::new(80));
+        let tools = scoped_tools(
+            &controller,
+            &job,
+            "unused",
+            calls.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(Mutex::new(strategy::BuildStrategy::default())),
+        );
+        let snapshot = tools
+            .iter()
+            .find(|t| t.definition["name"] == "browser_snapshot")
+            .unwrap();
+        for _ in 0..4 {
+            let result = (snapshot.call)(json!({}), gennie_mcp::CallContext::default()).unwrap();
+            assert_eq!(result["status"], "turn_budget_exhausted");
+            assert_eq!(result["executed"], false);
+        }
+        assert_eq!(store.get(job.id).unwrap().state, "running");
+        calls.store(0, Ordering::Release);
+        let investigate = tools
+            .iter()
+            .find(|t| t.definition["name"] == "plugin_build_investigate")
+            .unwrap();
+        let result = (investigate.call)(
+            json!({"capability":"read","hypothesis":"fresh_turn"}),
+            gennie_mcp::CallContext::default(),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "investigating");
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        controller.0.mcp.stop().unwrap();
     }
     #[test]
     fn baseline_alternating_scoped_failures_leave_job_running() {

@@ -718,7 +718,7 @@ fn dictation_settings_are_rejected_while_live_suspends_dictation_events() {
 }
 
 #[test]
-fn telegram_default_reuses_model_without_reusing_desktop_identity_or_permissions() {
+fn telegram_default_uses_the_same_bot_profile_and_permissions() {
     let fixture = Fixture::new();
     fixture.seed_selection();
     let mut backend = fixture.open();
@@ -731,13 +731,9 @@ fn telegram_default_reuses_model_without_reusing_desktop_identity_or_permissions
     gennie_llm::architects::save(db, &desktop).unwrap();
 
     let settings = telegram_settings(db, None).unwrap();
-    assert_eq!(settings.model, desktop.model);
-    assert!(settings.personality.is_empty() && settings.instructions.is_empty());
-    assert!(
-        !settings.read_files
-            && !settings.write_files
-            && !settings.run_commands
-            && !settings.local_actions
+    assert_eq!(
+        settings,
+        gennie_llm::architects::runtime_settings(db, gennie_llm::architects::Role::Bot).unwrap()
     );
     assert!(telegram_settings(db, Some(&desktop.id)).is_err());
     assert!(backend.snapshot.telegram.bot_id.is_none());
@@ -1183,12 +1179,13 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
         serde_json::from_str(&backend.architect_request(r#"{"action":"list"}"#).unwrap()).unwrap();
     assert_eq!(result["profiles"].as_array().unwrap().len(), 3);
     let mut helper = result["profiles"][1].clone();
+    let previous_revision = helper["revision"].as_i64().unwrap();
     helper["personality"] = serde_json::json!("Metódico");
     helper["model"] = serde_json::json!("helper-model");
     let request = serde_json::json!({"action":"save","profile":helper}).to_string();
     let saved: serde_json::Value =
         serde_json::from_str(&backend.architect_request(&request).unwrap()).unwrap();
-    assert_eq!(saved["profile"]["revision"], 2);
+    assert_eq!(saved["profile"]["revision"], previous_revision + 1);
     assert!(backend.architect_request(&request).is_err());
     assert_eq!(backend.llm.as_ref().unwrap().settings().model, "gpt-6-luna");
     assert_eq!(

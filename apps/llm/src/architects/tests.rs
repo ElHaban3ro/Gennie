@@ -10,6 +10,99 @@ fn database() -> Database {
 }
 
 #[test]
+fn background_contract_preserves_profile_preferences_and_does_not_reseed_edits() {
+    let module = LlmModule::default();
+    for full in [false, true] {
+        let db = Database::memory().unwrap();
+        db.migrate(module.name(), &module.migrations()[..15])
+            .unwrap();
+        let mut bot = load(&db, Role::Bot).unwrap();
+        bot.model = "kept-model".into();
+        bot.effort = Some("medium".into());
+        bot.personality = "Mi tono".into();
+        bot.instructions = if full {
+            "x".repeat(64000)
+        } else {
+            "Mi instrucción propia".into()
+        };
+        let saved = save(&db, &bot).unwrap();
+        let helper = load(&db, Role::Helper).unwrap();
+        db.migrate(module.name(), module.migrations()).unwrap();
+        let mut migrated = load(&db, Role::Bot).unwrap();
+        assert_eq!(migrated.model, saved.model);
+        assert_eq!(migrated.effort, saved.effort);
+        assert_eq!(migrated.personality, saved.personality);
+        assert_eq!(migrated.run_commands, saved.run_commands);
+        assert_eq!(migrated.local_actions, saved.local_actions);
+        assert_eq!(load(&db, Role::Helper).unwrap(), helper);
+        if full {
+            assert_eq!(migrated, saved);
+        } else {
+            assert!(migrated.instructions.starts_with(&saved.instructions));
+            assert!(
+                migrated
+                    .instructions
+                    .contains("No esperes con plugin_build_wait")
+            );
+        }
+        migrated.instructions = "Edición posterior".into();
+        let edited = save(&db, &migrated).unwrap();
+        db.migrate(module.name(), module.migrations()).unwrap();
+        assert_eq!(load(&db, Role::Bot).unwrap(), edited);
+    }
+}
+
+#[test]
+fn builder_integration_guidance_preserves_settings_and_custom_instructions() {
+    let module = LlmModule::default();
+    let db = Database::memory().unwrap();
+    db.migrate(module.name(), &module.migrations()[..13])
+        .unwrap();
+    let mut helper = load(&db, Role::Helper).unwrap();
+    helper.model = "gpt-6.2-sol".into();
+    helper.effort = Some("medium".into());
+    helper
+        .instructions
+        .push_str("\nPreferencia propia conservada.");
+    let saved = save(&db, &helper).unwrap();
+    let bot = load(&db, Role::Bot).unwrap();
+    db.migrate(module.name(), &module.migrations()[..14])
+        .unwrap();
+    let migrated = load(&db, Role::Helper).unwrap();
+    assert!(
+        migrated
+            .instructions
+            .starts_with("## Comprobaciones generales de integración")
+    );
+    assert!(migrated.instructions.ends_with(&saved.instructions));
+    assert_eq!(migrated.model, saved.model);
+    assert_eq!(migrated.effort, saved.effort);
+    assert_eq!(migrated.personality, saved.personality);
+    assert_eq!(migrated.read_files, saved.read_files);
+    assert_eq!(migrated.write_files, saved.write_files);
+    assert_eq!(migrated.run_commands, saved.run_commands);
+    assert_eq!(migrated.local_actions, saved.local_actions);
+    assert_eq!(migrated.revision, saved.revision + 1);
+    assert_eq!(load(&db, Role::Bot).unwrap(), bot);
+    db.migrate(module.name(), &module.migrations()[..14])
+        .unwrap();
+    assert_eq!(load(&db, Role::Helper).unwrap(), migrated);
+}
+
+#[test]
+fn builder_integration_guidance_does_not_truncate_a_full_custom_prompt() {
+    let module = LlmModule::default();
+    let db = Database::memory().unwrap();
+    db.migrate(module.name(), &module.migrations()[..13])
+        .unwrap();
+    let mut helper = load(&db, Role::Helper).unwrap();
+    helper.instructions = "x".repeat(64000);
+    let saved = save(&db, &helper).unwrap();
+    db.migrate(module.name(), module.migrations()).unwrap();
+    assert_eq!(load(&db, Role::Helper).unwrap(), saved);
+}
+
+#[test]
 fn builder_migration_removes_obsolete_execution_contract_and_preserves_custom_text() {
     let module = LlmModule::default();
     let db = Database::memory().unwrap();
@@ -152,7 +245,7 @@ fn owned_config_migration_preserves_legacy_edits_and_does_not_reseed_after_save(
     assert!(bot.instructions.contains("Mis instrucciones anteriores"));
     assert_eq!(bot.model, "kept-model");
     assert_eq!(bot.effort.as_deref(), Some("medium"));
-    assert_eq!(bot.revision, 8);
+    assert_eq!(bot.revision, 10); // Incluye el contrato de delegaciones en segundo plano.
     // Un texto mayor que el antiguo límite se guarda y se devuelve íntegro.
     bot.instructions = "Texto propio 🐧\n".repeat(700);
     let saved = save(&db, &bot).unwrap();
@@ -195,7 +288,7 @@ fn conflicts_and_mirror_failure_roll_back_both_preferences_and_revision() {
     bot.personality = "Habla con claridad 🐧".into();
     bot.instructions = "Explica tus resultados.".into();
     let saved = save(&db, &bot).unwrap();
-    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.revision, bot.revision + 1);
     assert!(save(&db, &bot).is_err());
     db.with_connection(|c| {c.execute_batch("CREATE TRIGGER fail_mirror BEFORE UPDATE ON llm_preferences BEGIN SELECT RAISE(ABORT, 'fixture'); END;")?;Ok(())}).unwrap();
     let mut next = saved.clone();
@@ -332,7 +425,7 @@ fn expandable_catalog_keeps_bases_and_reuses_independent_instances_by_id() {
     let before = custom.clone();
     custom.instructions = "Comprueba fuentes".into();
     let saved = save(&db, &custom).unwrap();
-    assert_eq!(saved.revision, 2);
+    assert_eq!(saved.revision, custom.revision + 1);
     assert!(save(&db, &before).is_err());
     assert_eq!(load_by_id(&db, &saved.id).unwrap(), saved);
     assert_eq!(
@@ -420,7 +513,7 @@ fn expansion_migration_preserves_referenced_bases_and_all_their_settings() {
     }).unwrap();
     db.migrate(module.name(), module.migrations()).unwrap();
     let bot = load(&db, Role::Bot).unwrap();
-    assert_eq!(bot.revision, 7);
+    assert_eq!(bot.revision, 9); // Activación y delegación cambian el contrato, no las preferencias.
     assert!(bot.personality.ends_with("Configurado"));
     assert!(bot.instructions.contains("Conservar"));
     assert_eq!(bot.model, "saved-model");
@@ -443,4 +536,68 @@ fn expansion_migration_preserves_referenced_bases_and_all_their_settings() {
     // Segunda migración idempotente: no recrea ni restablece perfiles.
     db.migrate(module.name(), module.migrations()).unwrap();
     assert_eq!(load(&db, Role::Bot).unwrap(), bot);
+}
+
+#[test]
+fn chat_execution_migration_preserves_customizations_and_technical_preferences() {
+    let module = LlmModule::default();
+    let db = Database::memory().unwrap();
+    db.migrate(module.name(), &module.migrations()[..14])
+        .unwrap();
+    let mut bot = load(&db, Role::Bot).unwrap();
+    bot.model = "gpt-6.2-sol".into();
+    bot.effort = Some("medium".into());
+    bot.instructions
+        .push_str("\nPreferencia propia conservada.");
+    let saved = save(&db, &bot).unwrap();
+    let helper = load(&db, Role::Helper).unwrap();
+    db.migrate(module.name(), &module.migrations()[..15])
+        .unwrap();
+    let migrated = load(&db, Role::Bot).unwrap();
+    assert!(
+        migrated
+            .instructions
+            .contains("assignments_execution_activate")
+    );
+    assert!(
+        !migrated
+            .instructions
+            .contains("No puedes activarla mediante estas herramientas.")
+    );
+    assert!(
+        !migrated
+            .instructions
+            .contains("ni actives políticas desde el modelo")
+    );
+    assert!(
+        migrated
+            .instructions
+            .ends_with("Preferencia propia conservada.")
+    );
+    assert_eq!(migrated.model, saved.model);
+    assert_eq!(migrated.effort, saved.effort);
+    assert_eq!(migrated.personality, saved.personality);
+    assert_eq!(migrated.read_files, saved.read_files);
+    assert_eq!(migrated.write_files, saved.write_files);
+    assert_eq!(migrated.run_commands, saved.run_commands);
+    assert_eq!(migrated.local_actions, saved.local_actions);
+    assert_eq!(migrated.revision, saved.revision + 1);
+    assert_eq!(load(&db, Role::Helper).unwrap(), helper);
+    db.migrate(module.name(), &module.migrations()[..15])
+        .unwrap();
+    assert_eq!(load(&db, Role::Bot).unwrap(), migrated);
+}
+#[test]
+fn chat_execution_migration_does_not_truncate_full_custom_prompts() {
+    let module = LlmModule::default();
+    let db = Database::memory().unwrap();
+    db.migrate(module.name(), &module.migrations()[..14])
+        .unwrap();
+    let mut bot = load(&db, Role::Bot).unwrap();
+    bot.instructions = "No puedes activarla mediante estas herramientas.".into();
+    bot.instructions
+        .push_str(&"x".repeat(64000 - bot.instructions.len()));
+    let saved = save(&db, &bot).unwrap();
+    db.migrate(module.name(), module.migrations()).unwrap();
+    assert_eq!(load(&db, Role::Bot).unwrap(), saved);
 }

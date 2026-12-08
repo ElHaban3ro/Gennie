@@ -863,3 +863,166 @@ fn bot_unavailability_retains_results_without_stopping_authorized_future_occurre
     assert!(!c.flush_notice().unwrap());
     assert_eq!(runtime.accepted.lock().unwrap().len(), 2);
 }
+
+#[test]
+fn scheduled_report_keeps_the_last_of_ten_records() {
+    let (c, clock, runtime, reference) = setup();
+    let mut cfg = configuration(reference);
+    cfg.delivery = Some(runtime.notice_origin(None).unwrap());
+    let rows: Vec<Value> = (1..=10)
+        .map(|id| json!({"id":id,"message":format!("registro-{id}: {}", "x".repeat(5000))}))
+        .collect();
+    *runtime.response.lock().unwrap() = Some(json!({"status":"ok","data":rows}));
+    c.configure(cfg).unwrap();
+    clock.fetch_add(60, Ordering::SeqCst);
+    c.step().unwrap();
+    let notice = c.0.store.next_execution_notice().unwrap().unwrap();
+    assert!(!notice.observation_truncated);
+    assert!(notice.observation.unwrap().contains("registro-10"));
+    assert_eq!(runtime.effects.load(Ordering::SeqCst), 1);
+}
+
+fn chat_tools(controller: &Controller, epoch: Option<i64>) -> Vec<gennie_mcp::Tool> {
+    let controller = controller.clone();
+    chat::tools(
+        Arc::new(move || Ok(controller.clone())),
+        Arc::new(move || {
+            Ok(epoch.map(|epoch| crate::proposals::Origin {
+                conversation_id: 3,
+                epoch,
+            }))
+        }),
+    )
+}
+fn chat_call(tools: &[gennie_mcp::Tool], name: &str, value: Value) -> Result<Value> {
+    (tools
+        .iter()
+        .find(|t| t.definition["name"] == name)
+        .unwrap()
+        .call)(value)
+}
+fn chat_activation(reference: &Reference) -> Value {
+    json!({"assignment":reference,"expected_policy_revision":0,"target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{"private":"NOT_IN_METADATA"}})
+}
+#[test]
+fn chat_activation_schedules_delivers_once_and_pauses_without_ui() {
+    let (controller, clock, runtime, reference) = setup();
+    let tools = chat_tools(&controller, Some(1));
+    let active = chat_call(
+        &tools,
+        "assignments_execution_activate",
+        chat_activation(&reference),
+    )
+    .unwrap();
+    assert_eq!(active["execution_activated"], true);
+    assert_eq!(active["enabled"], true);
+    assert_eq!(active["next_at"], "2026-10-29T13:00:00Z");
+    assert_eq!(runtime.effects.load(Ordering::SeqCst), 0);
+    assert!(
+        chat_call(
+            &tools,
+            "assignments_execution_activate",
+            chat_activation(&reference)
+        )
+        .is_err()
+    );
+    let listed = chat_call(
+        &tools,
+        "assignments_execution_policies",
+        json!({"assignment_id":reference.id}),
+    )
+    .unwrap();
+    assert_eq!(listed["policies"][0]["delivers_here"], true);
+    assert!(!listed.to_string().contains("NOT_IN_METADATA"));
+    clock.store(
+        schedule::epoch("2026-10-29T13:00:00Z").unwrap(),
+        Ordering::SeqCst,
+    );
+    assert!(controller.step().unwrap());
+    assert!(!controller.step().unwrap());
+    assert_eq!(runtime.effects.load(Ordering::SeqCst), 1);
+    controller.flush_notice().unwrap();
+    assert_eq!(
+        runtime.accepted.lock().unwrap()[0]
+            .destination
+            .conversation_id,
+        3
+    );
+    let paused = chat_call(
+        &tools,
+        "assignments_execution_pause",
+        json!({"assignment_id":reference.id,"policy_id":active["id"],"expected_revision":1}),
+    )
+    .unwrap();
+    assert_eq!(paused["enabled"], false);
+}
+#[test]
+fn chat_activation_rejects_forged_destinations_and_stale_sessions() {
+    let (controller, _, runtime, reference) = setup();
+    for epoch in [None, Some(2)] {
+        assert!(
+            chat_call(
+                &chat_tools(&controller, epoch),
+                "assignments_execution_activate",
+                chat_activation(&reference)
+            )
+            .is_err()
+        );
+    }
+    let mut forged = chat_activation(&reference);
+    forged["delivery"] = json!({"conversation_id":999});
+    assert!(
+        chat_call(
+            &chat_tools(&controller, Some(1)),
+            "assignments_execution_activate",
+            forged
+        )
+        .is_err()
+    );
+    assert_eq!(
+        policies(&controller, reference.id)["policies"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(runtime.effects.load(Ordering::SeqCst), 0);
+}
+#[test]
+fn chat_activation_cannot_bypass_document_changes_or_uncertain_effects() {
+    let (controller, clock, runtime, reference) = setup();
+    let tools = chat_tools(&controller, Some(1));
+    let mut wrong = chat_activation(&reference);
+    wrong["target"]["function"] = json!("write");
+    assert!(chat_call(&tools, "assignments_execution_activate", wrong).is_err());
+    let active = chat_call(
+        &tools,
+        "assignments_execution_activate",
+        chat_activation(&reference),
+    )
+    .unwrap();
+    runtime.uncertain.store(true, Ordering::SeqCst);
+    clock.store(
+        schedule::epoch("2026-10-29T13:00:00Z").unwrap(),
+        Ordering::SeqCst,
+    );
+    assert!(controller.step().unwrap());
+    let mut again = chat_activation(&reference);
+    again["expected_policy_revision"] = active["revision"].clone();
+    assert!(chat_call(&tools, "assignments_execution_activate", again).is_err());
+    assert_eq!(runtime.effects.load(Ordering::SeqCst), 1);
+    let record = controller.0.store.get(reference.id).unwrap();
+    controller
+        .0
+        .store
+        .update(reference.id, record.revision, record.document)
+        .unwrap();
+    assert!(
+        chat_call(
+            &tools,
+            "assignments_execution_activate",
+            chat_activation(&reference)
+        )
+        .is_err()
+    );
+}

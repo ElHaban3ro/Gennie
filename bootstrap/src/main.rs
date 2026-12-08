@@ -47,7 +47,9 @@ fn main() {
             }
             return;
         }
-        let helper = flag == "--prepare-model" || flag == "--transcription-worker";
+        let helper = flag == "--prepare-model"
+            || flag == "--transcription-worker"
+            || flag == "--transcribe-audio";
         if helper {
             let result = (|| -> gennie_core::Result<()> {
                 let path = arguments
@@ -56,6 +58,18 @@ fn main() {
                     .ok_or("Falta ruta del modelo")?;
                 if flag == "--prepare-model" {
                     gennie_transcription::model::prepare(&path, gennie_transcription::worker_emit)
+                } else if flag == "--transcribe-audio" {
+                    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--audio-pcm")) {
+                        return Err("Falta el audio PCM".into());
+                    }
+                    let pcm = arguments
+                        .next()
+                        .map(std::path::PathBuf::from)
+                        .ok_or("Falta el audio PCM")?;
+                    if arguments.next().is_some() {
+                        return Err("Argumentos sobrantes".into());
+                    }
+                    gennie_transcription::run_file_worker(&path, &pcm)
                 } else {
                     let microphone = match arguments.next() {
                         Some(flag) if flag == "--microphone" => Some(
@@ -75,7 +89,7 @@ fn main() {
                 }
             })();
             if let Err(error) = result {
-                // Mensaje dirigido al globo, nunca audio ni transcripción en logs.
+                // Estado para el padre; nunca audio ni transcripción en logs.
                 let message = if flag == "--prepare-model" {
                     "No se pudo descargar/verificar Nemotron. Revisa conexión y espacio; reintenta desde Transcripción".to_string()
                 } else {

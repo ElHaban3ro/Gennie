@@ -18,6 +18,15 @@ pub(crate) struct Ticket {
     gate: Arc<Mutex<()>>,
 }
 impl Ticket {
+    pub(crate) fn channel(context: gennie_mcp::CallContext) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Self {
+            id: format!("channel-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
+            context,
+            gate: Default::default(),
+        }
+    }
+
     /// Solo observación/commit/ack cortos; nunca ejecutar red dentro del gate.
     pub fn observe<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
         let _guard = self

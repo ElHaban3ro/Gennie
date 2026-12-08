@@ -877,11 +877,21 @@ dependencies = [
 name = "gennie-telegram"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "gennie-config",
  "gennie-core",
  "gennie-db",
+ "gennie-llm",
+ "gennie-mcp",
+ "gennie-presence",
+ "image",
+ "jsonschema",
+ "pulldown-cmark",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

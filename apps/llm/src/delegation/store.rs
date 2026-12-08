@@ -43,6 +43,14 @@ impl Store {
             tx.commit()?; Ok(result)
         })
     }
+    pub fn record_completion_tools(&self, update: &Update, names: &[String]) -> Result<()> {
+        self.0.with_connection(|c| {
+            let config:String=c.query_row("SELECT render_config FROM llm_delegation_updates WHERE event_key=?1 AND state='rendering' AND render_attempted_at IS NOT NULL",[&update.event_key],|r|r.get(0))?;
+            let mut config:serde_json::Value=serde_json::from_str(&config)?;
+            config["capabilities"]=serde_json::json!(names);config["operation"]=serde_json::json!("complete_delegation");
+            c.execute("UPDATE llm_delegation_updates SET render_config=?2 WHERE event_key=?1",params![update.event_key,config.to_string()])?;Ok(())
+        })
+    }
     pub fn reserve_render(&self, update: &Update, bot: &architects::Profile) -> Result<()> {
         let config=serde_json::json!({"provider":bot.provider,"model":bot.model,"effort":bot.effort,"capabilities":[],"turn_timeout_seconds":TURN_TIMEOUT_SECONDS}).to_string();
         self.0.with_connection(|c| {
