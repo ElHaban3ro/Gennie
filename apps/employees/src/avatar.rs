@@ -10,10 +10,7 @@ pub const MAX_SOURCE_BYTES: usize = 5 * 1024 * 1024;
 pub fn save_profile(db: &Database, id: &str, name: &str, avatar: Option<&[u8]>) -> Result<()> {
     let name = crate::appearance::validate_name(name)?;
     // La decodificación no mantiene la conexión bloqueada ni una transacción abierta.
-    let normalized = avatar
-        .filter(|bytes| !bytes.is_empty())
-        .map(normalize)
-        .transpose()?;
+    let normalized = prepare_update(avatar)?;
     db.with_connection(|c| {
         let tx = c.transaction()?;
         let changed = tx.execute(
@@ -41,6 +38,13 @@ pub fn load(db: &Database, id: &str, revision: i64) -> Result<Vec<u8>> {
         let row = rows.next()?.ok_or("La imagen cambió o ya no está disponible; vuelve a abrir el perfil")?;
         Ok(row.get(0)?)
     })
+}
+
+pub(crate) fn prepare_update(avatar: Option<&[u8]>) -> Result<Option<Vec<u8>>> {
+    avatar
+        .filter(|bytes| !bytes.is_empty())
+        .map(normalize)
+        .transpose()
 }
 
 pub fn normalize(bytes: &[u8]) -> Result<Vec<u8>> {

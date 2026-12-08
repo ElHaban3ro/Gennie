@@ -457,12 +457,12 @@ fn worker_saves_profile_before_reply_and_preserves_settings_on_conflict() {
     let mut bot = load(&state.db, Role::Bot).unwrap();
     bot.personality = "Concreto".into();
     bot.model = "configured-bot".into();
-    let saved = controller.save_employee(bot.clone()).unwrap();
+    let saved = controller.save_employee(bot.clone(), None).unwrap();
     assert_eq!(load(&state.db, Role::Bot).unwrap(), saved);
     assert_eq!(controller.settings().personality, "Concreto");
     assert_eq!(controller.settings().model, "configured-bot");
     assert!(!controller.is_pending());
-    assert!(controller.save_employee(bot).is_err());
+    assert!(controller.save_employee(bot, None).is_err());
     assert_eq!(controller.settings().personality, "Concreto");
     assert_eq!(crate::codex::load_thread(&state.db).unwrap(), None);
     module.stop(&state).unwrap();

@@ -284,6 +284,7 @@ enum Command {
     SaveSettings(Settings),
     SaveEmployee(
         employees::Profile,
+        Option<Vec<u8>>,
         mpsc::Sender<std::result::Result<employees::Profile, String>>,
     ),
     Shutdown,
@@ -614,9 +615,9 @@ impl LlmModule {
                         worker_pending.store(false, Ordering::SeqCst);
                         continue;
                     }
-                    if let Command::SaveEmployee(profile, reply) = command {
+                    if let Command::SaveEmployee(profile, avatar, reply) = command {
                         let bot = profile.id == employees::Role::Bot.id();
-                        let result = employees::save(&db, &profile);
+                        let result = employees::save_with_avatar(&db, &profile, avatar.as_deref());
                         if result.is_ok() && bot {
                             // La fila confirmada ya está validada; no volver a leer después del commit.
                             let next = profile.settings();
@@ -974,10 +975,14 @@ impl Controller {
         self.submit(Command::SaveSettings(next))
     }
     /// Commit corto en el worker serial; nunca espera red ni consume inferencia.
-    pub fn save_employee(&self, profile: employees::Profile) -> Result<employees::Profile> {
+    pub fn save_employee(
+        &self,
+        profile: employees::Profile,
+        avatar: Option<Vec<u8>>,
+    ) -> Result<employees::Profile> {
         profile.validate()?;
         let (reply, result) = mpsc::channel();
-        self.submit(Command::SaveEmployee(profile, reply))?;
+        self.submit(Command::SaveEmployee(profile, avatar, reply))?;
         result
             .recv()
             .map_err(|_| "El worker terminó antes de confirmar el empleado")?

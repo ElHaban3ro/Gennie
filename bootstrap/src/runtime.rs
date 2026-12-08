@@ -39,6 +39,7 @@ pub(crate) enum Operation {
     OpenBrowser,
     Rename(String, String),
     Delete(String),
+    DeleteAll,
     Assistant(AssistantSettings),
     General(GeneralSettings),
     Voice(VoiceSettings),
@@ -999,7 +1000,11 @@ impl Backend {
             backend.dictation = Some(transcription.controller(&backend.state)?);
         }
         backend.snapshot.general = Some(backend.general_settings()?);
-        backend.snapshot.live_available = active.contains("llm") && active.contains("live");
+        backend.snapshot.chat_available = active.contains("llm");
+        backend.snapshot.browser_available = active.contains("browser");
+        backend.snapshot.plugins_available = active.contains("plugins");
+        backend.snapshot.live_available =
+            backend.snapshot.chat_available && active.contains("live");
         backend.snapshot.assignment_plugin_available = ["assignments", "plugins", "browser", "llm"]
             .iter()
             .all(|module| active.contains(*module));
@@ -1088,6 +1093,8 @@ impl Backend {
         self.snapshot.active_session_started_at =
             history::session_started_at(&self.state.db, history.active_id)?;
         self.snapshot.active_id = history.active_id.map(|id| id.to_string());
+        self.snapshot.active_chat_deleted =
+            self.snapshot.active_id.is_none() && history::active_is_deleted(&self.state.db)?;
         self.snapshot.selected_id = history.selected_id.map(|id| id.to_string());
         self.snapshot.assignments_enabled = self.assignments_enabled;
         let assignments_revision = self.assignments.revision();
@@ -1171,15 +1178,26 @@ impl Backend {
         ]
     }
     fn employee_request(&mut self, request: &str) -> Result<String> {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         use gennie_employees::{self as employees, Profile};
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
         enum Request {
             List,
-            Get { id: String },
-            Create { profile: Box<Profile> },
-            Remove { id: String, revision: i64 },
-            Save { profile: Box<Profile> },
+            Get {
+                id: String,
+            },
+            Create {
+                profile: Box<Profile>,
+            },
+            Remove {
+                id: String,
+                revision: i64,
+            },
+            Save {
+                profile: Box<Profile>,
+                avatar: Option<String>,
+            },
         }
         let request: Request =
             serde_json::from_str(request).map_err(|_| "Petición de empleados no válida")?;
@@ -1200,15 +1218,25 @@ impl Backend {
                 employees::remove(&self.state.db, &id, revision)?;
                 serde_json::json!({"removed":id})
             }
-            Request::Save { profile } => {
+            Request::Save { profile, avatar } => {
+                if avatar.is_some() && profile.id != employees::Role::Bot.id() {
+                    return Err(
+                        "La edición de imagen está disponible para el asistente principal".into(),
+                    );
+                }
+                let avatar = avatar
+                    .as_deref()
+                    .map(|value| STANDARD.decode(value))
+                    .transpose()
+                    .map_err(|_| "La imagen del perfil no es válida")?;
                 let saved = if profile.is_base() {
                     self.plugins.while_builder_idle(|| {
                         if profile.id == employees::Role::Bot.id()
                             && let Some(llm) = &self.llm
                         {
-                            llm.save_employee(*profile)
+                            llm.save_employee(*profile, avatar)
                         } else {
-                            employees::save(&self.state.db, &profile)
+                            employees::save_with_avatar(&self.state.db, &profile, avatar.as_deref())
                         }
                     })?
                 } else {
@@ -1629,6 +1657,30 @@ impl Backend {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.snapshot.confirmation = Some("Chat eliminado de Gennie".into());
             }
+            Operation::DeleteAll => {
+                if self.snapshot.turn.is_some()
+                    || self.live.active()
+                    || self.llm.as_ref().is_some_and(|llm| llm.is_pending())
+                {
+                    return Err(
+                        "Termina la conversación o el modo en vivo antes de eliminar el historial"
+                            .into(),
+                    );
+                }
+                let deleted = history::delete_all(&self.state.db)?;
+                self.snapshot.selected_id = None;
+                self.snapshot.reply.clear();
+                self.snapshot.acknowledged_text = None;
+                self.snapshot.reply_interruption = None;
+                self.snapshot.voice_debug_messages.clear();
+                self.last_completed = None;
+                self.speech_queue.clear();
+                self.narration.clear();
+                self.revision
+                    .fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.snapshot.confirmation =
+                    Some(format!("Conversaciones eliminadas de Gennie: {deleted}"));
+            }
             Operation::General(settings) => {
                 let GeneralSettings {
                     modes,
@@ -1666,7 +1718,7 @@ impl Backend {
                     bot.write_files = s.write_files;
                     bot.run_commands = s.run_commands;
                     bot.local_actions = s.local_actions;
-                    llm.save_employee(bot).map(|_| ())
+                    llm.save_employee(bot, None).map(|_| ())
                 })?;
             }
             Operation::Voice(s) => {

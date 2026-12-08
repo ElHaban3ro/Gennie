@@ -215,12 +215,23 @@ pub fn runtime_settings_by_id(db: &Database, id: &str) -> Result<Settings> {
 }
 /// El revision recibido es la revisión esperada; devuelve el perfil confirmado.
 pub fn save(db: &Database, profile: &Profile) -> Result<Profile> {
+    save_with_avatar(db, profile, None)
+}
+
+/// Confirma la configuración y el cambio de imagen sobre la misma revisión.
+pub fn save_with_avatar(
+    db: &Database,
+    profile: &Profile,
+    avatar: Option<&[u8]>,
+) -> Result<Profile> {
     profile.validate()?;
+    let image = avatar::prepare_update(avatar)?;
     db.with_connection(|c| {
         let tx = c.transaction()?;
         let changed = tx.execute(
-            "UPDATE employees SET revision=revision+1,enabled=?1,model=?2,effort=?3,read_files=?4,write_files=?5,run_commands=?6,local_actions=?7,name=?8,role=?9,provider=?10,personality=?13,instructions=?14,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?11 AND revision=?12",
-            params![profile.enabled,profile.model,profile.effort,profile.read_files,profile.write_files,profile.run_commands,profile.local_actions,profile.name,profile.role,profile.provider,profile.id,profile.revision,profile.personality,profile.instructions],
+            "UPDATE employees SET revision=revision+1,enabled=?1,model=?2,effort=?3,read_files=?4,write_files=?5,run_commands=?6,local_actions=?7,name=?8,role=?9,provider=?10,personality=?13,instructions=?14,
+             avatar_png=CASE WHEN ?15 THEN ?16 ELSE avatar_png END,avatar_revision=avatar_revision+?15,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?11 AND revision=?12",
+            params![profile.enabled,profile.model,profile.effort,profile.read_files,profile.write_files,profile.run_commands,profile.local_actions,profile.name,profile.role,profile.provider,profile.id,profile.revision,profile.personality,profile.instructions,avatar.is_some(),image],
         )?;
         if changed != 1 { return Err("El empleado cambió. Recarga su configuración antes de guardar".into()); }
         let saved = read(&tx, &profile.id)?;

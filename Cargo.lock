@@ -1094,6 +1094,7 @@ dependencies = [
 name = "gennie-backend"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gennie-assignments",
  "gennie-browser",
  "gennie-config",

@@ -167,7 +167,7 @@ pub struct AssignmentRecord {
     pub updated_at: String,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct SettingsReceipt {
     pub revision: u64,
     pub pending: bool,
@@ -191,6 +191,9 @@ pub struct GeneralSettings {
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
     pub general: Option<GeneralSettings>,
+    pub chat_available: bool,
+    pub browser_available: bool,
+    pub plugins_available: bool,
     pub live_available: bool,
     pub live_local: bool,
     pub turn: Option<TurnProgress>,
@@ -208,6 +211,7 @@ pub struct Snapshot {
     pub messages: Vec<Message>,
     pub selected_id: Option<String>,
     pub active_id: Option<String>,
+    pub active_chat_deleted: bool,
     pub active_session_started_at: Option<String>,
     pub busy: bool,
     pub connection: String,
@@ -289,6 +293,9 @@ pub fn rename_conversation(id: String, title: String) -> Result<Snapshot, String
 }
 pub fn delete_conversation(id: String) -> Result<Snapshot, String> {
     runtime::request(Operation::Delete(id))
+}
+pub fn delete_all_conversations() -> Result<Snapshot, String> {
+    runtime::request(Operation::DeleteAll)
 }
 pub fn set_telegram_access(
     bot_id: i64,

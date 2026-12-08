@@ -432,6 +432,46 @@ fn append_conversation(backend: &Backend, thread: &str, text: &str) -> String {
 }
 
 #[test]
+fn deletes_every_visible_chat_and_blocks_late_responses_after_reopen() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    append_conversation(&backend, "bulk-first", "Primera conversación");
+    append_conversation(&backend, "bulk-last", "Última conversación");
+    backend.refresh().unwrap();
+    assert_eq!(backend.snapshot.conversations.len(), 2);
+
+    backend.apply(Operation::DeleteAll).unwrap();
+    backend.refresh().unwrap();
+    assert!(backend.snapshot.conversations.is_empty());
+    assert!(backend.snapshot.active_chat_deleted);
+    assert!(backend.snapshot.selected_id.is_none());
+    let journal = PresenceModule::default().conversation_journal(backend.state.db.clone());
+    journal
+        .append("codex", "bulk-last", "assistant", "Respuesta tardía")
+        .unwrap();
+    backend.apply(Operation::DeleteAll).unwrap();
+    drop(backend);
+
+    let reopened = fixture.open();
+    let history = history::load(&reopened.state.db, None).unwrap();
+    assert!(history.conversations.is_empty());
+    assert!(history.active_id.is_none());
+    let count = reopened
+        .state
+        .db
+        .with_connection(|c| {
+            Ok(
+                c.query_row("SELECT count(*) FROM presence_history", [], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
 fn new_chat_reuses_empty_active_chat_and_returns_from_reading_after_reopen() {
     let fixture = Fixture::new();
     fixture.seed_selection();
@@ -1127,12 +1167,33 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
     );
     let mut bot = result["profiles"][0].clone();
     bot["instructions"] = serde_json::json!("Responde con ejemplos.");
+    bot["model"] = serde_json::json!("chat-model");
+    bot["effort"] = serde_json::json!("high");
+
+    let invalid_image = serde_json::json!({"action":"save","profile":bot,"avatar":"aW52YWxpZA=="});
+    assert!(
+        backend
+            .employee_request(&invalid_image.to_string())
+            .is_err()
+    );
+    assert_eq!(backend.llm.as_ref().unwrap().settings().model, "gpt-6-luna");
+    let stored = gennie_employees::load(&backend.state.db, gennie_employees::Role::Bot).unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), result["profiles"][0]);
     backend
         .employee_request(&serde_json::json!({"action":"save","profile":bot}).to_string())
         .unwrap();
     assert_eq!(
         backend.llm.as_ref().unwrap().settings().instructions,
         "Responde con ejemplos."
+    );
+    let effective = backend.llm.as_ref().unwrap().settings();
+    assert_eq!(effective.model, "chat-model");
+    assert_eq!(effective.effort, "high");
+    assert_eq!(
+        gennie_employees::runtime_settings(&backend.state.db, gennie_employees::Role::Helper)
+            .unwrap()
+            .model,
+        "helper-model"
     );
     backend
         .state
@@ -1158,6 +1219,8 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
         .unwrap();
     backend.close().unwrap();
     let mut backend = fixture.open();
+    assert_eq!(backend.llm.as_ref().unwrap().settings().model, "chat-model");
+    assert_eq!(backend.llm.as_ref().unwrap().settings().effort, "high");
     assert_eq!(
         backend.llm.as_ref().unwrap().settings().instructions,
         "Responde con ejemplos."

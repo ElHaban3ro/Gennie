@@ -405,12 +405,34 @@ pub fn rename(db: &Database, id: i64, title: &str) -> Result<()> {
     })
 }
 pub fn delete(db: &Database, id: i64) -> Result<()> {
+    delete_conversations(db, Some(id)).map(|_| ())
+}
+
+pub fn delete_all(db: &Database) -> Result<usize> {
+    delete_conversations(db, None)
+}
+
+fn delete_conversations(db: &Database, id: Option<i64>) -> Result<usize> {
     db.with_connection(|connection| {
         let tx = connection.transaction()?;
-        if tx.execute("UPDATE presence_conversations SET delivery_epoch=delivery_epoch+1,deleted=1,title='Nuevo chat',automatic_title=1,local_title=NULL,provider_title=NULL WHERE id=?1 AND deleted=0",[id])? != 1 {return Err("El chat ya no está disponible".into());}
-        tx.execute("DELETE FROM presence_history WHERE conversation_id=?1",[id])?;
+        let deleted = tx.execute(
+            "UPDATE presence_conversations SET delivery_epoch=delivery_epoch+1,deleted=1,
+             title='Nuevo chat',automatic_title=1,local_title=NULL,provider_title=NULL
+             WHERE (?1 IS NULL OR id=?1) AND deleted=0",
+            [id],
+        )?;
+        if deleted == 0 && id.is_some() {
+            return Err("El chat ya no está disponible".into());
+        }
+        if deleted > 0 {
+            tx.execute(
+                "DELETE FROM presence_history WHERE conversation_id IN
+                 (SELECT id FROM presence_conversations WHERE (?1 IS NULL OR id=?1) AND deleted=1)",
+                [id],
+            )?;
+        }
         tx.commit()?;
-        Ok(())
+        Ok(deleted)
     })
 }
 fn messages(connection: &SqliteConnection, id: Option<i64>, bounded: bool) -> Result<Vec<Message>> {
@@ -509,6 +531,18 @@ pub fn session_started_at(db: &Database, id: Option<i64>) -> Result<Option<Strin
                 .next()
                 .transpose()?,
         )
+    })
+}
+
+pub fn active_is_deleted(db: &Database) -> Result<bool> {
+    db.with_connection(|connection| {
+        Ok(connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM presence_current_conversation a
+             JOIN presence_conversations c ON c.id=a.conversation_id
+             WHERE a.id=1 AND c.deleted=1)",
+            [],
+            |row| row.get(0),
+        )?)
     })
 }
 
