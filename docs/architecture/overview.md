@@ -8,7 +8,7 @@ bootstrap → presence, transcription, decisions, llm, tts, reminders-plugin, as
 browser → core, mcp
 plugins → browser, llm, core, db, mcp
 proactivity → core, reqwest
-telegram → core, db, reqwest
+telegram → core, db, mcp, reqwest
 assignments → core, db, mcp
 llm → mcp
 mcp → core
@@ -24,7 +24,7 @@ La interfaz posee el bucle del terminal. El coordinador Rust serializa operacion
 
 La TUI presenta el chat continuo de Gennie y permite editar su perfil. Presence vincula sus sesiones y pagina por fecha/ID, caracteres, mensajes y hasta tres sesiones distintas; no carga todo el historial ni lo convierte en contexto del modelo. Nueva conversación cambia el hilo del proveedor y conserva las anteriores para lectura. Las citas explícitas y los avisos atribuidos de la misma sesión tienen sus canales delimitados; ver [plan vigente](../plans/gennie-chats-agentes.md), [D-053](../decisions/quote-navigation-focus.md) y [D-054](../decisions/chat-session-budget.md).
 
-[Telegram](../decisions/telegram.md) añade un receptor HTTPS saliente opcional. Su diario aísla texto, permisos y destinos por bot, usuario, chat privado y tema. Bootstrap inyecta las respuestas en sesiones Codex efímeras sin herramientas del escritorio.
+[Telegram](../decisions/telegram.md) añade un receptor HTTPS saliente opcional. Su diario aísla entradas, permisos y destinos por bot, usuario, chat privado y tema. Bootstrap lo conecta al mismo servicio conversacional, perfil completo, herramientas MCP y ejecutor que la TUI. Presence conserva el hilo por origen sin cambiar el chat local activo; Telegram entrega allí las respuestas y los avisos de construcción/ejecución mediante su diario. Las notas de voz y adjuntos de audio pasan por la API pública de Transcripción inyectada por bootstrap: mismo Nemotron local verificado y transcripción completa como entrada del hilo, sin importar otro módulo desde Telegram ni guardar audio en SQLite.
 
 El ejecutable contiene la interfaz y las entradas de helpers de transcripción y MCP. Codex conserva su autenticación ChatGPT. TTS ofrece Kokoro local o Inworld según la configuración.
 
@@ -64,3 +64,9 @@ Los arquitectos (D-029/D-057) pertenecen a llm: tres bases persistidas para bot/
 [D-047](../decisions/chat-cancellation.md) continúa D-045 con Detener en el compositor: identidad por entrada, cancelación del proceso conversacional propio y eventos filtrados. Presence 0019 conserva una vez el fragmento terminal con estado cancelled/failed; no persiste deltas. La UI conserva estilo/sidebar. Las pruebas locales cubren filtrado y persistencia; FRB real comprueba lectura y petición vencida. La sonda posterior3a5cb86e añade fragmento observado, corte local y reanudación del mismo hilo con proveedor real y diario doble, sin afirmar ACK de cancelación o coste remoto.
 
 La [sonda posterior del proveedor](../verification/provider-chat-probe.md) verificó cita explícita y sesión nueva aislada con cuenta real. La primera fase de Detener quedó inconclusa y conserva su fallo; otra campaña posterior3a5cb86e verificó corte local y reanudación. Esos resultados no sustituyen las pruebas de Presence ni acreditan cancelación del servicio remoto.
+
+Las delegaciones liberan el turno conversacional después del aviso inicial. El constructor mantiene su hilo; el worker de delegaciones del bot completa en una sesión técnica acotada la vinculación/programación autorizadas al publicar. Telegram selecciona inicio, respuestas solicitadas y cierre, conservando los avances como evidencia interna. Ver [verificación](../verification/background-conversation.md).
+
+La [Mini App de Telegram](../decisions/telegram.md#hablar-en-vivo-desde-la-mini-app) añade un servicio de señalización HTTPS separado y opcional. Gennie se conecta por HTTPS saliente y negocia con su sesión existente de Codex. El audio WebRTC viaja del cliente a OpenAI.
+
+Telegram posee archivos y recibos de adjuntos (0007) y sus herramientas MCP contextuales. Bootstrap inyecta origen/permisos y la evidencia de artifacts observados en ese chat; Presence solo resuelve el hilo. La entrada separa el texto visible del contexto de archivos y las imágenes nativas enviadas al proveedor. Los originales quedan en almacenamiento privado del canal, fuera de SQLite/Presence; audios con ASR local y sin envío binario al modelo.

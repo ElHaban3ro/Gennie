@@ -110,3 +110,21 @@ Se consultaron los avisos de versiones exactas en la API JSON de PyPI para las 1
 El ejecutable de Gennie usa [Ratatui 0.30.2](https://crates.io/crates/ratatui/0.30.2) (MIT, Rust 1.88) con Crossterm 0.29 y cálculo de líneas renderizadas. [Crossterm 0.29.0](https://crates.io/crates/crossterm/0.29.0) (MIT, Rust 1.63) aporta teclado, pegado y restauración del terminal en Unix y Windows. La portabilidad de la capa de terminal es independiente de los módulos de Gennie. [unicode-width 0.2.2](https://crates.io/crates/unicode-width/0.2.2) y [unicode-segmentation 1.13.3](https://crates.io/crates/unicode-segmentation/1.13.3) calculan la posición del cursor y la eliminación por grafema. Ambas tienen licencia MIT o Apache-2.0.
 
 Se retiran las dependencias de interfaz anteriores y su puente. Consulta de avisos por nombres de paquetes nuevos el 6 de diciembre de 2026. No se realizó una auditoría transitiva del lockfile.
+
+## Presentación de Telegram — 8 de diciembre de 2026
+
+`gennie-telegram` reutiliza `pulldown-cmark` =0.13.4, ya fijado en el workspace/lock, con `default-features = false`. Solo habilita en el parser tablas, tachado y listas de tareas; no usa el renderizador HTML ni `ENABLE_WIKILINKS`. El manifiesto instalado declara MIT y MSRV 1.71.1, compatible con el workspace. Fuentes revisadas: [API/mantenedor](https://docs.rs/pulldown-cmark/0.13.4/pulldown_cmark/) y [RustSec](https://rustsec.org/packages/pulldown-cmark.html). RustSec enumera 2026-0414 y 2026-0433 sobre wikilinks, opción no habilitada en esta ruta. No es una auditoría completa ni una garantía de ausencia de vulnerabilidades; no se añaden versiones ni paquetes de registro.
+
+## Decodificación local de adjuntos — 8 de diciembre de 2026
+
+No se añaden crates ni versiones. Transcripción reutiliza transcribe-cpp =0.3.1 y el GGUF ya verificado; FFmpeg se usa como ejecutable local para OGG/Opus y demás audio aceptado, con argumentos explícitos y sin shell. Este equipo tiene FFmpeg 9.0.2 en PATH; la app no lo instala ni descarga. Se limita al protocolo `fd` sobre el descriptor heredado del archivo elegido y a demuxers de audio concretos, con salida PCM/tamaño/tiempo acotados. Fuentes: [protocolos del mantenedor](https://ffmpeg.org/ffmpeg-protocols.html) y [API Rust existente](https://docs.rs/transcribe-cpp/0.3.1/transcribe_cpp/). Es una dependencia externa de ejecución, no una auditoría de FFmpeg o de sus codecs; su ausencia se informa sin recurrir a ASR remoto.
+
+## Adjuntos de Telegram — 8 de diciembre de 2026
+
+Telegram reutiliza versiones ya presentes en el lock: image =0.25.10 (PNG/JPEG/WebP), sha2 =0.11.0 y jsonschema =0.60.2, además de MCP local. Se centraliza base64 =0.22.1, ya transitivo, sin incorporar una versión nueva. Manifiestos descargados: MSRV 1.88/1.85/1.85/1.48 respectivamente, compatibles con Rust 1.95; image/sha2/base64 MIT o Apache-2.0 y jsonschema MIT. No se habilitan codecs extra, servidor entrante ni dependencias nuevas de registro. Multipart se construye con campos fijos, límites, nombre saneado y separador que no aparece en archivo/caption/nombre, conservando el cliente HTTPS existente.
+
+Fuentes: [image](https://docs.rs/image/0.25.10/image/), [sha2](https://docs.rs/sha2/0.11.0/sha2/), [jsonschema](https://docs.rs/jsonschema/0.60.2/jsonschema/), [base64](https://docs.rs/base64/0.22.1/base64/). Se consultaron los registros [RustSec image](https://rustsec.org/packages/image.html), [sha2](https://rustsec.org/packages/sha2.html) y [base64](https://rustsec.org/packages/base64.html), que muestran avisos históricos; la página de paquete jsonschema no respondió en esta consulta. No equivale a una auditoría transitiva ni certifica ausencia de vulnerabilidades. El esquema local del Codex instalado confirma UserInput.image con URL/data URL; la modalidad se comprobó además con el proveedor real.
+
+## Firma de apertura de la Mini App — 8 de diciembre de 2026
+
+Telegram pasa a depender explícitamente de `ring` 0.17.14 para volver a verificar Ed25519 en el Mac. Ya era una dependencia transitiva de rustls y el lockfile conserva la versión. El crate declara MSRV 1.66 y licencia Apache-2.0 AND ISC. Los avisos de RustSec consultados afectan versiones anteriores a esta. [Metadatos de ring](https://docs.rs/crate/ring/0.17.14/source/Cargo.toml.orig) · [RustSec](https://rustsec.org/packages/ring.html).

@@ -20,7 +20,7 @@ Para conversar, instala Codex CLI e inicia sesión con `codex login`. Consultar 
 
 ## Telegram
 
-Completa `GENNIE_TELEGRAM_BOT_TOKEN` en `.env` con el token de BotFather y abre Gennie. La integración usa la sesión de Codex para las respuestas. El usuario escribe `/start` en privado y un operador aprueba su cuenta desde **Ajustes → Telegram → Gestionar usuarios**. Allí también se puede bloquear la cuenta o asignarle un arquitecto dedicado. [Diseño y operación](docs/decisions/telegram.md).
+Completa `GENNIE_TELEGRAM_BOT_TOKEN` en `.env` con el token de BotFather y abre Gennie. La integración usa la sesión de Codex para las respuestas. Admite fotos, documentos, vídeos, animaciones, stickers y audios en el chat, con transcripción local y entrega de archivos confirmada por Telegram. El usuario escribe `/start` en privado y un operador aprueba su cuenta desde **Ajustes → Telegram → Gestionar usuarios**. Allí también se puede bloquear la cuenta o asignarle un arquitecto dedicado. [Diseño y operación](docs/decisions/telegram.md).
 
 ## Compilar
 

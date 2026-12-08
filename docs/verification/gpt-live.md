@@ -72,3 +72,30 @@ La selección guardada en Dictado se lee al iniciar Live y se transmite hasta el
 El flujo de captura admite entradas multicanal y conserva el canal con mayor energía e histéresis de 6 dB, siguiendo el criterio de Dictado. Se verifica nombre explícito, entrada del sistema, nombres ausentes/ambiguos, canales vacíos/opuestos y continuidad del canal seleccionado. El test WebRTC del worker exige que la entrada simulada elegida sea la configurada como micrófono de Dictado.
 
 Verificación del cambio de micrófono completada con ocho pruebas Python, cinco pruebas Rust enfocadas, compilación del backend, Clippy de los crates afectados con warnings denegados, formato e invariantes. El paquete release se reconstruyó y pasó la firma local. La captura física sigue pendiente de escucha en la aplicación.
+
+## Mini App de Telegram — 8 de diciembre de 2026
+
+- La prueba con `node --test apps/telegram/mini-app/server.test.mjs` cubre identidad firmada, bot y usuario incorrectos, datos vencidos, oferta de un solo uso, respuesta y cierre. La regresión Rust `remote_peer_exchanges_sdp_without_opening_desktop_audio` cubre oferta, respuesta del hilo correcto, diario y finalización del proceso.
+- Chromium, dos pares en loopback y micrófonos simulados: se recibieron paquetes RTP de audio en ambos sentidos. La Mini App conectó la pista remota al reproductor, silenció el audio de entrada y cerró la sesión.
+- Chromium, señalización en loopback e identidad Telegram de prueba: el app-server Codex 0.169.0, autenticado con la sesión ChatGPT existente, aceptó la oferta de la Mini App para `gpt-live-1-codex`. Se inyectó una pregunta hablada sintética en español. Llegaron una transcripción de usuario y una de asistente, energía de audio recibida y una pista de reproducción activa. Se verificaron los controles de silencio y cierre. Se usó un hilo efímero con herramientas locales apagadas. No se conservaron el audio generado por la prueba ni el contenido de transcripciones.
+- El recorrido con Bot API, HTTPS público, el navegador integrado de Telegram, micrófono físico, altavoz y corte por voz sigue pendiente del despliegue. El dominio indicado es `voice.gennie.io`.
+
+### Publicación en S1-2
+
+El contenedor `gennie-voice` quedó activo en S1-2. DreamHost publicó el registro A de `voice.gennie.io` y Caddy obtuvo un certificado válido de Let's Encrypt mediante TLS-ALPN. Desde el Mac se comprobó HTTPS 200 y la creación y el cierre de una sesión de señalización de prueba con la configuración local. Después de actualizar el binario y el `.env`, el usuario reinició Gennie. Queda pendiente la prueba con una invitación real de Telegram y los dispositivos físicos.
+
+### Perfil compartido y nueva pantalla de llamada
+
+Los recorridos de voz y texto usan la misma apertura y liberación de sesión Codex del canal. Las pruebas Rust verifican la asociación de un aviso de herramienta recibido antes de la transcripción y el cierre del par remoto. El relay rechazó en pruebas datos sin firma, otra cuenta, otro bot, credenciales vencidas y una firma previamente consumida. En producción se verificaron el rechazo de una oferta sin firma y el rechazo del acceso sin secreto al endpoint privado.
+
+Se probó en Chromium a 390 × 844 la carga del icono histórico, el cronómetro, los dos sentidos de audio WebRTC mediante pares locales y micrófonos simulados, el control de silencio y el cierre. La pantalla y el icono están publicados en S1-2. La nueva ruta Rust se compiló en el Mac y se aplica al reiniciar Gennie. El uso de una integración externa mediante una llamada real del celular requiere una prueba aparte.
+
+### Inicio desde el menú Live Mode
+
+Se comprobó con la Bot API que el botón de menú configurado apunta a `https://voice.gennie.io/`. La Mini App inicia una solicitud desde esa URL base. Las pruebas Node y Rust cubren firma, bot, cuenta aprobada, vigencia, repetición, denegación en el Mac y ausencia de un mensaje de Telegram para iniciar. Chromium verificó negociación sin parámetro de invitación, audio RTP bidireccional simulado y finalización. El relay está desplegado en S1-2 y el binario local nuevo fue compilado. El recorrido con los datos firmados reales del cliente iOS queda pendiente.
+
+### Desconexión al iniciar con un perfil extenso
+
+La solicitud real del menú llegó al Mac, superó la aprobación local y dejó el marcador de apertura en el historial. GPT Live rechazó en una sonda reproducible un mensaje extenso en `realtimeStartInstructions` después del ACK de `thread/realtime/start`. La corrección deja el perfil completo en el hilo de Codex y usa un mensaje breve para la transición a voz, sin cambiar el modelo o registro MCP.
+
+La regresión Rust del par remoto falló con el mensaje duplicado y pasó tras la corrección. En Chromium con el app-server de Gennie (0.174.0-alpha.17), un perfil sintético de 53.100 caracteres en el hilo y el mensaje breve de voz permitieron obtener respuesta SDP, audio recibido y transcripciones de usuario y asistente a partir de voz sintética. El binario corregido quedó compilado. Esta prueba no usó el micrófono ni el navegador integrado del iPhone.

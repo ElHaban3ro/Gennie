@@ -7,8 +7,8 @@
 | gennie-db | Una conexión SQLite compartida, transacciones y migraciones verificadas |
 | gennie-core | AppModule, AppState y Shutdown; independiente de apps/frontend |
 | gennie-presence | Datos de historial, ConversationJournal, preparación de respuestas y narración; sin ventanas |
-| gennie-transcription | Preferencias, atajo, micrófono, descarga verificada y helper Nemotron |
-| gennie-telegram | Recepción HTTPS saliente, usuarios aprobados, contexto por chat/tema y diario de entregas |
+| gennie-transcription | Preferencias, atajo, micrófono, archivos de audio, descarga verificada y helpers Nemotron |
+| gennie-telegram | Recepción HTTPS saliente de texto/adjuntos, catálogo privado de archivos, MCP contextual, usuarios aprobados, contexto por chat/tema y diario de entregas |
 | gennie-proactivity | Cliente de decisiones OpenRouter bajo demanda para Jev y OpenAI, sin rutinas automáticas |
 | gennie-decisions | Catálogo, intención, disponibilidad, Laya y ejecutores locales comprobados |
 | gennie-llm | Preferencias, worker de conversación, proceso Codex app-server y thread_id |

@@ -47,7 +47,7 @@ Requisitos confirmados tienen prioridad sobre supuestos gráficos delegados. Las
 
 - [Proactividad bajo demanda](proactivity.md): cliente de decisiones de OpenRouter sin rutinas automáticas.
 
-- [Ejecución local de Encargos D-031](assignment-execution.md): calendario, activación humana, diario y recuperación sin repetir efectos inciertos.
+- [Ejecución local de Encargos D-031](assignment-execution.md): calendario, activación explícita desde chat o interfaz, diario y recuperación sin repetir efectos inciertos.
 
 - [Resultados de Encargos por el bot D-032](assignment-notices.md): consentimiento, outbox/inbox, referencias e interfaz de revisión compartida.
 
