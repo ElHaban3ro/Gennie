@@ -174,7 +174,7 @@ El límite por turno del constructor es control de flujo tipado: las herramienta
 
 Telegram usa `LlmModule::reply_in_channel` con el mismo perfil, adaptador, diario y MCP de la terminal. Serializar el origen compartido durante el turno y liberar el ámbito del navegador al terminar. Mantener hilo/destino por bot, usuario, chat y tema; no cambiar la conversación local activa ni abrir un receptor para una comprobación estática. Bootstrap espera a que termine de componer el ejecutor antes de admitir turnos remotos.
 
-La generación de Telegram corre en un hilo propio supervisado mientras el receptor entrega mensajes confirmados de Presence. Cierre cancela y une ese hilo antes de SQLite. No esperar al constructor desde el turno conversacional ni reenviar el agregado final como otra respuesta. Telegram selecciona la respuesta de cierre de cada turno y el resultado de la delegación; no emite cada avance técnico.
+La generación de Telegram corre en un hilo propio supervisado mientras el receptor entrega cada mensaje conversacional completo confirmado por Presence, incluidos los intermedios. Cierre cancela y une ese hilo antes de SQLite. No esperar al constructor desde el turno conversacional ni reenviar el agregado final como otra respuesta. Los avisos de delegación se seleccionan por su estado. Los avances técnicos quedan en el historial.
 
 La finalización de una delegación publicada corre en el worker del bot existente, con un registro MCP acotado e inmutable por origen. No usa el origen global del turno conversacional ni mantiene su gate mientras trabaja el constructor. Reservar el intento antes de sus herramientas y reutilizar su salida tras fallos de entrega; no repetir configuraciones inciertas.
 

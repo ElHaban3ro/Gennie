@@ -39,9 +39,9 @@ API de referencia: [getUpdates](https://core.telegram.org/bots/api#getupdates), 
 
 ## Inicio, final y conversación intermedia
 
-La [política de conversación en segundo plano](../verification/background-conversation.md) sustituye el envío de todos los avances. Telegram entrega la respuesta final de cada turno del usuario y el cierre del trabajo (o bloqueo/intervención), además de los informes programados solicitados. Los avances internos se conservan para consulta, sin notificación individual. El bot termina el turno después de delegar; el constructor continúa en su hilo y una continuación técnica acotada completa el método/programación al publicar. No espera en bucle desde el chat.
+Telegram entrega cada mensaje conversacional completo del turno, incluidos el aviso previo a una herramienta y la respuesta final. Cada uno sale como un mensaje separado del mismo chat o tema, con la cita a la petición original. Queda disponible para el receptor al confirmarse en Presence, incluso durante la generación. Los avances técnicos quedan disponibles para consulta. La [política de conversación en segundo plano](../verification/background-conversation.md) envía los cierres de trabajo, bloqueos, solicitudes de intervención e informes programados. El bot termina el turno después de delegar. El constructor continúa en su hilo y una continuación técnica acotada completa el método y la programación al publicar.
 
-Presence 0022 conserva el recibo de la última respuesta de cada turno y el estado de la delegación. Telegram 0004 revalida salidas antiguas contra esa selección, sin volver a enviar recibos confirmados o inciertos. LLM 0016 materializa la instrucción de delegar y liberar el chat, conservando modelos, esfuerzos, personalidad, permisos y texto propio; no trunca prompts completos.
+Presence 0023 marca las respuestas nuevas aptas para entrega al guardarlas. Para el historial anterior conserva la selección de cierre registrada por Presence 0022 y revalidada por Telegram 0004. Los mensajes intermedios históricos, los deltas y los fragmentos interrumpidos quedan fuera de la entrega. El diario conserva los recibos y evita duplicar la respuesta al cerrar el turno. LLM 0016 materializa la instrucción de delegar y liberar el chat, conservando modelos, esfuerzos, personalidad, permisos y texto propio.
 
 ## Formato seguro de salida — 8 de diciembre de 2026
 

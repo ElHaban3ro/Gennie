@@ -257,6 +257,9 @@ fn shutdown_cancels_and_joins_the_in_flight_channel() {
 
 #[test]
 fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
+    const INTERMEDIATE: &str = "Claro, voy a intentarlo de nuevo.";
+    const FINAL: &str = "Terminé de revisar la captura.";
+
     struct Delivery {
         api: FakeTelegram,
         stop: Arc<AtomicBool>,
@@ -264,6 +267,7 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
         early: Cell<bool>,
         release: mpsc::Sender<()>,
         db: Database,
+        deadline: std::time::Instant,
     }
     impl Transport for Delivery {
         fn identity(&self) -> std::result::Result<Bot, Error> {
@@ -280,9 +284,9 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
                     )?)
                 })
                 .unwrap();
-            if self.completed.load(Ordering::Acquire)
-                && !self.api.sent.borrow().is_empty()
-                && state != "processing"
+            if (state == "processed"
+                && self.api.sent.borrow().iter().any(|(_, text)| text == FINAL))
+                || std::time::Instant::now() >= self.deadline
             {
                 self.stop.store(true, Ordering::Release);
             }
@@ -295,8 +299,10 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
             t: &str,
             entities: &[formatting::Entity],
         ) -> std::result::Result<i64, Error> {
-            self.early.set(!self.completed.load(Ordering::Acquire));
-            let _ = self.release.send(());
+            if t == INTERMEDIATE {
+                self.early.set(!self.completed.load(Ordering::Acquire));
+                let _ = self.release.send(());
+            }
             self.api.send(d, t, entities)
         }
         fn create_topic(&self, c: i64, n: &str) -> std::result::Result<i64, Error> {
@@ -308,43 +314,47 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
     store
         .ingest(
             BOT,
-            &[update(
-                100,
-                ALICE,
-                Some(9),
-                "Revisa LinkedIn todos los días a las 08:00",
-            )],
+            &[update(100, ALICE, Some(9), "Intenta sacar la captura")],
         )
         .unwrap();
     let completed = Arc::new(AtomicBool::new(false));
     let finished = completed.clone();
-    let source = Arc::new(Mutex::new(Vec::<channels::Notice>::new()));
-    let published = source.clone();
+    let presence = gennie_presence::PresenceModule::default();
+    store.0.migrate("presence", presence.migrations()).unwrap();
+    let journal = presence.conversation_journal(store.0.clone());
+    let source = store.0.clone();
+    let journal_db = store.0.clone();
     let (release, wait) = mpsc::channel();
     let wait = Mutex::new(wait);
     let module = Telegram::new(None, |_, _, _, _| panic!("No usar texto aislado"))
         .with_integration(
-            move |_, _| {
-                published.lock().unwrap().push(channels::Notice {
-                    id: 1001,
-                    text: "Estoy preparando tu revisión".into(),
-                    is_response: true,
-                    created_at: String::new(),
-                });
+            move |request, _| {
+                const THREAD: &str = "telegram-test-thread";
+                const TURN: &str = "telegram-test-turn";
+                journal_db.with_connection(|c| {
+                    journal.activate_channel(c, &request.channel_key, THREAD)
+                })?;
+                journal.prepare_user("codex", THREAD, &request.text, None)?;
+                journal.begin_turn("codex", THREAD, TURN)?;
+                journal.append_response("codex", THREAD, TURN, Some("first"), INTERMEDIATE)?;
                 let _ = wait
                     .lock()
                     .unwrap()
                     .recv_timeout(Duration::from_millis(500));
                 finished.store(true, Ordering::Release);
-                Ok("Estoy preparando tu revisión".into())
+                journal.append_response("codex", THREAD, TURN, Some("last"), FINAL)?;
+                journal.finish_turn_with_result("codex", THREAD, TURN, true)?;
+                Ok(format!("{INTERMEDIATE}\n\n{FINAL}"))
             },
-            move |_, after| {
-                Ok(source
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|n| n.id > after)
-                    .cloned()
+            move |key, after| {
+                Ok(gennie_presence::channels::notices(&source, key, after)?
+                    .into_iter()
+                    .map(|n| channels::Notice {
+                        id: n.id,
+                        text: n.text,
+                        is_response: n.is_response,
+                        created_at: n.created_at,
+                    })
                     .collect())
             },
         );
@@ -356,6 +366,7 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
         early: Cell::new(false),
         release,
         db: store.0.clone(),
+        deadline: std::time::Instant::now() + Duration::from_secs(3),
     };
     let (_wake, signal) = mpsc::channel();
     work_integrated(
@@ -372,11 +383,35 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
         api.early.get(),
         "La respuesta confirmada quedó retenida hasta que terminó la generación"
     );
+    let sent = api.api.sent.borrow();
     assert_eq!(
-        api.api.sent.borrow().len(),
-        1,
-        "No duplicar con una respuesta agregada al final"
+        sent.iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>(),
+        [INTERMEDIATE, FINAL]
     );
+    assert!(sent.iter().all(|(dest, _)| dest.chat_id == ALICE
+        && dest.message_thread_id == Some(9)
+        && dest.reply_parameters.message_id == 1100));
+    store
+        .0
+        .with_connection(|c| {
+            let processed: bool = c.query_row(
+                "SELECT state='processed' FROM telegram_updates WHERE update_id=100",
+                [],
+                |r| r.get(0),
+            )?;
+            let receipts: i64 = c.query_row(
+                "SELECT count(*) FROM telegram_updates WHERE source_message_id IS NOT NULL
+             AND state='sent' AND output_message_id IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )?;
+            assert!(processed);
+            assert_eq!(receipts, 2);
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
