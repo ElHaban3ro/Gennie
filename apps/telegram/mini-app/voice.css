@@ -1,0 +1,187 @@
+:root {
+  color-scheme: dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+  background: #1d191a;
+  color: #fff7ed;
+  --secondary: #d8c6bc;
+  --surface: #4b3e3e;
+  --green: #80e3a4;
+  --red: #f75b62;
+}
+
+* { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+body {
+  margin: 0;
+  background:
+    radial-gradient(ellipse at 50% 17%, #72514c 0%, transparent 55%),
+    linear-gradient(155deg, #3a2b30 0%, #241c20 53%, #1d191a 100%);
+}
+
+.call {
+  width: min(100%, 36rem);
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin-inline: auto;
+  padding:
+    max(1.2rem, env(safe-area-inset-top, 0px))
+    max(1.3rem, env(safe-area-inset-right, 0px))
+    calc(clamp(2rem, 6vh, 3.5rem) + env(safe-area-inset-bottom, 0px))
+    max(1.3rem, env(safe-area-inset-left, 0px));
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  justify-items: center;
+}
+
+.call-header {
+  width: 100%;
+  min-height: 2rem;
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  color: var(--secondary);
+  font-size: .875rem;
+}
+
+.back {
+  font: inherit;
+  color: #ffe3d0;
+  background: none;
+  border: 0;
+  min-height: 44px;
+  padding-inline: .25rem;
+  cursor: pointer;
+}
+
+.caller {
+  align-self: center;
+  text-align: center;
+  width: 100%;
+  margin-block: clamp(1.5rem, 6vh, 5rem);
+}
+
+.portrait {
+  position: relative;
+  display: grid;
+  place-items: center;
+  margin: 0 auto clamp(1.35rem, 4vh, 2.2rem);
+  width: clamp(8.25rem, 37vw, 11.5rem);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  border: 1px solid #e6b99c70;
+  background: radial-gradient(circle at 50% 27%, #c28368, #543b49 72%);
+  box-shadow: 0 19px 50px #0e080a6b, 0 0 0 9px #dcaf8c16, 0 0 0 19px #dcaf8c0b;
+}
+
+.portrait img {
+  display: block;
+  width: 81%;
+  height: auto;
+  filter: drop-shadow(0 6px 10px #24171c60);
+}
+
+.call[data-state="connecting"] .portrait {
+  animation: connecting 1.8s ease-in-out infinite alternate;
+}
+
+@keyframes connecting {
+  to { box-shadow: 0 19px 50px #0e080a6b, 0 0 0 12px #dcaf8c23, 0 0 0 25px #dcaf8c12; }
+}
+
+h1 {
+  font-size: clamp(3rem, 14vw, 4.6rem);
+  font-weight: 600;
+  letter-spacing: -.064em;
+  line-height: 1;
+  margin: 0;
+}
+
+.call-info {
+  color: var(--secondary);
+  min-height: 4.75rem;
+  max-width: 25rem;
+  margin: .9rem auto 0;
+  font-size: clamp(.98rem, 3.4vw, 1.1rem);
+  line-height: 1.45;
+}
+
+#status { margin: 0; }
+
+#duration {
+  display: block;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .075em;
+  color: #fff7ed;
+  margin-top: .35rem;
+}
+
+.panel { width: 100%; }
+
+.controls {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  gap: clamp(.65rem, 4.9vw, 2rem);
+}
+
+.action {
+  display: grid;
+  justify-items: center;
+  gap: .55rem;
+  width: clamp(5rem, 26vw, 7rem);
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  color: inherit;
+  background: none;
+  font: inherit;
+  text-align: center;
+  cursor: pointer;
+}
+
+.button-icon {
+  display: grid;
+  place-items: center;
+  width: clamp(3.5rem, 17vw, 4.65rem);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  background: var(--surface);
+  border: 1px solid #ffffff30;
+  box-shadow: 0 5px 18px #150e1240;
+}
+
+.button-icon svg {
+  width: 45%;
+  fill: currentColor;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.6;
+}
+
+.start .button-icon { background: var(--green); color: #153a2a; }
+.end .button-icon { background: var(--red); color: #411820; }
+.mute[aria-pressed="true"] .button-icon { background: #ffe0cc; color: #422c32; }
+.mute-line { visibility: hidden; }
+.mute[aria-pressed="true"] .mute-line { visibility: visible; stroke: #8b2132; stroke-width: 2.3; }
+.action:disabled { opacity: .55; cursor: default; }
+.action:focus-visible, .back:focus-visible { outline: 2px solid #fff7ed; outline-offset: 5px; border-radius: .65rem; }
+
+.button-label {
+  color: #fff7ed;
+  font-size: .815rem;
+  line-height: 1.2;
+}
+
+@media (max-height: 570px) {
+  .caller { margin-block: 1.1rem; }
+  .portrait { width: 7rem; margin-bottom: 1rem; }
+  h1 { font-size: 2.8rem; }
+  .call-info { min-height: 2.9rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .call[data-state="connecting"] .portrait { animation: none; }
+}
