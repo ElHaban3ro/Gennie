@@ -173,6 +173,7 @@ fn one(plan: &Plan, case: &Case) -> Result<Value> {
         fixture.config.clone(),
         helper.to_str().ok_or("Ruta no UTF-8")?,
         secrets,
+        true,
     )?;
     let socket = backend.mcp.as_ref().map(|m| m.launch().socket);
     let mut row;

@@ -28,9 +28,6 @@ pub(super) enum Command {
     DeleteAllChats {
         confirmed: bool,
     },
-    SetLive {
-        enabled: bool,
-    },
     SaveAssignment {
         id: Option<String>,
         revision: Option<u32>,
@@ -54,15 +51,10 @@ pub(super) enum Command {
     PreviewVoice {
         settings: api::VoiceSettings,
     },
-    SaveDictation {
-        settings: api::DictationSettings,
-    },
     SetModel {
         model: Model,
         loaded: bool,
     },
-    Microphones,
-    AuthorizeShortcut,
     SaveMotion {
         enabled: bool,
     },
@@ -116,7 +108,6 @@ pub(super) enum Command {
 #[serde(rename_all = "snake_case")]
 pub(super) enum Model {
     Voice,
-    Dictation,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -298,7 +289,7 @@ pub(super) fn initialize() -> Result<(), String> {
         "event=starting module=dashboard version={}",
         env!("CARGO_PKG_VERSION")
     );
-    api::initialize(env, helper)?;
+    api::initialize_web(env, helper)?;
     Ok(())
 }
 
@@ -340,16 +331,6 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
         Command::DeleteAllChats { confirmed: false } => {
             Err("Confirma la eliminación de las conversaciones".into())
         }
-        Command::SetLive { enabled } => {
-            let snapshot = api::snapshot()?;
-            if enabled && !snapshot.live_available {
-                return Err("El modo en vivo está desactivado".into());
-            }
-            if enabled && snapshot.active_chat_deleted {
-                return Err("Inicia un nuevo chat para usar el modo en vivo".into());
-            }
-            snapshot_result(api::set_live(enabled))
-        }
         Command::SaveAssignment {
             id,
             revision,
@@ -370,16 +351,12 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
         Command::SaveGeneral { settings } => snapshot_result(api::save_general(settings)),
         Command::SaveVoice { settings } => snapshot_result(api::save_voice(settings)),
         Command::PreviewVoice { settings } => snapshot_result(api::preview_voice(settings)),
-        Command::SaveDictation { settings } => snapshot_result(api::save_dictation(settings)),
         Command::SetModel { model, loaded } => snapshot_result(api::set_model_loaded(
             match model {
                 Model::Voice => api::LocalModel::Voice,
-                Model::Dictation => api::LocalModel::Dictation,
             },
             loaded,
         )),
-        Command::Microphones => api::microphones().map(|names| json!(names)),
-        Command::AuthorizeShortcut => snapshot_result(api::authorize_shortcut()),
         Command::SaveMotion { enabled } => snapshot_result(api::save_reduced_motion(enabled)),
         Command::SetTelegramProfile { bot, user, profile } => snapshot_result(
             api::set_telegram_profile(telegram_id(bot)?, telegram_id(user)?, profile),
@@ -560,10 +537,17 @@ fn dashboard_state(snapshot: &Snapshot) -> Value {
     let conversations = snapshot.conversations.iter().map(|chat| json!({
         "id": chat.id, "title": chat.title, "updated_at": chat.updated_at, "last_message": chat.last_message,
     })).collect::<Vec<_>>();
-    let models = snapshot.models.iter().map(|model| json!({
-        "kind": match model.model { api::LocalModel::Voice => "voice", api::LocalModel::Dictation => "dictation" },
-        "state": format!("{:?}", model.state).to_ascii_lowercase(), "detail": model.detail,
-    })).collect::<Vec<_>>();
+    let models = snapshot
+        .models
+        .iter()
+        .filter(|model| matches!(model.model, api::LocalModel::Voice))
+        .map(|model| {
+            json!({
+                "kind": "voice",
+                "state": format!("{:?}", model.state).to_ascii_lowercase(), "detail": model.detail,
+            })
+        })
+        .collect::<Vec<_>>();
     let accounts = snapshot.telegram.accounts.iter().map(|account| json!({
         "id": account.user_id.to_string(), "name": account.name, "username": account.username,
         "access": account.access, "profile": account.profile_id,
@@ -573,10 +557,9 @@ fn dashboard_state(snapshot: &Snapshot) -> Value {
         "history_revision": snapshot.history_revision, "assignments_enabled": snapshot.assignments_enabled,
         "assignment_plugin_available": snapshot.assignment_plugin_available,
         "chat_available": snapshot.chat_available, "browser_available": snapshot.browser_available,
-        "plugins_available": snapshot.plugins_available, "live_available": snapshot.live_available, "live_active": snapshot.live_active, "live_local": snapshot.live_local,
-        "voice_settings": snapshot.voice, "dictation_settings": snapshot.dictation,
+        "plugins_available": snapshot.plugins_available,
+        "voice_settings": snapshot.voice,
         "voice_save": snapshot.voice_save,
-        "dictation_save": snapshot.dictation_save,
         "assignments": assignments, "conversations": conversations,
         "connection": snapshot.connection, "busy": snapshot.busy, "reply": snapshot.reply,
         "turn": snapshot.turn.as_ref().map(|turn| json!({"id": turn.id, "stopping": turn.stopping})),
@@ -585,9 +568,8 @@ fn dashboard_state(snapshot: &Snapshot) -> Value {
         "assistant": snapshot.assistant_profile.as_ref().map(|profile| &profile.name),
         "avatar_revision": snapshot.assistant_profile.as_ref().and_then(|profile| profile.avatar_revision.as_ref()),
         "model": snapshot.assistant.as_ref().map(|settings| &settings.model),
-        "dictation_status": snapshot.dictation_status, "voice_status": snapshot.voice_status,
+        "voice_status": snapshot.voice_status,
         "voice_provider": snapshot.voice.as_ref().map(|settings| &settings.provider),
-        "dictation_enabled": snapshot.dictation.as_ref().map(|settings| settings.enabled),
         "voice_enabled": snapshot.voice.as_ref().map(|settings| settings.enabled),
         "telegram": {
             "id": snapshot.telegram.bot_id.map(|id| id.to_string()), "username": snapshot.telegram.username,

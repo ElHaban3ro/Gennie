@@ -1875,6 +1875,42 @@ fn saving_a_web_assignment_without_plugins_keeps_the_method_optional() {
 }
 
 #[test]
+fn web_startup_skips_host_microphone_with_audio_integrations_enabled() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute(
+            "UPDATE modules SET active=1 WHERE name IN ('transcription','live')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+
+    let mut backend = Backend::open_config_with_secrets(
+        fixture.config.clone(),
+        std::env::current_exe().unwrap().to_str().unwrap(),
+        gennie_config::Secrets::default(),
+        false,
+    )
+    .unwrap();
+    assert!(backend.dictation.is_none());
+    assert!(backend.apply(Operation::Authorize).is_err());
+    let general = backend.snapshot.general.as_ref().unwrap();
+    assert!(general.integrations["transcription"]);
+    assert!(general.integrations["live"]);
+    assert!(
+        backend
+            .live
+            .start(false, None, None, || panic!("Se intentó abrir audio local"))
+            .is_err()
+    );
+    backend.close().unwrap();
+}
+
+#[test]
 fn general_settings_persist_modes_and_integration_activation_on_restart() {
     let fixture = Fixture::new();
     fixture.seed_selection();

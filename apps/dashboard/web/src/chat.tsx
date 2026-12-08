@@ -7,7 +7,6 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { ActionMenu, RowActions, type RowAction } from "./row-actions"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { date, Empty, Status } from "./overview"
 import { type Conversation, type Cursor, type History, type Message, type DashboardAction, type Snapshot, request } from "./bridge"
 
@@ -21,7 +20,6 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
   onSelect: (id: string) => void; onNew: () => void; conversationActions: (chat: Conversation) => RowAction[]
 }) {
   const [filter, setFilter] = useState("")
-  const [confirmLive, setConfirmLive] = useState(false)
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [awaiting, setAwaiting] = useState<Awaiting | null>(null)
   const [latest, setLatest] = useState<History | null>(null)
@@ -113,7 +111,7 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
   }
 
   async function submit() {
-    if (!active || snapshot.active_chat_deleted || busy || awaiting || snapshot.turn || snapshot.live_active || !draft.text.trim()) return
+    if (!active || snapshot.active_chat_deleted || busy || awaiting || snapshot.turn || !draft.text.trim()) return
     const sequence = snapshot.acknowledgement
     const result = await onAction({ action: "send", text: draft.text, quote: draft.quote?.id ?? null, selected })
     if (result) {
@@ -140,7 +138,7 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
         <div className="flex items-center gap-1">
           <Button variant="ghost" size="icon-sm" onClick={onNew} disabled={!chatEnabled || busy || !!snapshot.turn} aria-label="Nueva conversación"><Plus /></Button>
           {!!snapshot.conversations.length && <ActionMenu label="Acciones del historial" icon={Ellipsis} iconOnly align="end" actions={[{
-            label: "Eliminar todos los chats", disabled: busy || snapshot.busy || snapshot.live_active, confirm: {
+            label: "Eliminar todos los chats", disabled: busy || snapshot.busy, confirm: {
               description: "Se eliminará el historial local de las conversaciones de la lista, incluidas las de Telegram. El historial del proveedor se administra por separado.",
               run: async () => {
                 if (!await onAction({ action: "delete_all_chats", confirmed: true })) return false
@@ -180,14 +178,6 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
       <div className="surface-header">
         <h2 className="section-title min-w-0 truncate">{conversation?.title || "Conversación"}</h2>
         <div className="flex flex-wrap items-center justify-end gap-2">
-          {(snapshot.live_available || snapshot.live_active) && <Button size="sm" variant="outline"
-            disabled={busy || (!snapshot.live_active && (snapshot.busy || snapshot.active_chat_deleted))}
-            onClick={() => {
-              if (!snapshot.live_active && !snapshot.live_local) setConfirmLive(true)
-              else void onAction({ action: "set_live", enabled: !snapshot.live_active })
-            }}>
-            {snapshot.live_active ? "Finalizar modo en vivo" : "Iniciar modo en vivo"}
-          </Button>}
           {selected && <Status label={active ? "Activa" : "Historial"} tone={active ? "good" : "neutral"} />}
         </div>
       </div>
@@ -214,7 +204,7 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
         {snapshot.active_chat_deleted ? <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="subtle text-xs">Inicia un chat para abrir una sesión nueva.</span>
           <Button variant="outline" size="sm" disabled={busy || !chatEnabled || snapshot.busy} onClick={onNew}><Plus /> Nueva conversación</Button>
-        </div> : snapshot.live_active ? <p className="subtle text-xs">La sesión en vivo usa el audio de este equipo. Finalízala para volver al chat escrito.</p> : !active ? <div className="subtle flex items-center justify-between gap-2 text-xs">
+        </div> : !active ? <div className="subtle flex items-center justify-between gap-2 text-xs">
           <span>Estás viendo el historial de una conversación anterior.</span>
           {snapshot.active_id && <Button variant="outline" size="sm" disabled={busy} onClick={() => onSelect(snapshot.active_id!)}>Volver al chat activo</Button>}
           {!snapshot.active_id && <Button variant="outline" size="sm" disabled={!chatEnabled || busy} onClick={onNew}><Plus /> Nueva conversación</Button>}
@@ -240,18 +230,6 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
         </form>}
       </div>
     </Card>
-    <Dialog open={confirmLive} onOpenChange={open => { if (!busy) setConfirmLive(open) }}>
-      <DialogContent>
-        <DialogHeader><DialogTitle>Iniciar Codex Live</DialogTitle>
-          <DialogDescription>La sesión usa el micrófono del equipo y envía audio a OpenAI. Puede consumir cuota o generar cargos.</DialogDescription></DialogHeader>
-        <DialogFooter>
-          <Button variant="outline" disabled={busy} onClick={() => setConfirmLive(false)}>Cancelar</Button>
-          <Button disabled={busy} onClick={async () => {
-            if (await onAction({ action: "set_live", enabled: true })) setConfirmLive(false)
-          }}>Iniciar voz</Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
 
   </div>
 }

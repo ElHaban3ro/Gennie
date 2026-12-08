@@ -31,13 +31,8 @@ export type Snapshot = {
   chat_available: boolean
   browser_available: boolean
   plugins_available: boolean
-  live_available: boolean
-  live_active: boolean
-  live_local: boolean
   voice_settings: VoiceSettings | null
-  dictation_settings: DictationSettings | null
   voice_save: SettingsReceipt
-  dictation_save: SettingsReceipt
   assignments: Assignment[]
   conversations: Conversation[]
   connection: string
@@ -51,10 +46,8 @@ export type Snapshot = {
   assistant: string | null
   avatar_revision: string | null
   model: string | null
-  dictation_status: string
   voice_status: string
   voice_provider: string | null
-  dictation_enabled: boolean | null
   voice_enabled: boolean | null
   telegram: { id: string | null; status: string; username: string | null; accounts: TelegramAccount[]; uncertain: number }
   models: { kind: string; state: string; detail: string | null }[]
@@ -103,30 +96,26 @@ export type GeneralSettings = {
   modes: { chat: string; transcription: string; live: string }
   integrations: Record<string, boolean>
 }
-export type DictationSettings = {
-  enabled: boolean; shortcut: string; hold: boolean; unload_minutes: number; microphone: string | null
-}
 export type SettingsReceipt = { revision: number; pending: boolean; error: string | null }
 
 export type DashboardAction =
-  | { action: "new_chat" | "connect" | "open_browser" | "authorize_shortcut" }
+  | { action: "new_chat" | "connect" | "open_browser" }
   | { action: "select_chat" | "delete_chat"; id: string }
   | { action: "rename_chat"; id: string; title: string }
   | { action: "delete_all_chats"; confirmed: boolean }
-  | { action: "set_live" | "save_motion"; enabled: boolean }
+  | { action: "save_motion"; enabled: boolean }
   | { action: "save_assignment"; id: string | null; revision: number | null; request_key: string; document: AssignmentDocument }
   | { action: "delete_assignment" | "prepare_assignment"; id: string; revision: number }
   | { action: "save_general"; settings: GeneralSettings }
-  | { action: "save_dictation"; settings: DictationSettings }
   | { action: "save_voice" | "preview_voice"; settings: VoiceSettings }
-  | { action: "set_model"; model: "voice" | "dictation"; loaded: boolean }
+  | { action: "set_model"; model: "voice"; loaded: boolean }
   | { action: "send"; text: string; quote: string | null; selected: string | null }
   | { action: "set_telegram_access"; user: string; bot: string; access: "approved" | "blocked" }
   | { action: "set_telegram_profile"; user: string; bot: string; profile: string | null }
 
 type Request = DashboardAction
   | { action: "source_logo"; source: LogoSource }
-  | { action: "snapshot" | "plugins" | "employees" | "microphones" }
+  | { action: "snapshot" | "plugins" | "employees" }
   | { action: "assistant_avatar"; revision: string }
   | { action: "stop"; turn: string }
   | { action: "history"; before: Cursor | null }

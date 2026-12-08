@@ -1,7 +1,7 @@
 import Markdown from "react-markdown"
 import {
   Activity, ArrowRight, ArrowUpRight, AudioLines, CalendarClock,
-  ClipboardList, Clock3, Inbox, MessageSquareText, Mic, Radio, SquareTerminal,
+  ClipboardList, Clock3, Inbox, MessageSquareText, Radio, SquareTerminal,
   type LucideIcon,
 } from "lucide-react"
 import { RowActions, type RowAction } from "./row-actions"
@@ -133,9 +133,9 @@ export function modelStatus(status: string, fallback = status || "No disponible"
 export function Services({ snapshot, onConnect, onSettings, showConversationModel = true, busy }: {
   snapshot: Snapshot; onConnect: () => void; onSettings?: () => void; showConversationModel?: boolean; busy: boolean
 }) {
-  const model = (kind: string, enabled: boolean | null, fallback: string): [string, Tone] => {
+  const narration = (enabled: boolean | null, fallback: string): [string, Tone] => {
     if (enabled === false) return modelLabels.disabled
-    const local = snapshot.models.find(item => item.kind === kind)
+    const local = snapshot.models.find(item => item.kind === "voice")
     return local ? modelStatus(local.state, fallback || "No disponible") : modelStatus(fallback)
   }
   const integrations = snapshot.general?.integrations
@@ -148,8 +148,7 @@ export function Services({ snapshot, onConnect, onSettings, showConversationMode
     : [telegram.length <= 23 ? telegram : "Revisar", connectionTone(telegram)]
   const rows: { title: string; detail: string; icon: LucideIcon; status: [string, Tone] }[] = [
     { title: "Conversación", detail: showConversationModel ? snapshot.model || "Codex" : "Codex", icon: SquareTerminal, status: hasConversation ? [snapshot.connection, connectionTone(snapshot.connection)] : modelLabels.disabled },
-    { title: "Dictado", detail: "Nemotron", icon: Mic, status: model("dictation", integrations?.transcription === false ? false : snapshot.dictation_enabled, snapshot.dictation_status) },
-    { title: "Narración", detail: snapshot.voice_provider === "inworld" ? "Inworld" : "Kokoro", icon: AudioLines, status: model("voice", integrations?.tts === false ? false : snapshot.voice_enabled, snapshot.voice_status) },
+    { title: "Narración", detail: snapshot.voice_provider === "inworld" ? "Inworld" : "Kokoro", icon: AudioLines, status: narration(integrations?.tts === false ? false : snapshot.voice_enabled, snapshot.voice_status) },
     { title: "Telegram", detail: snapshot.telegram.username ? `@${snapshot.telegram.username}` : "Canal privado", icon: Radio,
       status: telegramStatus },
   ]

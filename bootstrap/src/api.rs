@@ -240,7 +240,10 @@ pub struct VoiceDebugMessage {
 }
 
 pub fn initialize(env_file: String, helper_path: String) -> Result<Snapshot, String> {
-    runtime::start(env_file, helper_path)
+    runtime::start(env_file, helper_path, true)
+}
+pub fn initialize_web(env_file: String, helper_path: String) -> Result<Snapshot, String> {
+    runtime::start(env_file, helper_path, false)
 }
 pub fn snapshot() -> Result<Arc<Snapshot>, String> {
     runtime::snapshot()

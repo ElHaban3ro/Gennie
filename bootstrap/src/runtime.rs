@@ -62,7 +62,11 @@ static EXECUTIONS: Mutex<Option<gennie_assignments::execution::Controller>> = Mu
 static HANDLE: Mutex<Option<Handle>> = Mutex::new(None);
 static CURRENT: Mutex<Option<Arc<Snapshot>>> = Mutex::new(None);
 
-pub(crate) fn start(env: String, helper: String) -> std::result::Result<Snapshot, String> {
+pub(crate) fn start(
+    env: String,
+    helper: String,
+    host_microphone: bool,
+) -> std::result::Result<Snapshot, String> {
     let mut guard = HANDLE.lock().map_err(|_| "Estado del backend inválido")?;
     if guard.is_some() {
         return CURRENT
@@ -77,7 +81,7 @@ pub(crate) fn start(env: String, helper: String) -> std::result::Result<Snapshot
     let thread = std::thread::Builder::new()
         .name("gennie-runtime".into())
         .spawn(move || {
-            let mut backend = match Backend::open(&env, &helper) {
+            let mut backend = match Backend::open(&env, &helper, host_microphone) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = ready_tx.send(Err(e.to_string()));
@@ -570,10 +574,10 @@ struct Backend {
     live: gennie_live::Controller,
 }
 impl Backend {
-    fn open(env: &str, helper: &str) -> Result<Self> {
+    fn open(env: &str, helper: &str, host_microphone: bool) -> Result<Self> {
         let config = desktop_config(env)?;
         let secrets = gennie_config::Secrets::load(Path::new(env))?;
-        let mut backend = Self::open_config_with_secrets(config, helper, secrets)?;
+        let mut backend = Self::open_config_with_secrets(config, helper, secrets, host_microphone)?;
         // Adelantar conexión y descubrimiento al arranque, en el coordinador.
         if let Some(controller) = &backend.llm {
             controller.connect()?;
@@ -584,12 +588,13 @@ impl Backend {
     }
     #[cfg(test)]
     fn open_config(config: gennie_config::Config, helper: &str) -> Result<Self> {
-        Self::open_config_with_secrets(config, helper, gennie_config::Secrets::default())
+        Self::open_config_with_secrets(config, helper, gennie_config::Secrets::default(), true)
     }
     fn open_config_with_secrets(
         config: gennie_config::Config,
         helper: &str,
         secrets: gennie_config::Secrets,
+        host_microphone: bool,
     ) -> Result<Self> {
         gennie_transcription::configure_helper(helper.into())?;
         let db = Database::open(&config.database_path, config.db_busy_timeout_ms)?;
@@ -954,6 +959,7 @@ impl Backend {
                 return Err(e);
             }
         };
+        let local_live = host_microphone && active.contains("live");
         let mut backend = Self {
             executions: None,
             execution_control: None,
@@ -987,7 +993,7 @@ impl Backend {
             closed: false,
             last_completed: None,
             failed_turn: false,
-            live: gennie_live::Controller::new(active.contains("live"), modes.live),
+            live: gennie_live::Controller::new(local_live, modes.live),
         };
         // Drop limpia los módulos ya iniciados si falla cualquiera de estos controladores.
         if active.contains("llm") {
@@ -996,15 +1002,14 @@ impl Backend {
         if active.contains("tts") {
             backend.voice = Some(tts.controller()?);
         }
-        if active.contains("transcription") {
+        if host_microphone && active.contains("transcription") {
             backend.dictation = Some(transcription.controller(&backend.state)?);
         }
         backend.snapshot.general = Some(backend.general_settings()?);
         backend.snapshot.chat_available = active.contains("llm");
         backend.snapshot.browser_available = active.contains("browser");
         backend.snapshot.plugins_available = active.contains("plugins");
-        backend.snapshot.live_available =
-            backend.snapshot.chat_available && active.contains("live");
+        backend.snapshot.live_available = backend.snapshot.chat_available && local_live;
         backend.snapshot.assignment_plugin_available = ["assignments", "plugins", "browser", "llm"]
             .iter()
             .all(|module| active.contains(*module));

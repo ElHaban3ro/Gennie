@@ -162,7 +162,7 @@ function App() {
   function conversationActions(chat: Conversation): RowAction[] {
     return [
       { label: "Renombrar", icon: Pencil, disabled: busy, run: () => setRename({ id: chat.id, title: chat.title }) },
-      { label: "Eliminar chat", disabled: busy || snapshot?.busy || snapshot?.live_active, confirm: {
+      { label: "Eliminar chat", disabled: busy || snapshot?.busy, confirm: {
         description: `Se eliminará el historial local de «${chat.title || "Conversación"}».`,
         run: async () => !!await action({ action: "delete_chat", id: chat.id }),
       } },
@@ -227,7 +227,7 @@ function App() {
               </Tooltip.Portal>
             </Tooltip.Root>
           </Tooltip.Provider>}
-          <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || busy || !!snapshot.turn || snapshot.live_active} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
+          <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || busy || !!snapshot.turn} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
         </div>
       </header>
       <main ref={main} className="min-h-0 flex-1 overflow-auto" id="main">
@@ -312,7 +312,7 @@ function App() {
             const Icon = pages[id].icon
             return <CommandItem key={id} value={pages[id].label} onSelect={() => navigate(id)}><Icon /> {pages[id].label}<ArrowUpRight className="subtle ml-auto" /></CommandItem>
           })}
-          {snapshot && <CommandItem disabled={!chatEnabled || busy || !!snapshot.turn || snapshot.live_active} onSelect={() => void newChat()}><Plus /> Nuevo chat</CommandItem>}
+          {snapshot && <CommandItem disabled={!chatEnabled || busy || !!snapshot.turn} onSelect={() => void newChat()}><Plus /> Nuevo chat</CommandItem>}
         </CommandGroup>
         {!!snapshot?.conversations.length && <CommandGroup heading="Conversaciones">
           {snapshot.conversations.map(chat => <CommandItem key={chat.id} value={`${chat.title || "Conversación"} ${chat.id}`} disabled={busy} onSelect={() => openChat(chat.id)}>

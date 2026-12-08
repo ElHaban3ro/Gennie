@@ -1,15 +1,14 @@
 import { useEffect, useState } from "react"
-import { AudioLines, Check, Cpu, Download, Mic, Pencil, Radio, Save, Settings2, ShieldX, Unplug, UserRound } from "lucide-react"
+import { AudioLines, Check, Cpu, Download, Pencil, Radio, Save, Settings2, ShieldX, Unplug, UserRound } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { CheckboxField } from "@/components/ui/checkbox"
 import { Select } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
 import { request, type DashboardAction, type EmployeeCatalogue, type GeneralSettings, type Snapshot, type TelegramAccount } from "./bridge"
 import { RowActions, type RowAction } from "./row-actions"
-import { DictationForm, VoiceForm } from "./audio-settings"
+import { VoiceForm } from "./audio-settings"
 import { Empty, Services, Status, type Tone } from "./overview"
 
 const accessLabels: Record<TelegramAccount["access"], [string, Tone]> = {
@@ -17,17 +16,20 @@ const accessLabels: Record<TelegramAccount["access"], [string, Tone]> = {
 }
 const integrationLabels: Record<string, string> = {
   assignments: "Encargos", browser: "Gennie Web", llm: "Conversación", plugins: "Plugins",
-  proactivity: "Proactividad", telegram: "Telegram", transcription: "Dictado", tts: "Narración", live: "Voz en vivo",
+  proactivity: "Proactividad", telegram: "Telegram", transcription: "Transcripción de audio", tts: "Narración", live: "Voz de Telegram",
 }
 
 const sections = [
   { id: "voice", label: "Narración", icon: AudioLines },
-  { id: "dictation", label: "Dictado", icon: Mic },
   { id: "integrations", label: "Integraciones", icon: Settings2 },
   { id: "telegram", label: "Telegram", icon: Radio },
   { id: "models", label: "Modelos y apariencia", icon: Cpu },
 ]
 const panelClass = "grid min-w-0 content-start gap-4 data-[state=inactive]:hidden"
+
+function integrationEnabled(settings: GeneralSettings, key: string) {
+  return settings.integrations[key] && (key !== "live" || settings.modes.live === "codex")
+}
 
 export function Settings({ snapshot, busy, onAction }: {
   snapshot: Snapshot; busy: boolean; onAction: (command: DashboardAction) => Promise<Snapshot | null>
@@ -59,20 +61,18 @@ export function Settings({ snapshot, busy, onAction }: {
           ? <VoiceForm settings={snapshot.voice_settings} snapshot={snapshot} busy={busy} onAction={onAction} />
           : <Card className="surface"><Empty icon={AudioLines} title="Narración desactivada" description="Puedes activarla desde Integraciones y reiniciar Gennie." /></Card>}
       </TabsContent>
-      <TabsContent value="dictation" forceMount className={panelClass}>
-        {snapshot.dictation_settings
-          ? <DictationForm settings={snapshot.dictation_settings} snapshot={snapshot} busy={busy} onAction={onAction} />
-          : <Card className="surface"><Empty icon={Mic} title="Dictado desactivado" description="Puedes activarlo desde Integraciones y reiniciar Gennie." /></Card>}
-      </TabsContent>
       <TabsContent value="integrations" className={panelClass}>
         <Services snapshot={snapshot} showConversationModel={false} onConnect={() => void onAction({ action: "connect" })} busy={busy} />
         {snapshot.general && <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><Settings2 size={15} className="subtle" /> Integraciones</h2><Button size="sm" variant="outline" disabled={busy} onClick={() => setGeneral(snapshot.general)}><Pencil /> Editar integraciones</Button></div>
-          <dl className="divide-y">{Object.entries(snapshot.general.integrations).map(([key, enabled]) =>
+          <dl className="divide-y">{Object.keys(snapshot.general.integrations).map(key => {
+            const enabled = integrationEnabled(snapshot.general!, key)
+            return (
             <div key={key} className="flex min-h-9 items-center justify-between gap-2 px-4">
               <dt className="text-xs">{integrationLabels[key] || key}</dt>
               <dd><Status label={enabled ? "Activada" : "Desactivada"} tone={enabled ? "good" : "neutral"} /></dd>
-            </div>)}</dl>
+            </div>)
+          })}</dl>
         </Card>}
         {snapshot.timezone && <Card className="surface">
           <dl className="flex min-h-11 items-center justify-between gap-3 px-4">
@@ -117,16 +117,14 @@ export function Settings({ snapshot, busy, onAction }: {
           <div className="surface-header"><h2 className="section-title">Modelos y apariencia</h2></div>
           <div className="grid gap-2 p-4">
             {snapshot.models.map(model => {
-              const kind = model.kind === "dictation" ? "dictation" : "voice"
-              const label = kind === "dictation" ? "Nemotron" : "Kokoro"
               const loaded = model.state === "ready"
               const available = !["disabled", "unavailable", "loading", "downloading"].includes(model.state)
-              return <RowActions key={kind} label={label} direct actions={[{
-                label: loaded ? "Liberar modelo" : "Cargar modelo", icon: loaded ? Unplug : Download, disabled: busy || !available || snapshot.live_active,
-                run: () => void onAction({ action: "set_model", model: kind, loaded: !loaded }),
+              return <RowActions key={model.kind} label="Kokoro" direct actions={[{
+                label: loaded ? "Liberar modelo" : "Cargar modelo", icon: loaded ? Unplug : Download, disabled: busy || !available,
+                run: () => void onAction({ action: "set_model", model: "voice", loaded: !loaded }),
               }]}>{control =>
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span>{label}</span>{control}
+                  <span>Kokoro</span>{control}
                 </div>
               }</RowActions>
             })}
@@ -143,15 +141,14 @@ export function Settings({ snapshot, busy, onAction }: {
           event.preventDefault()
           if (await onAction({ action: "save_general", settings: general })) setGeneral(null)
         }}>
-          <Label htmlFor="live-mode">Modo de voz en vivo</Label>
-          <Select id="live-mode" value={general.modes.live} disabled={busy}
-            options={[{ value: "codex", label: "Codex Live" }, { value: "local", label: "Dictado y narración local" }]}
-            onValueChange={live => setGeneral({ ...general, modes: { ...general.modes, live } })} />
           <fieldset className="grid gap-x-4 rounded-md border px-3 py-2 sm:grid-cols-2">
             <legend className="px-1 text-sm font-medium">Servicios e integraciones</legend>
-            {Object.entries(general.integrations).map(([key, checked]) => <CheckboxField key={key}
-              label={integrationLabels[key] || key} checked={checked} disabled={busy}
-              onCheckedChange={enabled => setGeneral({ ...general, integrations: { ...general.integrations, [key]: enabled } })} />)}
+            {Object.keys(general.integrations).map(key => <CheckboxField key={key}
+              label={integrationLabels[key] || key} checked={integrationEnabled(general, key)} disabled={busy}
+              onCheckedChange={enabled => setGeneral({
+                modes: key === "live" && enabled ? { ...general.modes, live: "codex" } : general.modes,
+                integrations: { ...general.integrations, [key]: enabled },
+              })} />)}
           </fieldset>
           <DialogFooter><Button disabled={busy}><Save /> Guardar integraciones</Button></DialogFooter>
         </form>

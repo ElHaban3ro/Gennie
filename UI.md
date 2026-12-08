@@ -5,10 +5,10 @@ Ejecuta `cargo run --locked` y abre el enlace que imprime la terminal. El servid
 ## Espacio de trabajo
 
 - **Resumen** muestra los encargos activos, las ejecuciones previstas, las conversaciones recientes y el estado de los servicios.
-- **Chats** muestra el historial y sus citas. **Intro** envía y **Mayús+Intro** añade una línea. **Detener** cancela la respuesta. Desde la misma sección puedes renombrar o eliminar un chat, eliminar todo el historial local e iniciar o finalizar el modo en vivo. La voz utiliza los dispositivos donde corre Gennie.
+- **Chats** muestra el historial y sus citas. **Intro** envía y **Mayús+Intro** añade una línea. **Detener** cancela la respuesta. Desde la misma sección puedes renombrar un chat, eliminarlo o borrar todo el historial local. El dashboard funciona sin acceso al micrófono del equipo.
 - **Encargos** permite crear, editar y eliminar planes, consultar políticas y propuestas y preparar un plugin si el encargo tiene una aplicación web. La lista y la ficha identifican la fuente principal con su icono cuando está disponible.
 - **Plugins** permite administrar recetas publicadas, fuentes MCP y trabajos de construcción. Los plugins web muestran el logo del sitio en el catálogo y en su ficha. **Empleados** permite crear perfiles, editar modelos, esfuerzo, instrucciones y permisos, y retirar perfiles adicionales. El perfil de Gennie reúne también el nombre y la imagen del asistente principal.
-- **Ajustes** está al pie de la barra lateral y se divide en Narración, Dictado, Integraciones, Telegram y Modelos y apariencia. Los cambios generales de integración se aplican al reiniciar.
+- **Ajustes** está al pie de la barra lateral y se divide en Narración, Integraciones, Telegram y Modelos y apariencia. Los cambios generales de integración se aplican al reiniciar.
 
 **Abrir Gennie Web** está en la barra superior cuando el navegador está habilitado. Su tooltip indica en qué equipo se abre la ventana.
 
