@@ -25,6 +25,28 @@ fn worker_source() -> String {
         ),
     )
 }
+
+fn worker_arguments(command: &mut Command, runtime: &Path, profile: &Path, mut source: &str) {
+    // Linux limita el tamaño de cada argumento aunque el total esté dentro de ARG_MAX.
+    const CHUNK_BYTES: usize = 32 * 1024;
+    command
+        .args([
+            "--input-type=module",
+            "--eval",
+            "const source = process.argv.splice(4).join(''); await import('data:text/javascript;base64,' + Buffer.from(source).toString('base64'));",
+            "--",
+        ])
+        .arg(runtime)
+        .arg(profile)
+        .arg("--gennie-browser-worker");
+    while source.len() > CHUNK_BYTES {
+        let (chunk, remaining) = source.split_at(source.floor_char_boundary(CHUNK_BYTES));
+        command.arg(chunk);
+        source = remaining;
+    }
+    command.arg(source);
+}
+
 const LIMIT: usize = 128 * 1024;
 const RESPONSE_LIMIT: usize = 4 * 1024 * 1024;
 const PLUGIN_RESPONSE_TIMEOUT_SECS: u64 = gennie_mcp::MAX_TOOL_EXECUTION_SECS;
@@ -60,11 +82,14 @@ impl Session {
         {
             return Err("Falta preparar Patchright. Ejecuta scripts/setup_browser.sh y vuelve a abrir el navegador".into());
         }
-        let child = Command::new(runtime.join("node"))
-            .args(["--input-type=module", "--eval", &worker_source(), "--"])
-            .arg(&runtime)
-            .arg(root.join("profile"))
-            .arg("--gennie-browser-worker")
+        let mut command = Command::new(runtime.join("node"));
+        worker_arguments(
+            &mut command,
+            &runtime,
+            &root.join("profile"),
+            &worker_source(),
+        );
+        let child = command
             .env("PLAYWRIGHT_BROWSERS_PATH", root.join("browsers"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -428,6 +453,29 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn worker_source_above_the_linux_argument_limit_keeps_utf8_and_runtime_arguments() {
+        let unicode = "🙂".repeat(40_000);
+        let source = format!("// {unicode}\nconsole.log(JSON.stringify(process.argv.slice(1)));");
+        let mut command = Command::new("node");
+        worker_arguments(
+            &mut command,
+            Path::new("/runtime de prueba"),
+            Path::new("/perfil de prueba"),
+            &source,
+        );
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "Node no pudo cargar el worker");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+            json!([
+                "/runtime de prueba",
+                "/perfil de prueba",
+                "--gennie-browser-worker"
+            ])
+        );
+    }
+
     #[test]
     fn cancellation_is_forwarded_to_the_browser_process() {
         let session = Session::multiplex_fixture(
