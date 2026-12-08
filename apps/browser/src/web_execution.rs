@@ -192,7 +192,7 @@ impl Controller {
         if store.quarantined(
             prepared["plugin_id"].as_str().unwrap_or_default(),
             prepared["function_name"].as_str().unwrap_or_default(),
-        )? && !is_controlled_read_transport(prepared["transport"].as_str())
+        )? && !is_controlled_read_preflight(&prepared)
         {
             return Ok((
                 json!({"status":"quarantined_recipe","executed":false,"message":"El resultado anterior sigue sin confirmarse. No repitas ese programa; usa una lectura controlada o una revisión humana con evidencia."}),
@@ -233,6 +233,9 @@ impl Controller {
         // Vincula la ejecución al tipo comprobado antes de crear la reserva.
         let mut execution_request = request.clone();
         execution_request["checked_transport"] = prepared["transport"].clone();
+        if prepared["observation_only"].is_boolean() {
+            execution_request["checked_observation_only"] = prepared["observation_only"].clone();
+        }
         if prepared["gmail_evidence"].is_object() {
             execution_request["gmail_evidence"] = prepared["gmail_evidence"].clone();
         }
@@ -252,9 +255,10 @@ impl Controller {
             .and_then(|value| value.get("diagnostic"));
         let not_started = !context.is_cancelled()
             && result.as_ref().is_ok_and(|v| {
-                v["executed"] == false
+                (v["executed"] == false
                     && v["diagnostic"]["phase"] == "prepare"
-                    && prepared["transport"] != "program"
+                    && prepared["transport"] != "program")
+                    || (prepared["transport"] == "sequence" && v["input_started"] == false)
             });
         let saved = store.finish_with_outcome(
             reserved["id"].as_i64().unwrap(),
@@ -263,7 +267,7 @@ impl Controller {
             not_started,
         );
         self.execution_changed();
-        let observation = is_controlled_read_transport(prepared["transport"].as_str());
+        let observation = is_controlled_read_preflight(&prepared);
         let mut uncertain =
             (reason != "reported_success" && !observation && !not_started) || saved.is_err();
         let mut value=result.unwrap_or_else(|_| if observation { json!({"status":"observation_failed","message":"No se pudo leer la página abierta; el resultado no está disponible."}) } else { json!({"status":"result_uncertain","message":"El navegador dejó de confirmar la operación; comprueba su efecto antes de repetirla."}) });

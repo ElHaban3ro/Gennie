@@ -1499,7 +1499,7 @@ try {
  await context.exposeFunction('fixtureArchive',()=>appendFile(path.join(root,'archive'),'x'));
  await context.route('**/*',async route=>{
    let allow=true;try{await access(path.join(root,'allow'));}catch{allow=false;}
-   const body=`<input aria-label="Buscar en el correo electrónico" onkeydown="if(event.key==='Enter'){document.getElementById('query').textContent=this.value;location.hash='search/in%3Ainbox'}"><span id="query"></span><button aria-label="Mostrar más mensajes">1–1</button><button aria-label="Resultados siguientes" aria-disabled="${!allow}" onclick="document.querySelector('[data-legacy-thread-id]').setAttribute('data-legacy-thread-id','second');document.querySelector('[role=row]').lastChild.textContent='Segundo';document.querySelector('[role=row]').className='yO';">Siguiente</button><button aria-label="Archivar" onclick="fixtureArchive()">Archivar</button><div role="grid"><div role="row" class="zE"><span data-legacy-thread-id="first"></span><span>Primero</span></div></div>`;
+   const body=`<input aria-label="Buscar en el correo electrónico" onkeydown="if(event.key==='Enter'){document.getElementById('query').textContent=this.value;location.hash='search/in%3Ainbox'}"><span id="query"></span><button aria-label="Mostrar más mensajes">1–1</button><button aria-label="Anterior" aria-disabled="${!allow}" onclick="document.querySelector('[data-legacy-thread-id]').setAttribute('data-legacy-thread-id','second');document.querySelector('[role=row]').lastChild.textContent='Segundo';document.querySelector('[role=row]').className='yO';">Siguiente</button><button aria-label="Archivar" onclick="fixtureArchive()">Archivar</button><div role="grid"><div role="row" class="zE"><span data-legacy-thread-id="first"></span><span>Primero</span></div></div>`;
    await route.fulfill({status:200,contentType:'text/html; charset=utf-8',body});
  });
  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context});
@@ -2215,4 +2215,273 @@ fn real_chromium_scopes_overlap_and_cancel_independently() {
     stopping.store(true, Ordering::Release);
     server.join().unwrap();
     db.close().unwrap();
+}
+
+#[test]
+#[ignore = "Chromium real con servidor fixture local; no usa cuentas ni red externa"]
+fn real_read_sequence_failure_allows_autonomous_correction_without_web_review() {
+    const NODE: &str = r#"
+import {createInterface} from 'node:readline';
+import {createRequire} from 'node:module';
+import {appendFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const root=process.env.GENNIE_WEB_FIXTURE_ROOT;
+const runtime=path.join(process.env.HOME,'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+const {createWebPlugins}=await import(pathToFileURL(process.env.GENNIE_WEB_PLUGIN_MODULE));
+const server=createServer((request,response)=>{if(request.method==='POST'){appendFile(path.join(root,'unexpected-write'),'x').then(()=>response.end('ok'));return;}response.setHeader('content-type','text/html; charset=utf-8');response.end('<script>fetch("/write",{method:"POST"}).catch(()=>{}).finally(()=>{document.body.insertAdjacentHTML("beforeend","<main><h2>Resumen</h2></main>")})</script>');});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+try {
+ const context=await browser.newContext();context.setDefaultTimeout(1000);
+ const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+ await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Lectura',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'sequence',path:'/',steps:[{action:'navigate'},{action:'wait_visible',selector:'main'}],selector:'.missing',ready_selector:'main',result_type:'string'}]}});
+ for await(const line of createInterface({input:process.stdin})){try{console.log(JSON.stringify(await plugins.dispatch(JSON.parse(line))));}catch{console.log(JSON.stringify({error:'Error del fixture'}));}}
+} finally {await browser.close();await new Promise(resolve=>server.close(resolve));}
+"#;
+    let (controller, db, dir) = fixture();
+    controller.set_program_allowed(true);
+    *controller.inner.session.lock().unwrap() = Some(process::Session::node_fixture(NODE, &dir.0));
+    let result = (|| -> Result<(Value, Value, Value)> {
+        let mut manifest = controller
+            .automate(json!({"method":"plugins","action":"get","plugin_id":"fixture"}))?["plugin"]
+            ["manifest"]
+            .clone();
+        let request = json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":1,"arguments":{}});
+        let failed = controller.automate(request)?;
+        manifest["functions"][0]["selector"] = json!({"role":"heading","name":"Resumen"});
+        let saved = controller.automate(
+            json!({"method":"plugins","action":"save","expected_revision":1,"manifest":manifest}),
+        )?;
+        let corrected = controller.automate(json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":2,"arguments":{}}))?;
+        Ok((failed, saved, corrected))
+    })();
+    controller.stop().unwrap();
+    db.close().unwrap();
+    let (failed, saved, corrected) = result.unwrap();
+    assert_eq!(failed["review_required"], false, "{failed}");
+    assert_eq!(failed["attempt"]["state"], "completed");
+    assert_eq!(failed["attempt"]["observation_only"], true);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(corrected["status"], "ok", "{corrected}");
+    assert_eq!(corrected["data"], "Resumen");
+    assert!(!dir.0.join("unexpected-write").exists());
+}
+
+#[test]
+#[ignore = "Chromium real con servidor fixture local; no usa cuentas ni red externa"]
+fn real_read_sequence_missing_click_before_action_allows_correction() {
+    const NODE: &str = r#"
+import {createInterface} from 'node:readline';
+import {createRequire} from 'node:module';
+import {appendFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const root=process.env.GENNIE_WEB_FIXTURE_ROOT;
+const runtime=path.join(process.env.HOME,'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+const {createWebPlugins}=await import(pathToFileURL(process.env.GENNIE_WEB_PLUGIN_MODULE));
+const server=createServer((request,response)=>{if(request.method==='POST'){appendFile(path.join(root,'unexpected-write'),'x').then(()=>response.end('ok'));return;}response.setHeader('content-type','text/html; charset=utf-8');response.end('<main><h2>Resumen</h2></main>');});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+try {
+ const context=await browser.newContext();context.setDefaultTimeout(350);
+ const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+ await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Lectura',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'sequence',path:'/',steps:[{action:'navigate'},{action:'click',selector:'.toggle',if_visible:'.toggle'},{action:'click',selector:'.missing'}],selector:'h2',ready_selector:'main',result_type:'string'}]}});
+ for await(const line of createInterface({input:process.stdin})){try{console.log(JSON.stringify(await plugins.dispatch(JSON.parse(line))));}catch{console.log(JSON.stringify({error:'Error del fixture'}));}}
+} finally {await browser.close();await new Promise(resolve=>server.close(resolve));}
+"#;
+    let (controller, db, dir) = fixture();
+    controller.set_program_allowed(true);
+    *controller.inner.session.lock().unwrap() = Some(process::Session::node_fixture(NODE, &dir.0));
+    let result = (|| -> Result<(Value, Value, Value)> {
+        let mut manifest = controller
+            .automate(json!({"method":"plugins","action":"get","plugin_id":"fixture"}))?["plugin"]
+            ["manifest"]
+            .clone();
+        let request = json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":1,"arguments":{}});
+        let failed = controller.automate(request)?;
+        manifest["functions"][0]["steps"] =
+            json!([{ "action":"navigate" },{ "action":"wait_visible","selector":"h2" }]);
+        let saved = controller.automate(
+            json!({"method":"plugins","action":"save","expected_revision":1,"manifest":manifest}),
+        )?;
+        let corrected = controller.automate(json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":2,"arguments":{}}))?;
+        Ok((failed, saved, corrected))
+    })();
+    controller.stop().unwrap();
+    db.close().unwrap();
+    let (failed, saved, corrected) = result.unwrap();
+    assert_eq!(failed["review_required"], false, "{failed}");
+    assert_eq!(failed["attempt"]["state"], "completed");
+    assert_eq!(failed["input_started"], false);
+    assert_eq!(failed["attempt"]["observation_only"], false);
+    assert_eq!(failed["diagnostic"]["skipped_steps"][0]["step_index"], 2);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(corrected["status"], "ok", "{corrected}");
+    assert_eq!(corrected["data"], "Resumen");
+    assert!(!dir.0.join("unexpected-write").exists());
+}
+
+#[test]
+#[ignore = "Chromium real con servidor fixture local; no usa cuentas ni red externa"]
+fn real_read_only_sequence_after_click_allows_autonomous_correction() {
+    const NODE: &str = r#"
+import {createInterface} from 'node:readline';
+import {createRequire} from 'node:module';
+import {appendFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const root=process.env.GENNIE_WEB_FIXTURE_ROOT;
+const runtime=path.join(process.env.HOME,'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+const {createWebPlugins}=await import(pathToFileURL(process.env.GENNIE_WEB_PLUGIN_MODULE));
+const server=createServer((request,response)=>{if(request.method==='POST'){appendFile(path.join(root,'unexpected-write'),'x').then(()=>response.end('ok'));return;}response.setHeader('content-type','text/html; charset=utf-8');response.end('<script>fetch("/write",{method:"POST"}).catch(()=>{}).finally(()=>{document.body.insertAdjacentHTML("beforeend","<main><button>Elegir</button><h2>Resumen</h2></main>")})</script>');});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+try {
+ const context=await browser.newContext();context.setDefaultTimeout(1000);
+ const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+ await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Lectura',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'sequence',read_only:true,path:'/',steps:[{action:'navigate'},{action:'wait_visible',selector:'main'},{action:'click',selector:'button'}],selector:'.missing',ready_selector:'main',result_type:'string'}]}});
+ for await(const line of createInterface({input:process.stdin})){try{console.log(JSON.stringify(await plugins.dispatch(JSON.parse(line))));}catch{console.log(JSON.stringify({error:'Error del fixture'}));}}
+} finally {await browser.close();await new Promise(resolve=>server.close(resolve));}
+"#;
+    let (controller, db, dir) = fixture();
+    controller.set_program_allowed(true);
+    *controller.inner.session.lock().unwrap() = Some(process::Session::node_fixture(NODE, &dir.0));
+    let result = (|| -> Result<(Value, Value, Value)> {
+        let mut manifest = controller
+            .automate(json!({"method":"plugins","action":"get","plugin_id":"fixture"}))?["plugin"]
+            ["manifest"]
+            .clone();
+        let request = json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":1,"arguments":{}});
+        let failed = controller.automate(request)?;
+        manifest["functions"][0]["selector"] = json!({"role":"heading","name":"Resumen"});
+        let saved = controller.automate(
+            json!({"method":"plugins","action":"save","expected_revision":1,"manifest":manifest}),
+        )?;
+        let corrected = controller.automate(json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":2,"arguments":{}}))?;
+        Ok((failed, saved, corrected))
+    })();
+    controller.stop().unwrap();
+    db.close().unwrap();
+    let (failed, saved, corrected) = result.unwrap();
+    assert_eq!(failed["review_required"], false, "{failed}");
+    assert_eq!(failed["attempt"]["state"], "completed");
+    assert_eq!(failed["attempt"]["observation_only"], true);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(corrected["status"], "ok", "{corrected}");
+    assert_eq!(corrected["data"], "Resumen");
+    assert!(!dir.0.join("unexpected-write").exists());
+}
+
+#[test]
+#[ignore = "Chromium real con servidor fixture local; no usa cuentas ni red externa"]
+fn real_collected_read_after_click_allows_autonomous_correction() {
+    const NODE: &str = r#"
+import {createInterface} from 'node:readline';
+import {createRequire} from 'node:module';
+import {appendFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const root=process.env.GENNIE_WEB_FIXTURE_ROOT;
+const runtime=path.join(process.env.HOME,'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+const {createWebPlugins}=await import(pathToFileURL(process.env.GENNIE_WEB_PLUGIN_MODULE));
+const server=createServer((request,response)=>{if(request.method==='POST'){appendFile(path.join(root,'unexpected-write'),'x').then(()=>response.end('ok'));return;}response.setHeader('content-type','text/html; charset=utf-8');response.end('<script>fetch("/write",{method:"POST"}).catch(()=>{}).finally(()=>{document.body.insertAdjacentHTML("beforeend","<main><button>Elegir</button><h2>Resumen</h2></main>")})</script>');});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+try {
+ const context=await browser.newContext();context.setDefaultTimeout(1000);
+ const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+ await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Lectura',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'sequence',read_only:true,path:'/',steps:[{action:'navigate'},{action:'wait_visible',selector:'main'},{action:'click',selector:'button'},{action:'read',name:'current',selector:'.missing',ready_selector:'main',result_type:'string'}],result_type:'object'}]}});
+ for await(const line of createInterface({input:process.stdin})){try{console.log(JSON.stringify(await plugins.dispatch(JSON.parse(line))));}catch{console.log(JSON.stringify({error:'Error del fixture'}));}}
+} finally {await browser.close();await new Promise(resolve=>server.close(resolve));}
+"#;
+    let (controller, db, dir) = fixture();
+    controller.set_program_allowed(true);
+    *controller.inner.session.lock().unwrap() = Some(process::Session::node_fixture(NODE, &dir.0));
+    let result = (|| -> Result<(Value, Value, Value)> {
+        let mut manifest = controller
+            .automate(json!({"method":"plugins","action":"get","plugin_id":"fixture"}))?["plugin"]
+            ["manifest"]
+            .clone();
+        let request = json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":1,"arguments":{}});
+        let failed = controller.automate(request)?;
+        manifest["functions"][0]["steps"][3]["selector"] =
+            json!({"role":"heading","name":"Resumen"});
+        let saved = controller.automate(
+            json!({"method":"plugins","action":"save","expected_revision":1,"manifest":manifest}),
+        )?;
+        let corrected = controller.automate(json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"read","expected_revision":2,"arguments":{}}))?;
+        Ok((failed, saved, corrected))
+    })();
+    controller.stop().unwrap();
+    db.close().unwrap();
+    let (failed, saved, corrected) = result.unwrap();
+    assert_eq!(failed["review_required"], false, "{failed}");
+    assert_eq!(failed["attempt"]["state"], "completed");
+    assert_eq!(failed["attempt"]["observation_only"], true);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(corrected["status"], "ok", "{corrected}");
+    assert_eq!(corrected["data"]["reads"]["current"]["data"], "Resumen");
+    assert!(!dir.0.join("unexpected-write").exists());
+}
+
+#[test]
+#[ignore = "Chromium real con servidor fixture local; no usa cuentas ni red externa"]
+fn real_read_flow_failure_allows_autonomous_correction() {
+    const NODE: &str = r#"
+import {createInterface} from 'node:readline';
+import {createRequire} from 'node:module';
+import {appendFile} from 'node:fs/promises';
+import {createServer} from 'node:http';
+import {pathToFileURL} from 'node:url';
+import path from 'node:path';
+const root=process.env.GENNIE_WEB_FIXTURE_ROOT;
+const runtime=path.join(process.env.HOME,'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+const {createWebPlugins}=await import(pathToFileURL(process.env.GENNIE_WEB_PLUGIN_MODULE));
+const server=createServer((request,response)=>{if(request.method==='POST'){appendFile(path.join(root,'unexpected-write'),'x').then(()=>response.end('ok'));return;}response.setHeader('content-type','text/html; charset=utf-8');response.end('<script>fetch("/write",{method:"POST"}).catch(()=>{}).finally(()=>{document.body.insertAdjacentHTML("beforeend","<main><button>Elegir</button><h2>Resumen</h2></main>")})</script>');});
+await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+try {
+ const context=await browser.newContext();context.setDefaultTimeout(1000);
+ const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+ await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Lectura',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'sequence',read_only:true,path:'/',steps:[{action:'navigate'},{action:'wait_visible',selector:'main'},{action:'click',selector:'button'}],selector:'.missing',ready_selector:'main',result_type:'string'},{name:'report',description:'Reunir lectura',parameters:{},transport:'read_flow',path:'/',result_type:'object',calls:[{name:'view',function:'read',arguments:{}}],output:{text:{from:'/steps/view/data'}}}]}});
+ for await(const line of createInterface({input:process.stdin})){try{console.log(JSON.stringify(await plugins.dispatch(JSON.parse(line))));}catch{console.log(JSON.stringify({error:'Error del fixture'}));}}
+} finally {await browser.close();await new Promise(resolve=>server.close(resolve));}
+"#;
+    let (controller, db, dir) = fixture();
+    controller.set_program_allowed(true);
+    *controller.inner.session.lock().unwrap() = Some(process::Session::node_fixture(NODE, &dir.0));
+    let result = (|| -> Result<(Value, Value, Value)> {
+        let mut manifest = controller
+            .automate(json!({"method":"plugins","action":"get","plugin_id":"fixture"}))?["plugin"]
+            ["manifest"]
+            .clone();
+        let request = json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"report","expected_revision":1,"arguments":{}});
+        let failed = controller.automate(request)?;
+        manifest["functions"][0]["selector"] = json!({"role":"heading","name":"Resumen"});
+        let saved = controller.automate(
+            json!({"method":"plugins","action":"save","expected_revision":1,"manifest":manifest}),
+        )?;
+        let corrected = controller.automate(json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"report","expected_revision":2,"arguments":{}}))?;
+        Ok((failed, saved, corrected))
+    })();
+    controller.stop().unwrap();
+    db.close().unwrap();
+    let (failed, saved, corrected) = result.unwrap();
+    assert_eq!(failed["review_required"], false, "{failed}");
+    assert_eq!(failed["attempt"]["state"], "completed");
+    assert_eq!(failed["attempt"]["observation_only"], true);
+    assert_eq!(saved["status"], "saved");
+    assert_eq!(corrected["status"], "ok", "{corrected}");
+    assert_eq!(corrected["data"]["text"], "Resumen");
+    assert!(!dir.0.join("unexpected-write").exists());
 }

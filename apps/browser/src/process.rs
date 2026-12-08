@@ -19,7 +19,10 @@ use std::{
 fn worker_source() -> String {
     include_str!("worker.mjs").replace(
         "import { createWebPlugins } from './plugins.mjs';",
-        include_str!("plugins.mjs"),
+        &include_str!("plugins.mjs").replace(
+            "import {validateReadFlow, executeReadFlow, readDefinitionSignature} from './read-flow.mjs';",
+            include_str!("read-flow.mjs"),
+        ),
     )
 }
 const LIMIT: usize = 128 * 1024;

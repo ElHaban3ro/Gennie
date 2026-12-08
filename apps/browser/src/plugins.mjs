@@ -1,4 +1,5 @@
 // Recetas y bloques ejecutables reutilizables de plugins.
+import {validateReadFlow, executeReadFlow, readDefinitionSignature} from './read-flow.mjs';
 import * as pluginFs from 'node:fs/promises';
 import pluginPath from 'node:path';
 import { randomUUID as pluginUUID, createHash as pluginHash, randomInt } from 'node:crypto';
@@ -14,11 +15,11 @@ function pluginKeys(value, allowed, required = []) {
 function pluginText(value, max = 2000) {
   if (typeof value !== 'string' || !value.length || value.length > max || value.includes('\0')) pluginFail('invalid_plugin');
 }
-function pluginURL(value) {
+function pluginURL(value, allowFragment = false) {
   pluginText(value, 4000);
   let url;
   try { url = new URL(value); } catch { pluginFail('invalid_plugin'); }
-  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.hash) pluginFail('invalid_plugin');
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || (url.hash && !allowFragment)) pluginFail('invalid_plugin');
   return url;
 }
 function pluginPointer(value) {
@@ -63,20 +64,54 @@ function validateParameter(value) {
     for (const item of value.enum) if (parameterIssue({ ...spec, enum: undefined }, item)) pluginFail('invalid_plugin');
   }
 }
+const LOCATOR_ROLES = ['button','link','list','listitem','main','region','tab','checkbox','textbox','combobox','menuitem','heading','dialog','option','row','grid','cell','menu','tablist','tree','treeitem','radio','radiogroup','searchbox'];
+function pluginLocator(value) {
+  if (typeof value === 'string') { pluginText(value,1000);return; }
+  pluginKeys(value,['role','name','within','index','disabled','pressed'],['role']);
+  if (!LOCATOR_ROLES.includes(value.role)) pluginFail('invalid_plugin');
+  for (const key of ['name','within']) if (value[key] !== undefined) pluginText(value[key],1000);
+  if (value.index !== undefined && (!Number.isSafeInteger(value.index) || value.index<0 || value.index>199)) pluginFail('invalid_plugin');
+  if (value.disabled !== undefined && typeof value.disabled !== 'boolean') pluginFail('invalid_plugin');
+  if (value.pressed !== undefined && (value.role !== 'button' || typeof value.pressed !== 'boolean')) pluginFail('invalid_plugin');
+}
+function locate(page, value) {
+  if (typeof value === 'string') return page.locator(value);
+  const scope=value.within === undefined ? page : page.locator(value.within);
+  const options={...(value.name === undefined ? {} : {name:value.name,exact:true}),...(value.disabled === undefined ? {} : {disabled:value.disabled}),...(value.pressed === undefined ? {} : {pressed:value.pressed})};
+  const locator=scope.getByRole(value.role,options);
+  return value.index === undefined ? locator : locator.nth(value.index);
+}
+function validateExtractionFields(fn) {
+  if (fn.fields === undefined) return;
+  if (!['object','array'].includes(fn.result_type) || !pluginObject(fn.fields) || !Object.keys(fn.fields).length || Object.keys(fn.fields).length>20) pluginFail('invalid_plugin');
+  for (const [key,value] of Object.entries(fn.fields)) {
+    if (!pluginId(key)) pluginFail('invalid_plugin');
+    if (fn.transport === 'http') pluginPointer(value);else pluginText(value,1000);
+  }
+}
 function validateSequenceSteps(fn, steps, requireNavigate) {
   if (!Array.isArray(steps) || !steps.length || steps.length > 100 || (requireNavigate && steps[0]?.action !== 'navigate')) pluginFail('invalid_plugin');
-  const used = new Set();
+  const used = new Set(),readNames=new Set();
   for (const step of steps) {
-    pluginKeys(step, ['action','selector','argument','key','amount','x','y'], ['action']);
+    if (step.action === 'read') {
+      pluginKeys(step,['action','name','selector','ready_selector','result_type','fields','text_attribute'],['action','name','selector','result_type']);
+      if (fn.read_only !== true || !pluginId(step.name) || readNames.has(step.name) || !['array','string'].includes(step.result_type)) pluginFail('invalid_plugin');
+      readNames.add(step.name);pluginLocator(step.selector);
+      if (step.ready_selector !== undefined) pluginLocator(step.ready_selector);
+      if (step.text_attribute !== undefined && (!['aria-label','title','alt'].includes(step.text_attribute) || step.fields !== undefined)) pluginFail('invalid_plugin');
+      validateExtractionFields(step);continue;
+    }
+    pluginKeys(step, ['action','selector','argument','key','amount','x','y','unless_visible','if_visible'], ['action']);
     if (step.action === 'navigate') { if (Object.keys(step).length !== 1) pluginFail('invalid_plugin'); }
-    else if (step.action === 'scroll') { if (Object.keys(step).length !== 2 || !Number.isSafeInteger(step.amount) || step.amount === 0 || Math.abs(step.amount) > 5000) pluginFail('invalid_plugin'); }
+    else if (step.action === 'scroll') { if (Object.keys(step).length !== (step.selector === undefined ? 2 : 3) || !Number.isSafeInteger(step.amount) || step.amount === 0 || Math.abs(step.amount) > 5000) pluginFail('invalid_plugin'); if (step.selector !== undefined) pluginLocator(step.selector); }
     else if (step.action === 'move') { if (Object.keys(step).length !== 3 || !Number.isSafeInteger(step.x) || !Number.isSafeInteger(step.y) || step.x < 0 || step.y < 0 || step.x > 10000 || step.y > 10000) pluginFail('invalid_plugin'); }
-    else if (step.action === 'click') { if (Object.keys(step).length !== 2) pluginFail('invalid_plugin'); pluginText(step.selector,1000); }
+    else if (step.action === 'click') { const condition=step.if_visible ?? step.unless_visible; if (Object.keys(step).length !== (condition === undefined ? 2 : 3)) pluginFail('invalid_plugin'); pluginLocator(step.selector); if (condition !== undefined) pluginLocator(condition); }
+    else if (step.action === 'wait_visible') { if (Object.keys(step).length !== 2) pluginFail('invalid_plugin'); pluginLocator(step.selector); }
     else if (step.action === 'fill' || step.action === 'expect_text') {
-      if (Object.keys(step).length !== 3) pluginFail('invalid_plugin'); pluginText(step.selector,1000);
+      if (Object.keys(step).length !== 3 || (step.action === 'expect_text' && typeof step.selector !== 'string')) pluginFail('invalid_plugin'); pluginLocator(step.selector);
       if (!Object.hasOwn(fn.parameters, step.argument) || parameterSpec(fn.parameters[step.argument]).type !== 'string' || !parameterSpec(fn.parameters[step.argument]).required) pluginFail('invalid_plugin');
       used.add(step.argument);
-    } else if (step.action === 'press') { if (Object.keys(step).length !== 3) pluginFail('invalid_plugin'); pluginText(step.selector,1000);pluginText(step.key,40); }
+    } else if (step.action === 'press') { if (Object.keys(step).length !== 3) pluginFail('invalid_plugin'); pluginLocator(step.selector);pluginText(step.key,40); }
     else pluginFail('invalid_plugin');
   }
   return used;
@@ -110,7 +145,15 @@ export function validateWebPlugin(manifest) {
   if (!Array.isArray(manifest.functions) || !manifest.functions.length) pluginFail('invalid_plugin');
   const names = new Set();
   for (const fn of manifest.functions) {
-    pluginKeys(fn, ['name', 'description', 'parameters', 'transport', 'path', 'query', 'result_type', 'result_pointer', 'fields', 'selector', 'ready_selector', 'login_selector', 'code', 'steps', 'postcondition'], ['name', 'description', 'parameters', 'transport', 'path', 'result_type']);
+    pluginKeys(fn, ['name', 'description', 'parameters', 'transport', 'path', 'query', 'result_type', 'result_pointer', 'fields', 'selector', 'ready_selector', 'login_selector', 'code', 'steps', 'postcondition', 'text_attribute', 'resource_origins', 'read_only', 'calls', 'output'], ['name', 'description', 'parameters', 'transport', 'path', 'result_type']);
+    if (fn.transport !== 'read_flow' && (fn.calls !== undefined || fn.output !== undefined)) pluginFail('invalid_plugin');
+    if (fn.read_only !== undefined && (typeof fn.read_only !== 'boolean' || fn.transport !== 'sequence')) pluginFail('invalid_plugin');
+    if (fn.read_only === true && (fn.postcondition !== undefined || !Array.isArray(fn.steps) || fn.steps.some(step=>!['navigate','click','scroll','move','wait_visible','expect_text','read'].includes(step.action)) || !(fn.selector !== undefined ? ['array','string'].includes(fn.result_type) && !fn.steps.some(step=>step.action==='read') : fn.result_type==='object' && fn.steps.some(step=>step.action==='read')))) pluginFail('invalid_plugin');
+    if (fn.resource_origins !== undefined) {
+      if (!Array.isArray(fn.resource_origins) || fn.resource_origins.length > 8 || new Set(fn.resource_origins).size !== fn.resource_origins.length || !(fn.transport === 'page' || (fn.transport === 'sequence' && observationOnly(fn)))) pluginFail('invalid_plugin');
+      for (const origin of fn.resource_origins) { pluginText(origin,500);if (pluginURL(origin).origin !== origin || (manifest.origin.startsWith('https:') && !origin.startsWith('https:'))) pluginFail('invalid_plugin'); }
+    }
+    if (fn.text_attribute !== undefined && (!['page','sequence'].includes(fn.transport) || !['aria-label','title','alt'].includes(fn.text_attribute) || fn.selector === undefined || fn.fields !== undefined)) pluginFail('invalid_plugin');
     if (!pluginId(fn.name) || names.has(fn.name)) pluginFail('invalid_plugin');
     names.add(fn.name); pluginText(fn.description, 1000);
     if (!pluginObject(fn.parameters)) pluginFail('invalid_plugin');
@@ -119,7 +162,8 @@ export function validateWebPlugin(manifest) {
       validateParameter(spec);
     }
     pluginText(fn.path);
-    if (!fn.path.startsWith('/') || fn.path.startsWith('//') || /[?#\\]/u.test(fn.path)) pluginFail('invalid_plugin');
+    const pathBeforeFragment = fn.path.split('#', 1)[0];
+    if (!fn.path.startsWith('/') || fn.path.startsWith('//') || /[?\\]/u.test(pathBeforeFragment) || /\\/u.test(fn.path) || (fn.transport !== 'observe' && fn.path.includes('#'))) pluginFail('invalid_plugin');
     if (fn.query !== undefined && (!pluginObject(fn.query))) pluginFail('invalid_plugin');
     for (const [key, value] of Object.entries(fn.query || {})) {
       if (!/^[a-zA-Z0-9_.-]{1,100}$/.test(key) || /token|secret|password|cookie|authorization|session|api.?key/i.test(key)) pluginFail('invalid_plugin');
@@ -134,10 +178,12 @@ export function validateWebPlugin(manifest) {
       if (/[{}]/u.test(remaining)) pluginFail('invalid_plugin');
     }
     for (const match of fn.path.matchAll(/\{([a-z][a-z0-9_]{0,63})\}/g)) if (!parameterSpec(fn.parameters[match[1]]).required) pluginFail('invalid_plugin');
-    if (!['program','sequence','gmail_inbox','gmail_print','gmail_archive','gmail_importance','linkedin_notifications','linkedin_conversations'].includes(fn.transport) && Object.keys(fn.parameters).some(key => !used.has(key))) pluginFail('invalid_plugin');
+    if (!['program','sequence','read_flow','gmail_inbox','gmail_print','gmail_archive','gmail_importance','linkedin_notifications','linkedin_conversations'].includes(fn.transport) && Object.keys(fn.parameters).some(key => !used.has(key))) pluginFail('invalid_plugin');
     if (fn.transport !== 'sequence' && fn.steps !== undefined) pluginFail('invalid_plugin');
     if (fn.transport !== 'sequence' && fn.postcondition !== undefined) pluginFail('invalid_plugin');
-    if (fn.transport === 'program') {
+    if (fn.transport === 'read_flow') {
+      if (['code','query','fields','selector','ready_selector','login_selector','result_pointer','steps','postcondition','text_attribute','resource_origins','read_only'].some(key=>fn[key]!==undefined)) pluginFail('invalid_plugin');
+    } else if (fn.transport === 'program') {
       pluginText(fn.code, 48000);
       if (!['array', 'object', 'string', 'number', 'boolean'].includes(fn.result_type) || fn.query !== undefined || fn.fields !== undefined || fn.selector !== undefined || fn.ready_selector !== undefined || fn.result_pointer !== undefined) pluginFail('invalid_plugin');
       // Una expresión flecha aislada devuelve la función como expresión descartada:
@@ -148,7 +194,12 @@ export function validateWebPlugin(manifest) {
       }
       try { new (Object.getPrototypeOf(async function(){}).constructor)('context', 'page', 'args', 'origin', 'runtime', fn.code); } catch { pluginFail('invalid_plugin'); }
     } else if (fn.transport === 'sequence') {
-      if (fn.result_type !== 'object' || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
+      if (['code','query','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
+      if (fn.selector !== undefined) {
+        if (!['array','string'].includes(fn.result_type) || fn.postcondition !== undefined) pluginFail('invalid_plugin');
+        pluginLocator(fn.selector);
+        if (fn.ready_selector !== undefined) pluginLocator(fn.ready_selector);
+      } else if (fn.result_type !== 'object' || fn.fields !== undefined || fn.ready_selector !== undefined) pluginFail('invalid_plugin');
       for (const key of validateSequenceSteps(fn,fn.steps,true)) used.add(key);
       if (fn.postcondition !== undefined) {
         const check = fn.postcondition;
@@ -171,31 +222,58 @@ export function validateWebPlugin(manifest) {
       if (manifest.origin !== 'https://www.linkedin.com' || fn.path !== expectedPath || fn.result_type !== (fn.transport === 'linkedin_notifications' ? 'object' : 'array') || Object.keys(fn.parameters).length || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
     } else if (fn.transport === 'gmail_inbox') {
       const keys=Object.keys(fn.parameters);
-      if (manifest.origin !== 'https://mail.google.com' || fn.path !== '/mail/u/0/' || fn.result_type !== 'object' || keys.length !== 1 || keys[0] !== 'pagina' || parameterSpec(fn.parameters.pagina).type !== 'integer' || !parameterSpec(fn.parameters.pagina).required || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
+      if (manifest.origin !== 'https://mail.google.com' || fn.path !== '/mail/u/0/' || fn.result_type !== 'object' || !keys.includes('pagina') || keys.some(key => !['pagina','consulta'].includes(key)) || (fn.parameters.consulta !== undefined && parameterSpec(fn.parameters.consulta).type !== 'string') || parameterSpec(fn.parameters.pagina).type !== 'integer' || !parameterSpec(fn.parameters.pagina).required || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
     } else if (fn.transport === 'gmail_print' || fn.transport === 'gmail_archive' || fn.transport === 'gmail_importance') {
       const keys=Object.keys(fn.parameters);
       if (manifest.origin !== 'https://mail.google.com' || fn.path !== '/mail/u/0/' || fn.result_type !== 'object' || keys.length !== 1 || keys[0] !== 'id' || parameterSpec(fn.parameters.id).type !== 'string' || !parameterSpec(fn.parameters.id).required || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
     } else if (fn.transport === 'observe') {
-      if (fn.code !== undefined || fn.query !== undefined || fn.fields !== undefined || fn.ready_selector !== undefined || fn.login_selector !== undefined || fn.result_pointer !== undefined || !['array','string'].includes(fn.result_type)) pluginFail('invalid_plugin');
-      pluginText(fn.selector, 1000);
+      if (fn.code !== undefined || fn.query !== undefined || fn.fields !== undefined || fn.login_selector !== undefined || fn.result_pointer !== undefined || !['array','string'].includes(fn.result_type)) pluginFail('invalid_plugin');
+      pluginLocator(fn.selector);
+      if (fn.ready_selector !== undefined) pluginLocator(fn.ready_selector);
     } else if (fn.transport === 'page') {
       if (fn.code !== undefined) pluginFail('invalid_plugin');
       if (!['array', 'string'].includes(fn.result_type) || fn.result_pointer !== undefined) pluginFail('invalid_plugin');
-      pluginText(fn.selector, 1000);
-      if (fn.ready_selector !== undefined) pluginText(fn.ready_selector, 1000);
+      pluginLocator(fn.selector);
+      if (fn.ready_selector !== undefined) pluginLocator(fn.ready_selector);
       if (fn.login_selector !== undefined) pluginText(fn.login_selector, 1000);
     } else pluginFail('invalid_plugin');
-    if (fn.fields !== undefined) {
-      if (!['object', 'array'].includes(fn.result_type) || !pluginObject(fn.fields) || !Object.keys(fn.fields).length || Object.keys(fn.fields).length > 20) pluginFail('invalid_plugin');
-      for (const [key, value] of Object.entries(fn.fields)) {
-        if (!pluginId(key)) pluginFail('invalid_plugin');
-        if (fn.transport === 'http') pluginPointer(value); else pluginText(value, 1000);
-      }
-    }
+    validateExtractionFields(fn);
   }
+  for (const fn of manifest.functions) if (fn.transport==='read_flow') validateReadFlow(manifest,fn,observationOnly);
   if (Buffer.byteLength(JSON.stringify(manifest)) > PLUGIN_LIMIT / 2) pluginFail('invalid_plugin');
   return manifest;
 }
+async function extractPluginText(page, fn, timeout, origin, onStage = () => {}) {
+  onStage('ready');
+  await locate(page, fn.ready_selector || fn.selector).first().waitFor({ state: 'attached', timeout: timeout() });
+  onStage('extract');
+  const observedUrl = page.url();
+  if (new URL(observedUrl).origin !== origin) return {status: 'redirect_blocked'};
+  const extracted = await locate(page, fn.selector).evaluateAll((nodes, spec) => {
+    let truncated = false;
+    const text = node => {
+      const source = spec.attribute ? node.getAttribute(spec.attribute) : node.textContent;
+      if (source === null && spec.attribute) return null;
+      const value = (source || '').trim();
+      if (value.length > 2000) truncated = true;
+      return value.slice(0, 2000);
+    };
+    if (spec.type === 'string') return { data: nodes.length ? text(nodes[0]) : null, truncated, missing_fields:[] };
+    if (nodes.length > 200) truncated = true;
+    const data = nodes.slice(0, 200).map(node => spec.fields ? Object.fromEntries(Object.entries(spec.fields).map(([key, selector]) => {
+      const child = node.querySelector(selector);
+      return [key, child ? text(child) : null];
+    })) : text(node));
+    const missing_fields=Object.keys(spec.fields || {}).flatMap(field=>{const rows=data.filter(row=>row[field]===null || row[field]==='').length;return rows ? [{field,rows}] : [];}).slice(0,20);
+    return { data, truncated, missing_fields };
+  }, { type: fn.result_type, fields: fn.fields, attribute: fn.text_attribute });
+  const { data, truncated } = extracted;
+  if (page.url() !== observedUrl || data === null || data === '') return {status:'site_changed'};
+  if (Array.isArray(data) && data.some(row => row === null || (pluginObject(row) && Object.values(row).some(value=>value===null || value==='')))) return { status:'site_changed',diagnostic:{code:'program_error',phase:'read',missing_fields:extracted.missing_fields} };
+  if (Buffer.byteLength(JSON.stringify(data)) > 100000) return { status: 'response_too_large' };
+  return { status: 'ok', data, truncated };
+}
+
 function pluginAt(value, pointer = '') {
   for (const token of pointer === '' ? [] : pointer.slice(1).split('/')) {
     const key = token.replace(/~1/g, '/').replace(/~0/g, '~');
@@ -221,7 +299,7 @@ function pluginTarget(manifest, fn, args) {
     if (encode && (value === '.' || value === '..')) pluginFail('invalid_plugin_arguments');
     return encode ? encodeURIComponent(value) : value;
   });
-  const url = pluginURL(manifest.origin + render(fn.path, true));
+  const url = pluginURL(manifest.origin + render(fn.path, true), fn.transport === 'observe');
   if (url.origin !== manifest.origin) pluginFail('invalid_plugin_arguments');
   for (const [key, value] of Object.entries(fn.query || {})) {
     if ([...value.matchAll(/\{([a-z][a-z0-9_]{0,63})\}/g)].some(match => !Object.hasOwn(args, match[1]))) continue;
@@ -240,6 +318,17 @@ function observationUrlMatches(actual, target) {
     && decodeURIComponent(opened[2]) === decodeURIComponent(requested[2]);
 }
 
+// Solo indicios cerrados del registro de acción; nunca copiar HTML, selectores ni texto.
+function clickActionability(error) {
+  const message = typeof error?.message === 'string' ? error.message : '';
+  if (/intercepts pointer events/i.test(message)) return 'pointer_intercepted';
+  if (/element is not visible/i.test(message)) return 'not_visible';
+  if (/outside (?:of )?the viewport/i.test(message)) return 'outside_viewport';
+  if (/element is not stable/i.test(message)) return 'not_stable';
+  if (/element (?:was |is )?detached|not attached to (?:the )?DOM/i.test(message)) return 'detached';
+  if (/waiting for locator/i.test(message) && !/locator resolved/i.test(message)) return 'not_found';
+  return 'unknown';
+}
 function programErrorCode(error) {
   if (error?.code === 'postcondition_failed') return 'postcondition_failed';
   if (error?.name === 'TimeoutError') return 'timeout';
@@ -479,7 +568,7 @@ function pacedContext(context, signal, override = {}) {
   return wrap(context);
 }
 
-async function runSequenceSteps(page, manifest, fn, args, signal, steps, requireNavigate) {
+async function runSequenceSteps(page, manifest, fn, args, signal, steps, requireNavigate, onStep = () => {}, state = {}) {
   // Copiar antes de validar evita cambios del llamador durante una espera.
   const checked = structuredClone(steps);
   validateSequenceSteps(fn,checked,requireNavigate);
@@ -487,6 +576,7 @@ async function runSequenceSteps(page, manifest, fn, args, signal, steps, require
   let completed=0;
   let before=null;
   for (const step of checked) {
+    onStep(completed + 1);
     if (signal?.aborted) throw new Error('cancelled');
     if (step.action === 'navigate') await page.goto(target,{waitUntil:'domcontentloaded'});
     else {
@@ -497,16 +587,36 @@ async function runSequenceSteps(page, manifest, fn, args, signal, steps, require
           (nodes,text) => nodes.filter(node => (node.textContent || '').trim() === text.trim()).length,
           args[fn.postcondition.argument]);
       }
-      if (step.action === 'click') await page.locator(step.selector).click();
-      else if (step.action === 'fill') await page.locator(step.selector).fill(args[step.argument]);
+      if (step.action === 'click') {
+        const present=step.if_visible === undefined || await locate(page, step.if_visible).isVisible();
+        const satisfied=step.unless_visible !== undefined && await locate(page, step.unless_visible).isVisible();
+        if (present && !satisfied) {
+          const target=locate(page,step.selector);
+          if (state.guard_clicks) await target.waitFor({state:'visible'});
+          state.action_started=true;
+          await target.click();
+        } else if (state.skipped_steps) state.skipped_steps.push({step_index:completed+1,condition:!present ? 'if_visible' : 'unless_visible'});
+      }
+      else if (step.action === 'read') {
+        const read=await extractPluginText(page,step,()=>15000,manifest.origin);
+        if (read.status!=='ok') {const error=new Error('read_failed');error.code=read.status==='site_changed'?'site_changed':'program_error';error.read_diagnostic=read.diagnostic;throw error;}
+        state.reads ??= {};state.reads[step.name]={data:read.data,truncated:read.truncated};
+        if (Buffer.byteLength(JSON.stringify(state.reads))>100000) {const error=new Error('response_too_large');error.code='response_too_large';throw error;}
+      }
+      else if (step.action === 'wait_visible') await locate(page, step.selector).first().waitFor({state:'visible',timeout:15000});
+      else if (step.action === 'fill') { state.action_started=true;await locate(page, step.selector).fill(args[step.argument]); }
       else if (step.action === 'expect_text') await page.waitForFunction(
         ({selector,text}) => {
           const nodes = document.querySelectorAll(selector);
           return nodes.length === 1 && (nodes[0].textContent || '').trim() === text.trim();
         }, {selector:step.selector,text:args[step.argument]}, {timeout:15000});
-      else if (step.action === 'press') await page.locator(step.selector).press(step.key);
-      else if (step.action === 'scroll') await page.mouse.wheel(0,step.amount);
-      else if (step.action === 'move') await page.mouse.move(step.x,step.y);
+      else if (step.action === 'press') { state.action_started=true;await locate(page, step.selector).press(step.key); }
+      else if (step.action === 'scroll') {
+        state.action_started=true;
+        if (step.selector !== undefined) await locate(page, step.selector).hover();
+        await page.mouse.wheel(0,step.amount);
+      }
+      else if (step.action === 'move') { state.action_started=true;await page.mouse.move(step.x,step.y); }
     }
     if (new URL(page.url()).origin !== manifest.origin) throw new Error('origin_changed');
     completed++;
@@ -530,7 +640,7 @@ async function runSequenceSteps(page, manifest, fn, args, signal, steps, require
     }
     return {completed,confirmed:true};
   }
-  return {completed};
+  return {completed,...(state.reads ? {reads:state.reads} : {})};
 }
 
 // Estas lecturas usan código propio de Gennie: las recetas no aportan JavaScript.
@@ -603,6 +713,34 @@ async function executeProgram(context, manifest, fn, args, signal) {
   return result;
 }
 
+function observationOnly(fn) {
+  return ['http','page','observe','read_flow','gmail_inbox','gmail_print','gmail_importance','linkedin_conversations','linkedin_notifications'].includes(fn.transport) ||
+    (fn.transport === 'sequence' && !fn.postcondition && Array.isArray(fn.steps) && fn.steps[0]?.action === 'navigate' &&
+      (fn.read_only === true || (fn.selector !== undefined && ['array','string'].includes(fn.result_type) && fn.steps.slice(1).every(step=>['wait_visible','expect_text'].includes(step.action)))));
+}
+
+async function guardReadRequests(page, manifest, fn) {
+  const blocked=[];
+  await page.route('**/*', async route => {
+    const request=route.request(),url=new URL(request.url());
+    const staticResource=['script','stylesheet','image','font','media'].includes(request.resourceType());
+    const allowedOrigin=url.origin === manifest.origin ||
+      (request.isNavigationRequest() && pluginLogin(manifest,url.href)) ||
+      (staticResource && (fn.resource_origins || []).includes(url.origin));
+    if (['GET','HEAD'].includes(request.method()) && allowedOrigin) await route.continue();
+    else {
+      const item={origin:url.origin.slice(0,200),resource_type:request.resourceType(),method:request.method()};
+      const existing=blocked.find(x=>x.origin===item.origin && x.resource_type===item.resource_type && x.method===item.method);
+      if (existing) existing.count++;else if (blocked.length<20) blocked.push({...item,count:1});
+      await route.abort();
+    }
+  });
+  return blocked;
+}
+function readFailure(result, blocked) {
+  return result.status === 'ok' || !blocked?.length ? result : {...result,diagnostic:{code:'program_error',phase:'read',...result.diagnostic,blocked_requests:blocked}};
+}
+
 export function createWebPlugins({ directory, getContext, verificationBase, interactionDelay }) {
   async function prepare() {
     await pluginFs.mkdir(directory, { recursive: true, mode: 0o700 });
@@ -635,7 +773,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       for (const fn of record.manifest.functions) {
         const previous = verificationBase.manifest.functions.find(item => item.name === fn.name);
         const proof = verificationBase.verified?.[fn.name];
-        if (proof?.revision === verificationBase.revision && JSON.stringify(previous) === JSON.stringify(fn)) {
+        if (proof?.revision === verificationBase.revision && readDefinitionSignature(verificationBase.manifest,previous) === readDefinitionSignature(record.manifest,fn)) {
           record.verified[fn.name] = { ...proof, revision: record.revision, source_revision: verificationBase.revision };
         }
       }
@@ -651,6 +789,15 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     } finally { await pluginFs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
   }
   async function execute(manifest, fn, args, evidence, signal, interaction) {
+    if (fn.transport==='read_flow') return executeReadFlow(fn,args,async (name,values)=>{
+      const child=manifest.functions.find(item=>item.name===name);
+      if (!child || child.transport==='read_flow' || !observationOnly(child) || pluginArguments(child,values)) return {status:'execution_failed',diagnostic:{code:'program_error'}};
+      if (child.transport==='gmail_inbox' && values.consulta!==undefined && (!values.consulta.trim() || values.consulta.length>1000)) return {status:'invalid_arguments'};
+      if ((child.transport==='gmail_print' && !/^[a-f0-9]{1,128}$/i.test(values.id)) || (child.transport==='gmail_importance' && !/^[a-f0-9]{1,16}$/i.test(values.id))) return {status:'invalid_arguments'};
+      const result=await execute(manifest,child,values,undefined,signal,interaction);
+      if (child.transport==='sequence' && child.read_only===true && result.status==='ok' && Object.values(result.data?.reads || {}).some(read=>read.truncated===true)) result.truncated=true;
+      return result;
+    },signal);
     const target = pluginTarget(manifest, fn, args);
     let context;
     try { context = await getContext(); }
@@ -660,15 +807,26 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;}});
     if (['linkedin_notifications','linkedin_conversations'].includes(fn.transport)) return linkedinRead(context,manifest,fn,args,signal);
     if (fn.transport === 'sequence') {
-      let page;
+      const observation=observationOnly(fn);
+      const state={action_started:false,guard_clicks:fn.selector!==undefined || fn.read_only===true,skipped_steps:[]};
+      let page, blocked, stage='action', stepIndex=0;
       try {
         page=await context.newPage();
-        const data=await runSequenceSteps(page,manifest,fn,args,signal,fn.steps,true);
+        if (observation) blocked=await guardReadRequests(page,manifest,fn);
+        const data=await runSequenceSteps(page,manifest,fn,args,signal,fn.steps,true,index=>{stepIndex=index;stage=fn.steps[index-1]?.action==='read'?'read':'action';},state);
+        if (fn.selector !== undefined) {
+          stage='read';
+          const read=readFailure(await extractPluginText(page,fn,()=>15000,manifest.origin),blocked);
+          if (read.status !== 'ok' && (observation || !state.action_started)) return {...read,...(!state.action_started ? {input_started:false} : {})};
+          if (read.status !== 'ok') return {...read,status:'result_uncertain',diagnostic:{code:'program_error',phase:'read',...read.diagnostic},message:'La extracción final no confirmó el resultado de la secuencia; comprueba su efecto antes de repetirla.'};
+          return {...read,steps_completed:data.completed};
+        }
         return {status:'ok',data};
       } catch (error) {
-        return {status:'result_uncertain',diagnostic:{code:programErrorCode(error),
-          phase:error.code === 'postcondition_failed' ? 'verify' : 'action'},
-          message:'La secuencia no confirmó su resultado; comprueba su efecto antes de repetirla.'};
+        const noAction=fn.selector!==undefined && !state.action_started;
+        return readFailure({...(noAction ? {input_started:false} : {}),status:observation || noAction ? (error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed') : 'result_uncertain',diagnostic:{code:programErrorCode(error),...error.read_diagnostic,
+          phase:error.code === 'postcondition_failed' ? 'verify' : stage,...(state.skipped_steps.length ? {skipped_steps:state.skipped_steps} : {}),...(stage === 'action' && error.code !== 'postcondition_failed' ? {step_index:stepIndex,...(fn.steps[stepIndex-1]?.action === 'click' ? {actionability:clickActionability(error)} : {})} : {})},
+          message:observation || noAction ? 'No se completó la lectura; corrige la receta con evidencia de la vista.' : 'La secuencia no confirmó su resultado; comprueba su efecto antes de repetirla.'},blocked);
       } finally { await page?.close().catch(()=>{}); }
     }
     if (fn.transport === 'program') {
@@ -708,6 +866,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
           while (walker.nextNode()) {
             const node=walker.currentNode;
             if (node.nodeType===Node.TEXT_NODE) parts.push(node.nodeValue || '');
+            else if (node.tagName==='IMG' && node.getAttribute('alt')?.trim()) parts.push('\n'+node.getAttribute('alt').trim()+'\n');
             else if (blocks.has(node.tagName)) parts.push('\n');
             else if (node.tagName==='TD' || node.tagName==='TH') parts.push(' ');
           }
@@ -727,14 +886,31 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if (!Number.isSafeInteger(args.pagina) || args.pagina < 1 || args.pagina > 100) return {status:'invalid_arguments',executed:false};
       const page = await context.newPage();
       let stage='open';
+      const searchQuery=args.consulta?.trim();
       try {
-        await page.goto(target,{waitUntil:'domcontentloaded',timeout:20000});
+        await page.goto(searchQuery === undefined ? target : target+'#search/'+encodeURIComponent(searchQuery),{waitUntil:'domcontentloaded',timeout:20000});
         if (new URL(page.url()).origin !== manifest.origin) return pluginAuth(manifest);
         stage='search';
-        const search=page.getByRole('textbox',{name:'Buscar en el correo electrónico',exact:true});
-        await search.waitFor({timeout:15000});
-        await search.fill('in:inbox'); await search.press('Enter');
-        await page.waitForFunction(()=>location.hash.startsWith('#search/'),null,{timeout:15000});
+        if (searchQuery === undefined) {
+          const search=page.getByRole('textbox',{name:'Buscar en el correo electrónico',exact:true});
+          await search.waitFor({timeout:15000});
+          await search.fill('in:inbox'); await search.press('Enter');
+          await page.waitForFunction(()=>location.hash.startsWith('#search/'),null,{timeout:15000});
+        } else {
+          await page.waitForFunction(query=>{
+            if (!location.hash.startsWith('#search/')) return false;
+            try { return decodeURIComponent(location.hash.slice(8).replace(/\+/g,' ')) === query; } catch { return false; }
+          },searchQuery,{timeout:15000});
+          const empty=await page.waitForFunction(()=>{
+            const main=[...document.querySelectorAll('[role=main]')].find(n=>n.getClientRects().length);
+            const grid=[...document.querySelectorAll('[role=grid]')].find(n=>n.getClientRects().length);
+            if (grid?.querySelector('[role=row] [data-legacy-thread-id]')) return {empty:false};
+            if(main && /No hay mensajes que coincidan con tus criterios|No conversations found|No messages matched your search/i.test(main.innerText)) return {empty:true};
+            return false;
+          },null,{timeout:15000});
+          const state=await empty.jsonValue();await empty.dispose();
+          if (state.empty) return args.pagina === 1 ? {status:'ok',data:{rango:null,siguiente:false,conversaciones:[],vacio_confirmado:true}} : {status:'page_not_available'};
+        }
         if (new URL(page.url()).origin !== manifest.origin) return pluginAuth(manifest);
         stage='rows';
         await page.locator('[aria-label="Mostrar más mensajes"]:visible').first().waitFor({state:'visible',timeout:15000});
@@ -742,7 +918,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         await rows.first().waitFor({state:'attached',timeout:15000});
         stage='pagination';
         for (let i=1;i<args.pagina;i++) {
-          const next=page.getByRole('button',{name:'Resultados siguientes',exact:true});
+          const next=page.getByRole('button',{name:/^(Resultados siguientes|Anterior)$/});
           const matches=await next.count();
           const disabled=matches === 1 ? await next.getAttribute('aria-disabled') === 'true' : null;
           if (matches !== 1 || disabled) return {status:'page_not_available',diagnostic:{code:'page_unavailable',phase:'read',matches,disabled},message:'No se encontró una página siguiente disponible.'};
@@ -755,7 +931,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
           const visible=selector=>Array.from(document.querySelectorAll(selector)).find(node=>node.getClientRects().length>0);
           const grid=visible('[role=grid]');
           const range=visible('[aria-label="Mostrar más mensajes"]');
-          const next=visible('[aria-label="Resultados siguientes"]');
+          const next=visible('[aria-label="Resultados siguientes"], [aria-label="Anterior"]');
           return {rango:range?.innerText?.slice(0,200) || null,siguiente:!!next && next.getAttribute('aria-disabled') !== 'true',conversaciones:Array.from(grid?.querySelectorAll('[role=row]') || []).slice(0,50).map(row=>({id:row.querySelector('[data-legacy-thread-id]')?.getAttribute('data-legacy-thread-id') || null,texto:(row.innerText || '').slice(0,2000),no_leida:row.classList.contains('zE')===row.classList.contains('yO')?null:row.classList.contains('zE')})).filter(row=>row.id)};
         });
         if (!data.conversaciones.length) return {status:'site_changed',message:'No se encontraron filas de conversaciones en la página.'};
@@ -770,10 +946,12 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       const page = context.pages().find(candidate => observationUrlMatches(candidate.url(), target));
       if (!page) return { status:'page_not_available', message:'La página necesaria no está abierta.' };
       const openedUrl = page.url();
-      const values = await page.locator(fn.selector).allTextContents({timeout:6500});
+      if (fn.ready_selector) await locate(page, fn.ready_selector).first().waitFor({state:'visible',timeout:6500});
+      const values = await locate(page, fn.selector).allTextContents({timeout:6500});
       if (page.url() !== openedUrl) return { status:'site_changed' };
-      if (!values.length) return { status:'site_changed' };
+      if (!values.length && (fn.result_type !== 'array' || !fn.ready_selector)) return { status:'site_changed', message:'No hay coincidencias ni una condición que acredite una lista vacía cargada.' };
       const data = values.slice(0,200).map(value => value.trim().slice(0,2000));
+      if (fn.result_type === 'string' && !data[0]) return {status:'site_changed'};
       return { status:'ok', data:fn.result_type === 'string' ? data[0] : data, truncated:values.length>200 || values.some(value=>value.length>2000) };
     }
     // Las interfaces dinámicas pueden necesitar más tiempo que una consulta HTTP.
@@ -814,44 +992,19 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       return { status: 'redirect_limit' };
     }
     const page = await context.newPage();
-    let stage = 'navigate';
+    let stage = 'navigate',blocked;
     try {
       // La extracción usa una pestaña propia, sin cambiar la seleccionada por el usuario.
-      await page.route('**/*', async route => {
-        const url = new URL(route.request().url());
-        if (['GET', 'HEAD'].includes(route.request().method()) && (url.origin === manifest.origin || (route.request().isNavigationRequest() && pluginLogin(manifest, url.href)))) await route.continue();
-        else await route.abort();
-      });
+      blocked=await guardReadRequests(page,manifest,fn);
       const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeout() });
       if (pluginLogin(manifest, page.url()) || response?.status() === 401) return pluginAuth(manifest);
       if (response?.status() === 403) return { status: 'access_denied', http_status: 403 };
       if (new URL(page.url()).origin !== manifest.origin) return { status: 'redirect_blocked' };
       if (response && !response.ok()) return { status: 'http_error', http_status: response.status() };
       if (fn.login_selector && await page.locator(fn.login_selector).first().isVisible()) return pluginAuth(manifest);
-      stage = 'ready';
-      await page.locator(fn.ready_selector || fn.selector).first().waitFor({ state: 'attached', timeout: timeout() });
-      stage = 'extract';
-      const extracted = await page.locator(fn.selector).evaluateAll((nodes, spec) => {
-        let truncated = false;
-        const text = node => {
-          const value = (node.textContent || '').trim();
-          if (value.length > 2000) truncated = true;
-          return value.slice(0, 2000);
-        };
-        if (spec.type === 'string') return { data: text(nodes[0]), truncated };
-        if (nodes.length > 200) truncated = true;
-        const data = nodes.slice(0, 200).map(node => spec.fields ? Object.fromEntries(Object.entries(spec.fields).map(([key, selector]) => {
-          const child = node.querySelector(selector);
-          return [key, child ? text(child) : null];
-        })) : text(node));
-        return { data, truncated };
-      }, { type: fn.result_type, fields: fn.fields });
-      const { data, truncated } = extracted;
-      if (Array.isArray(data) && data.some(row => pluginObject(row) && Object.values(row).includes(null))) return { status: 'site_changed' };
-      if (Buffer.byteLength(JSON.stringify(data)) > 100000) return { status: 'response_too_large' };
-      return { status: 'ok', data, truncated };
+      return readFailure(await extractPluginText(page, fn, timeout, manifest.origin, next => { stage=next; }),blocked);
     } catch (error) {
-      return { status: error?.name === 'TimeoutError' ? 'timeout' : 'execution_failed', diagnostic:{code:programErrorCode(error),phase:'read',stage}, message:'No se completó la extracción de la página.' };
+      return readFailure({ status: error?.name === 'TimeoutError' ? 'timeout' : 'execution_failed', diagnostic:{code:programErrorCode(error),phase:'read',stage}, message:'No se completó la extracción de la página.' },blocked);
     } finally { await page.close(); }
   }
   async function catalogueRecords() {
@@ -903,12 +1056,14 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if (request.action === 'preflight' && !['run','verify'].includes(request.operation)) pluginFail('invalid_plugin_arguments');
       const fn = record.manifest.functions.find(fn => fn.name === request.function_name);
       if (!fn) return { status: 'function_not_found' };
-      if (['program','sequence'].includes(fn.transport) && request.program_allowed !== true) return { status: 'permission_required', message: 'La automatización requiere activar lectura y escritura de archivos, comandos y control de aplicaciones.' };
+      if ((['program','sequence'].includes(fn.transport) || (fn.transport==='read_flow' && fn.calls.some(call=>record.manifest.functions.find(child=>child.name===call.function)?.transport==='sequence'))) && request.program_allowed !== true) return { status: 'permission_required', message: 'La automatización requiere activar lectura y escritura de archivos, comandos y control de aplicaciones.' };
       if (request.expected_revision !== record.revision) return { status: 'revision_conflict' };
-      if (request.checked_transport !== undefined && request.checked_transport !== fn.transport) return { status: 'revision_conflict', executed: false };
+      if ((request.checked_transport !== undefined && request.checked_transport !== fn.transport) ||
+          (request.checked_observation_only !== undefined && request.checked_observation_only !== observationOnly(fn))) return { status:'revision_conflict',executed:false,diagnostic:{code:'revision_conflict',phase:'prepare'} };
       const args = request.arguments === undefined ? {} : request.arguments;
       const invalid = pluginArguments(fn, args);
       if (invalid) return { ...invalid, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision };
+      if (fn.transport === 'gmail_inbox' && args.consulta !== undefined && (typeof args.consulta !== 'string' || !args.consulta.trim() || args.consulta.length > 1000)) return {status:'invalid_arguments',executed:false};
       if ((fn.transport === 'gmail_print' && !/^[a-f0-9]{1,128}$/i.test(args.id)) || (['gmail_archive','gmail_importance'].includes(fn.transport) && !/^[a-f0-9]{1,16}$/i.test(args.id))) return {status:'invalid_arguments',executed:false,message:'La identidad de la conversación de Gmail no es válida.'};
       if (request.action === 'gmail_evidence' || request.action === 'gmail_review') {
         if (fn.transport !== 'gmail_archive') return {status:'inconclusive'};
@@ -918,13 +1073,13 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return request.action==='gmail_evidence' ? gmailEvidence(context,args.id) : gmailReview(context,request.gmail_evidence);
       }
       if (request.action !== 'verify' && !(request.action === 'preflight' && request.operation === 'verify') && record.verified[fn.name]?.revision !== record.revision) return { status: 'verification_required', executed: false };
-      if (['prepare','preflight'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport };
+      if (['prepare','preflight'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn) };
       let result;
       const interaction={started:false};
       try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction); }
       catch (error) {
         if (error.code === 'invalid_plugin_arguments') throw error;
-        result = fn.transport === 'program' ? { status: 'result_uncertain', message: 'El bloque pudo realizar cambios antes de fallar. Comprueba el resultado antes de repetirlo.' } : { status: error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed' };
+        result = fn.transport === 'program' ? { status: 'result_uncertain', message: 'El bloque pudo realizar cambios antes de fallar. Comprueba el resultado antes de repetirlo.' } : { status: error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed' };
       }
       if (fn.transport !== 'program' && result.status !== 'ok' && !interaction.started) {
         result.executed=false;

@@ -1,0 +1,202 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {createServer} from 'node:http';
+import {mkdtemp, rm} from 'node:fs/promises';
+import {existsSync} from 'node:fs';
+import {tmpdir, homedir} from 'node:os';
+import path from 'node:path';
+import {createBrowserSession} from '../src/worker.mjs';
+const runtime=path.join(homedir(),'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+test('snapshot distingue nombre calculado de atributos DOM sin exponer valores', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-selector-evidence-'));
+  const server=createServer((request,response)=>{response.setHeader('content-type','text/html; charset=utf-8');response.end('<main id="scope" class="scope-root" role="main"><button id="toggle" class="state-trigger" aria-expanded="false" aria-labelledby="label" onclick="this.classList.add(\'changed\')"><span id="label">Nombre calculado</span></button><input type="password" name="password" value="fixture-secret" data-token="fixture-token"><div role="button" aria-disabled="true">Control ARIA desactivado</div></main>');});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const browser=createBrowserSession({runtime,profile:path.join(root,'profile'),headless:true,homepage:`http://127.0.0.1:${server.address().port}/`,idleMs:0});
+  t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  await browser.dispatch({method:'open',background:true});
+  await browser.dispatch({method:'navigate',url:`http://127.0.0.1:${server.address().port}/`});
+  const snapshot=await browser.dispatch({method:'snapshot'});
+  const control=snapshot.targets.find(x=>x.label==='Nombre calculado');assert.ok(control);
+  assert.equal(snapshot.targets.find(x=>x.label==='Control ARIA desactivado').disabled,true);
+  assert.equal(control.expanded,'false');
+  assert.deepEqual(control.selector_evidence.attributes,{id:'toggle',class:'state-trigger','aria-labelledby':'label','aria-expanded':'false'});
+  assert.equal(control.selector_evidence.text_content,'Nombre calculado');
+  assert.deepEqual(control.selector_evidence.parents[0],{tag:'main',attributes:{id:'scope',class:'scope-root',role:'main'}});
+  for(const target of snapshot.targets){const evidence=JSON.stringify(target.selector_evidence);assert.ok(!evidence.includes('fixture-secret'));assert.ok(!evidence.includes('fixture-token'));}
+  assert.equal((await browser.dispatch({method:'click',target:control.ref})).ok,true);
+});
+
+test('consulta controlada de Gmail conserva filtro, vacío explícito y paginación', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');
+  const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-search-query-'));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();context.setDefaultTimeout(3000);
+  await context.route('**/*',async route=>{
+    assert.equal(new URL(route.request().url()).origin,'https://mail.google.com');
+    assert.equal(route.request().method(),'GET');
+    await route.fulfill({contentType:'text/html; charset=utf-8',body:`<main role="main"><button aria-label="Mostrar más mensajes">1–1</button><button aria-label="Anterior" onclick="document.querySelector('[data-legacy-thread-id]').setAttribute('data-legacy-thread-id','second');this.setAttribute('aria-disabled','true')">Anterior</button><div role="grid"><div role="row" class="zE"><span data-legacy-thread-id="filtered">Fila ficticia</span></div></div></main><script>const query=decodeURIComponent(location.hash.slice(8));if(query==='fixture:empty')document.querySelector('main').textContent='No hay mensajes que coincidan con tus criterios';else if(query!=='fixture:chosen + exact')document.querySelector('main').textContent='Consulta incorrecta';</script>`});
+  });
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'search',name:'Consulta ficticia',origin:'https://mail.google.com',functions:[{name:'read',description:'Buscar conversaciones',parameters:{pagina:'integer',consulta:{type:'string',required:false,maxLength:1000}},transport:'gmail_inbox',path:'/mail/u/0/',result_type:'object'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const request={action:'verify',plugin_id:'search',expected_revision:1,function_name:'read'};
+  const first=await plugins.dispatch({...request,arguments:{pagina:1,consulta:'fixture:chosen + exact'}});assert.equal(first.status,'ok');assert.equal(first.data.conversaciones[0].id,'filtered');
+  const next=await plugins.dispatch({...request,arguments:{pagina:2,consulta:'fixture:chosen + exact'}});assert.equal(next.status,'ok');assert.equal(next.data.conversaciones[0].id,'second');
+  const empty=await plugins.dispatch({...request,arguments:{pagina:1,consulta:'fixture:empty'}});assert.equal(empty.status,'ok');assert.deepEqual(empty.data.conversaciones,[]);assert.equal(empty.data.vacio_confirmado,true);
+  assert.equal(context.pages().length,0);
+});
+
+test('fallo de clic conserva causa acotada sin copiar contenido del sitio', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-click-diagnostic-'));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();context.setDefaultTimeout(250);
+  await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<button id="target">PRIVATE_FIXTURE_LABEL</button><div style="position:fixed;inset:0;z-index:100">PRIVATE_OVERLAY</div>'}));
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'click',name:'Prueba',origin:'https://example.com',functions:[{name:'read',description:'Preparar vista ficticia',parameters:{},transport:'sequence',path:'/',steps:[{action:'navigate'},{action:'click',selector:'#target'}],result_type:'object'}]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'click',expected_revision:1,function_name:'read',arguments:{},program_allowed:true});
+  assert.equal(result.status,'result_uncertain');assert.equal(result.diagnostic.step_index,2);assert.equal(result.diagnostic.actionability,'pointer_intercepted');
+  assert.ok(!JSON.stringify(result).includes('PRIVATE_'));
+});
+
+test('receta usa rol y nombre calculado dentro del contenedor observado', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-role-locator-'));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();context.setDefaultTimeout(1000);
+  await context.route('**/*',route=>route.fulfill({contentType:'text/html; charset=utf-8',body:'<main><span id="label">Acción calculada</span><button aria-labelledby="label" aria-pressed="false" onclick="this.setAttribute(\'aria-pressed\',\'true\')">Texto diferente</button></main><aside><button aria-label="Acción calculada">Otra vista</button></aside>'}));
+  const target={role:'button',name:'Acción calculada',within:'main',disabled:false};
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'role',name:'Consulta ficticia',origin:'https://example.com',functions:[{name:'read',description:'Preparar vista ficticia',parameters:{},transport:'sequence',path:'/',steps:[{action:'navigate'},{action:'wait_visible',selector:target},{action:'click',selector:{...target,pressed:false},if_visible:{...target,pressed:false}}],selector:target,ready_selector:{...target,pressed:true},result_type:'string'}]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'role',expected_revision:1,function_name:'read',arguments:{},program_allowed:true});
+  assert.equal(result.status,'ok');assert.equal(result.data,'Texto diferente');assert.equal(context.pages().length,0);
+});
+
+test('secuencia de lectura bloquea POST y permite corregir un selector fallido', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-read-sequence-'));let writes=0;
+  const server=createServer((request,response)=>{if(request.method==='POST'){writes++;response.end('ok');return;}response.setHeader('content-type','text/html; charset=utf-8');response.end('<script>fetch("/write",{method:"POST"}).catch(()=>{}).finally(()=>{document.body.insertAdjacentHTML("beforeend","<main><h2>Resumen</h2></main>")})</script>');});
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();context.setDefaultTimeout(1000);
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'readseq',name:'Consulta',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'sequence',path:'/',steps:[{action:'navigate'},{action:'wait_visible',selector:'main'}],selector:'.missing',ready_selector:'main',result_type:'string'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const request={action:'verify',plugin_id:'readseq',expected_revision:1,function_name:'read',arguments:{},program_allowed:true};
+  const failed=await plugins.dispatch(request);assert.equal(failed.status,'site_changed');assert.equal(writes,0);
+  const preflight=await plugins.dispatch({...request,action:'preflight',operation:'verify'});assert.equal(preflight.observation_only,true);
+  manifest.functions[0].selector={role:'heading',name:'Resumen'};await plugins.dispatch({action:'save',expected_revision:1,manifest});
+  const corrected=await plugins.dispatch({...request,expected_revision:2,checked_observation_only:true});assert.equal(corrected.status,'ok');assert.equal(corrected.data,'Resumen');assert.equal(writes,0);
+  manifest.functions[0].steps.push({action:'click',selector:'button'});await plugins.dispatch({action:'save',expected_revision:2,manifest});
+  const conflict=await plugins.dispatch({...request,expected_revision:3,checked_observation_only:true});assert.equal(conflict.status,'revision_conflict');assert.equal(conflict.executed,false);assert.equal(conflict.diagnostic.phase,'prepare');
+});
+
+test('condición prematura sin clic iniciado permite corregir y conserva pasos omitidos', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-condition-race-'));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();context.setDefaultTimeout(350);
+  await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<main><p>Resumen</p></main><script>setTimeout(()=>document.body.insertAdjacentHTML("beforeend",`<button class="toggle" aria-expanded="false" onclick="this.setAttribute(\'aria-expanded\',\'true\');document.body.insertAdjacentHTML(\'beforeend\',\'<button class=option>Elegir</button>\')">Abrir</button>`),100)</script>'}));
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'race',name:'Consulta',origin:'https://example.com',functions:[{name:'read',description:'Leer lista',parameters:{},transport:'sequence',path:'/',steps:[{action:'navigate'},{action:'click',selector:'.toggle',if_visible:'.toggle[aria-expanded="false"]'},{action:'click',selector:'.option'}],selector:'main p',result_type:'string'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const request={action:'verify',plugin_id:'race',expected_revision:1,function_name:'read',arguments:{},program_allowed:true};
+  const failed=await plugins.dispatch(request);assert.equal(failed.status,'timeout');assert.equal(failed.input_started,false);assert.deepEqual(failed.diagnostic.skipped_steps,[{step_index:2,condition:'if_visible'}]);
+  manifest.functions[0].steps.splice(1,0,{action:'wait_visible',selector:'.toggle'});
+  await plugins.dispatch({action:'save',expected_revision:1,manifest});
+  const corrected=await plugins.dispatch({...request,expected_revision:2});assert.equal(corrected.status,'ok');assert.equal(corrected.data,'Resumen');
+});
+
+test('lectura permite recursos estáticos declarados y bloquea escrituras y fetch externo', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-read-resources-'));let writes=0,externalFetches=0;
+  const resources=createServer((req,res)=>{if(req.url==='/script.js'){res.setHeader('content-type','text/javascript');res.end('document.body.insertAdjacentHTML("beforeend","<main>Vista cargada</main>");fetch("/write",{method:"POST"}).catch(()=>{});fetch("'+resourceOrigin+'/private").catch(()=>{});');}else {externalFetches++;res.end('private');}});
+  await new Promise(resolve=>resources.listen(0,'127.0.0.1',resolve));const resourceOrigin=`http://127.0.0.1:${resources.address().port}`;
+  const server=createServer((req,res)=>{if(req.method==='POST')writes++;res.setHeader('content-type','text/html');res.end(`<body><script src="${resourceOrigin}/script.js"></script></body>`);});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await Promise.all([new Promise(resolve=>server.close(resolve)),new Promise(resolve=>resources.close(resolve))]);await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'resources',name:'Consulta',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista',parameters:{},transport:'page',path:'/',selector:'main',ready_selector:'body',result_type:'string'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const call={action:'verify',plugin_id:'resources',expected_revision:1,function_name:'read',arguments:{}};
+  const failed=await plugins.dispatch(call);assert.equal(failed.status,'site_changed');assert.ok(failed.diagnostic.blocked_requests.some(x=>x.origin===resourceOrigin && x.resource_type==='script'));
+  manifest.functions[0].resource_origins=[resourceOrigin];await plugins.dispatch({action:'save',expected_revision:1,manifest});
+  const result=await plugins.dispatch({...call,expected_revision:2});
+  assert.equal(result.status,'ok');assert.equal(result.data,'Vista cargada');assert.equal(writes,0);assert.equal(externalFetches,0);
+  for(const origins of [['https://user:password@example.com'],['https://example.com/path'],['https://example.com#fragment'],['https://example.com','https://example.com']]){
+    const bad=structuredClone(manifest);bad.functions[0].resource_origins=origins;await assert.rejects(plugins.dispatch({action:'save',expected_revision:2,manifest:bad}),/invalid_plugin/);
+  }
+
+});
+
+test('secuencia de consulta filtra escrituras tras clic y permite reparar extracción', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins,validateWebPlugin}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');const root=await mkdtemp(path.join(tmpdir(),'gennie-read-only-steps-'));let writes=0;
+  const server=createServer((req,res)=>{if(req.method==='POST')writes++;res.setHeader('content-type','text/html');res.end('<button onclick="fetch(\'/write\',{method:\'POST\'}).catch(()=>{});document.querySelector(\'main\').textContent=\'Vista elegida\'">Elegir vista</button><main>Inicial</main>');});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'readsteps',name:'Consulta',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'read',description:'Leer vista elegida',parameters:{},transport:'sequence',read_only:true,path:'/',steps:[{action:'navigate'},{action:'click',selector:'button'}],selector:'.missing',ready_selector:'main',result_type:'string'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});const call={action:'verify',plugin_id:'readsteps',expected_revision:1,function_name:'read',arguments:{},program_allowed:true};
+  const failed=await plugins.dispatch(call);assert.equal(failed.status,'site_changed');assert.equal(writes,0);assert.ok(failed.diagnostic.blocked_requests.some(x=>x.method==='POST'));
+  manifest.functions[0].selector='main';await plugins.dispatch({action:'save',expected_revision:1,manifest});const corrected=await plugins.dispatch({...call,expected_revision:2});assert.equal(corrected.status,'ok');assert.equal(corrected.data,'Vista elegida');assert.equal(writes,0);assert.notEqual(corrected.confirmed,true);
+  for(const action of ['fill','press']){const bad=structuredClone(manifest);bad.functions[0].steps.push(action==='fill'?{action,selector:'input',argument:'text'}:{action,selector:'input',key:'Enter'});bad.functions[0].parameters=action==='fill'?{text:'string'}:{};assert.throws(()=>validateWebPlugin(bad),/invalid_plugin/);const normal=structuredClone(bad);normal.functions[0].read_only=false;assert.equal(validateWebPlugin(normal).id,manifest.id);}
+  const bad=structuredClone(manifest);bad.functions[0].postcondition={selector:'main',argument:'text',empty_selector:'input'};assert.throws(()=>validateWebPlugin(bad),/invalid_plugin/);
+});
+
+test('una consulta reúne lecturas de vistas distintas en una sola respuesta', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins,validateWebPlugin}=await import('../src/plugins.mjs');const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-collected-reads-'));const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const server=createServer((_req,res)=>{res.setHeader('content-type','text/html');res.end('<article>Primera vista</article><button onclick="setTimeout(()=>{document.querySelector(\'article\').textContent=\'Segunda vista\';document.body.classList.add(\'second-loaded\')},100)">Siguiente vista</button>');});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const context=await browser.newContext();
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'collected',name:'Consulta',origin:`http://127.0.0.1:${server.address().port}`,functions:[{name:'report',description:'Reunir vistas',parameters:{},transport:'sequence',read_only:true,path:'/',result_type:'object',steps:[{action:'navigate'},{action:'read',name:'first',selector:'article',result_type:'string'},{action:'click',selector:'button'},{action:'read',name:'second',selector:'article',ready_selector:'body.second-loaded',result_type:'string'}]}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});const result=await plugins.dispatch({action:'verify',plugin_id:'collected',expected_revision:1,function_name:'report',arguments:{},program_allowed:true});
+  assert.equal(result.status,'ok');assert.equal(result.data.reads.first.data,'Primera vista');assert.equal(result.data.reads.second.data,'Segunda vista');assert.equal(result.data.completed,4);assert.equal(result.confirmed,undefined);
+  const duplicate=structuredClone(manifest);duplicate.functions[0].steps[3].name='first';assert.throws(()=>validateWebPlugin(duplicate),/invalid_plugin/);
+  const writable=structuredClone(manifest);writable.functions[0].read_only=false;assert.throws(()=>validateWebPlugin(writable),/invalid_plugin/);
+});
+
+
+test('composición real enlaza lista y detalles mediante una sola consulta controlada', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-read-flow-'));const requests=[];
+  const server=createServer((req,res)=>{requests.push(req.url);res.setHeader('content-type','text/html');res.end(req.url==='/items'?'<li><span>a</span></li><li><span>b</span></li>':`<main>Detail ${req.url.slice(1)}</main>`);});await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();context.setDefaultTimeout(500);
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'flow',name:'Informe',origin:`http://127.0.0.1:${server.address().port}`,functions:[
+    {name:'items',description:'Lista',parameters:{},transport:'page',path:'/items',selector:'li',fields:{id:'span'},result_type:'array'},
+    {name:'detail',description:'Detalle',parameters:{id:'string'},transport:'page',path:'/{id}',selector:'.missing',ready_selector:'main',result_type:'string'},
+    {name:'report',description:'Informe compuesto',parameters:{},transport:'read_flow',path:'/',result_type:'object',calls:[{name:'list',function:'items',arguments:{}},{name:'details',function:'detail',arguments:{id:{from:'/item/id'}},foreach:{from:'/steps/list/data',max_items:2}}],output:{items:{from:'/steps/details/data'},count:{from:'/steps/details/processed_count'}}}
+  ]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});const call={action:'verify',plugin_id:'flow',expected_revision:1,function_name:'report',arguments:{}};
+  const preflight=await plugins.dispatch({...call,action:'preflight',operation:'verify'});assert.equal(preflight.observation_only,true);assert.equal(requests.length,0);
+  const failed=await plugins.dispatch(call);assert.equal(failed.status,'site_changed');assert.equal(failed.data,undefined);
+  manifest.functions[1].selector='main';await plugins.dispatch({action:'save',expected_revision:1,manifest});requests.length=0;
+  const result=await plugins.dispatch({...call,expected_revision:2});assert.equal(result.status,'ok');assert.equal(result.data.count,2);assert.deepEqual(result.data.items.map(x=>[x.item.id,x.data]),[['a','Detail a'],['b','Detail b']]);assert.equal(result.truncated,false);assert.equal(result.confirmed,undefined);assert.equal(context.pages().length,0);
+});
+
+
+test('detalle conserva descripciones alternativas de imágenes sin descargarlas', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');const {createWebPlugins}=await import('../src/plugins.mjs');const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-image-description-'));const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();let downloads=0;await context.route('**/*',route=>{downloads++;return route.abort();});
+  const html='<div class="maincontent"><p>Antes</p><img src="https://example.com/offer.png" alt="Oferta ficticia: 25 unidades hasta el viernes"><img src="https://example.com/pixel" alt=""><p>Después</p><script>PRIVATE_SCRIPT</script></div>';
+  const wrapped={request:{get:async()=>({status:()=>200,headers:()=>({'content-type':'text/html'}),body:async()=>Buffer.from(html),dispose:async()=>{}})},newPage:()=>context.newPage()};
+  const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>wrapped,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'description',name:'Detalle ficticio',origin:'https://mail.google.com',functions:[{name:'read',description:'Leer texto disponible',parameters:{id:'string'},transport:'gmail_print',path:'/mail/u/0/',result_type:'object'}]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'description',expected_revision:1,function_name:'read',arguments:{id:'abcdef'}});
+  assert.equal(result.status,'ok');assert.match(result.data.texto,/Antes[\s\S]*Oferta ficticia: 25 unidades hasta el viernes[\s\S]*Después/);assert.ok(!result.data.texto.includes('PRIVATE_SCRIPT'));assert.equal(downloads,0);assert.equal(context.pages().length,0);
+});

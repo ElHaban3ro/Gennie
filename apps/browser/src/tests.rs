@@ -275,3 +275,35 @@ fn closed_page_keeps_a_typed_recovery_signal() {
         .unwrap_err();
     assert!(!other.is::<super::ClosedPageError>());
 }
+
+#[test]
+fn sequence_read_schema_exposes_dynamic_view_controls() {
+    let schema = crate::tools::plugin_schema();
+    let mut manifest = json!({"id":"fixture","name":"Consulta","origin":"https://example.com","functions":[{"name":"read","description":"Consultar vista","parameters":{},"transport":"sequence","path":"/items","steps":[{"action":"navigate"},{"action":"wait_visible","selector":".loaded"},{"action":"click","selector":".more","if_visible":".more"},{"action":"scroll","selector":".list","amount":600}],"selector":".account","text_attribute":"aria-label","ready_selector":".loaded","result_type":"string"}]});
+    crate::validate_arguments(&schema, &manifest).unwrap();
+    manifest["functions"][0]["selector"] = json!({"role":"button","name":"Control","within":"main","index":0,"disabled":false,"pressed":true});
+    crate::validate_arguments(&schema, &manifest).unwrap();
+    manifest["functions"][0]["resource_origins"] = json!(["https://cdn.example.com"]);
+    crate::validate_arguments(&schema, &manifest).unwrap();
+    manifest["functions"][0]["steps"][2]["if_visible"] = json!(true);
+    assert!(crate::validate_arguments(&schema, &manifest).is_err());
+}
+
+#[test]
+fn collected_read_schema_matches_single_invocation_report() {
+    let schema = crate::tools::plugin_schema();
+    let manifest = json!({"id":"fixture","name":"Informe","origin":"https://example.com","functions":[{"name":"report","description":"Reunir vistas","parameters":{},"transport":"sequence","read_only":true,"path":"/","result_type":"object","steps":[{"action":"navigate"},{"action":"read","name":"first","selector":"article","result_type":"string"},{"action":"click","selector":{"role":"button","name":"Siguiente"}},{"action":"read","name":"second","selector":"article","ready_selector":".loaded","result_type":"array","fields":{"body":"p"}}]}]});
+    crate::validate_arguments(&schema, &manifest).unwrap();
+}
+
+#[test]
+fn read_flow_schema_accepts_dependencies_and_rejects_unbounded_iteration() {
+    let schema = crate::tools::plugin_schema();
+    let mut manifest = json!({"id":"fixture","name":"Informe","origin":"https://example.com","functions":[{"name":"report","description":"Reunir lecturas","parameters":{},"transport":"read_flow","path":"/","result_type":"object","calls":[{"name":"list","function":"items","arguments":{}},{"name":"details","function":"detail","arguments":{"id":{"from":"/item/id"}},"foreach":{"from":"/steps/list/data/items","max_items":10}}],"output":{"items":{"from":"/steps/details/data"}}}]});
+    crate::validate_arguments(&schema, &manifest).unwrap();
+    manifest["functions"][0]["calls"][1]["foreach"]["max_items"] = json!(101);
+    assert!(crate::validate_arguments(&schema, &manifest).is_err());
+    manifest["functions"][0]["calls"][1]["foreach"]["max_items"] = json!(10);
+    manifest["functions"][0]["output"]["items"] = json!("invented");
+    assert!(crate::validate_arguments(&schema, &manifest).is_err());
+}

@@ -33,6 +33,15 @@ pub fn is_controlled_read_transport(transport: Option<&str>) -> bool {
     )
 }
 
+/// Metadatos derivados por el worker validado, vinculados después a la ejecución.
+pub(crate) fn is_controlled_read_preflight(metadata: &Value) -> bool {
+    is_controlled_read_transport(metadata["transport"].as_str())
+        || (matches!(
+            metadata["transport"].as_str(),
+            Some("sequence" | "read_flow")
+        ) && metadata["observation_only"] == true)
+}
+
 #[derive(Debug)]
 pub struct BusyError;
 impl std::fmt::Display for BusyError {
@@ -84,6 +93,15 @@ struct Inner {
     cleanup_warning: AtomicBool,
 }
 impl Controller {
+    /// Solo artifacts regulares dentro del directorio propio; nunca sigue un escape por symlink.
+    pub fn is_artifact(&self, path: &std::path::Path) -> bool {
+        let Ok(root) = self.inner.root.join("artifacts").canonicalize() else {
+            return false;
+        };
+        path.canonicalize()
+            .is_ok_and(|path| path.starts_with(root) && path.is_file())
+    }
+
     pub fn new(root: PathBuf) -> Self {
         Self {
             inner: Arc::new(Inner {

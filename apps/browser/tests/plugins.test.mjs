@@ -764,3 +764,199 @@ test('importancia exige resultados excluyentes y no abre mensajes', async t => {
   mode='both';result=await plugins.dispatch(call);assert.equal(result.status,'importance_unknown');assert.equal(closed,4);
   mode='none';result=await plugins.dispatch(call);assert.equal(result.status,'importance_unknown');assert.equal(closed,6);
 });
+
+
+test('observación acredita un listado vacío mediante su condición de carga', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-observe-empty-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  let ready=false;
+  const page={url:()=> 'https://example.com/inbox',locator:selector=> selector==='.empty-state'
+    ? {first:()=>({waitFor:async options=>{assert.equal(options.state,'visible');ready=true;}})}
+    : {allTextContents:async()=>{assert.equal(ready,true);return [];}}};
+  const plugins=createWebPlugins({directory,getContext:()=>({pages:()=>[page]})});
+  const fn={name:'read',description:'Leer',parameters:{},transport:'observe',path:'/inbox',selector:'.row',ready_selector:'.empty-state',result_type:'array'};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'empty',name:'Vacío',origin:'https://example.com',functions:[fn]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'empty',function_name:'read',expected_revision:1,arguments:{}});
+  assert.equal(result.status,'ok');assert.deepEqual(result.data,[]);
+  const notReady={url:page.url,locator:()=>({allTextContents:async()=>[]})};
+  const unknown=createWebPlugins({directory,getContext:()=>({pages:()=>[notReady]})});
+  const {ready_selector,...withoutReady}=fn;
+  await unknown.dispatch({action:'save',expected_revision:1,manifest:{id:'empty',name:'Vacío',origin:'https://example.com',functions:[withoutReady]}});
+  assert.equal((await unknown.dispatch({action:'verify',plugin_id:'empty',function_name:'read',expected_revision:2,arguments:{}})).status,'site_changed');
+  const blank=createWebPlugins({directory,getContext:()=>({pages:()=>[{url:page.url,locator:()=>({allTextContents:async()=>['   ']})}]})});
+  await blank.dispatch({action:'save',expected_revision:2,manifest:{id:'empty',name:'Vacío',origin:'https://example.com',functions:[{...withoutReady,result_type:'string'}]}});
+  assert.equal((await blank.dispatch({action:'verify',plugin_id:'empty',function_name:'read',expected_revision:3,arguments:{}})).status,'site_changed');
+});
+
+test('observación conserva la identidad exacta de una vista con fragmento', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-observe-hash-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const reads=[];
+  const page=fragment=>({url:()=> 'https://example.com/app#'+fragment,locator:()=>({allTextContents:async()=>{reads.push(fragment);return ['fila'];}})});
+  const plugins=createWebPlugins({directory,getContext:()=>({pages:()=>[page('other'),page('search/unread')]})});
+  const fn={name:'read',description:'Leer',parameters:{},transport:'observe',path:'/app#search/unread',selector:'.row',result_type:'array'};
+  const manifest={id:'hash_view',name:'Vista',origin:'https://example.com',functions:[fn]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'hash_view',function_name:'read',expected_revision:1,arguments:{}});
+  assert.equal(result.status,'ok');assert.deepEqual(reads,['search/unread']);
+  for(const transport of ['page','http'])assert.throws(()=>validateWebPlugin({...manifest,functions:[{...fn,transport}]}),{code:'invalid_plugin'});
+});
+
+
+test('lectura de página permite cargar texto y rechaza peticiones de escritura', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-read-route-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  let handler,closed=false;
+  const allowed=[],blocked=[];
+  const page={
+    url:()=> 'https://example.com/thread/observed',
+    route:async(_pattern,callback)=>{handler=callback;},
+    goto:async()=>{
+      for(const method of ['GET','POST','PATCH'])await handler({request:()=>({url:()=> 'https://example.com/event',method:()=>method,resourceType:()=> 'fetch',isNavigationRequest:()=>false}),continue:async()=>allowed.push(method),abort:async()=>blocked.push(method)});
+      return {status:()=>200,ok:()=>true};
+    },
+    locator:()=>({first:()=>({waitFor:async()=>{}}),evaluateAll:async(read,spec)=>read([{textContent:'Contenido ficticio'}],spec)}),
+    close:async()=>{closed=true;}
+  };
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page})});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'readonly',name:'Consulta',origin:'https://example.com',functions:[{name:'read',description:'Leer',parameters:{},transport:'page',path:'/thread/observed',selector:'.message',result_type:'array'}]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'readonly',function_name:'read',expected_revision:1,arguments:{}});
+  assert.equal(result.status,'ok');assert.deepEqual(result.data,['Contenido ficticio']);
+  assert.deepEqual(allowed,['GET']);assert.deepEqual(blocked,['POST','PATCH']);assert.equal(closed,true);
+});
+
+
+test('secuencia extrae el resultado de su propia vista antes de cerrarla', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-sequence-read-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const events=[];let filtered=false;let hovered=false;
+  const page={url:()=> 'https://example.com/items',goto:async()=>events.push('navigate'),
+    mouse:{wheel:async(x,y)=>{assert.equal(hovered,true);assert.equal(y,600);events.push('scroll');}},
+    locator:selector=>({waitFor:async()=>{},hover:async()=>{hovered=true;events.push('hover');},click:async()=>{filtered=true;events.push('filter');},first:()=>({waitFor:async()=>{assert.equal(filtered,true);events.push('ready');}}),evaluateAll:async(read,spec)=>{assert.equal(filtered,true);events.push('read');return read([{textContent:'Resultado filtrado'}],spec);}}),
+    close:async()=>events.push('close')};
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page}),interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const fn={name:'read',description:'Consultar vista filtrada',parameters:{},transport:'sequence',path:'/items',steps:[{action:'navigate'},{action:'click',selector:'.filter'},{action:'scroll',selector:'.list',amount:600}],selector:'.row',ready_selector:'.loaded',result_type:'array'};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'flow',name:'Consulta',origin:'https://example.com',functions:[fn]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'flow',function_name:'read',expected_revision:1,arguments:{},program_allowed:true});
+  assert.equal(result.status,'ok');assert.deepEqual(result.data,['Resultado filtrado']);
+  assert.deepEqual(events,['navigate','filter','hover','scroll','ready','read','close']);
+  assert.equal(result.confirmed,undefined);
+});
+
+test('fallo de extracción tras actuar mantiene incertidumbre y cierra la vista', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-sequence-uncertain-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  let clicks=0,closed=false;
+  const page={url:()=> 'https://example.com/items',goto:async()=>{},
+    locator:()=>({waitFor:async()=>{},click:async()=>{clicks++;},first:()=>({waitFor:async()=>{throw new Error('Timeout');}})}),
+    close:async()=>{closed=true;}};
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page}),interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'uncertain',name:'Consulta',origin:'https://example.com',functions:[{name:'read',description:'Consultar vista',parameters:{},transport:'sequence',path:'/items',steps:[{action:'navigate'},{action:'click',selector:'.filter'}],selector:'.row',result_type:'array'}]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'uncertain',function_name:'read',expected_revision:1,arguments:{},program_allowed:true});
+  assert.equal(result.status,'result_uncertain');assert.equal(result.diagnostic.phase,'read');
+  assert.equal(result.confirmed,undefined);assert.equal(clicks,1);assert.equal(closed,true);
+});
+
+test('extracción explícita de etiquetas accesibles no confunde texto ausente con identidad', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-accessible-label-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  let label='Cuenta ficticia: prueba@example.com';
+  const page={route:async()=>{},url:()=> 'https://example.com/items',goto:async()=>{},
+    locator:()=>({first:()=>({waitFor:async()=>{}}),evaluateAll:async(read,spec)=>read([{textContent:'',getAttribute:()=>label}],spec)}),close:async()=>{}};
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page}),interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'identity',name:'Identidad ficticia',origin:'https://example.com',functions:[{name:'read',description:'Leer etiqueta de control',parameters:{},transport:'sequence',path:'/items',steps:[{action:'navigate'}],selector:'.account',text_attribute:'aria-label',result_type:'string'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const request={action:'verify',plugin_id:'identity',function_name:'read',expected_revision:1,arguments:{},program_allowed:true};
+  assert.equal((await plugins.dispatch(request)).data,label);
+  label=null;assert.equal((await plugins.dispatch(request)).status,'site_changed');
+  label='   ';assert.equal((await plugins.dispatch(request)).status,'site_changed');
+  for (const attribute of ['value','data-token','href']) {
+    const invalid=structuredClone(manifest);invalid.functions[0].text_attribute=attribute;
+    assert.throws(()=>validateWebPlugin(invalid),/invalid_plugin/);
+  }
+});
+
+test('preparación condicional no cierra un panel que ya está abierto', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-toggle-state-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  let open=false,clicks=0,fail=false;
+  const page={url:()=> 'https://example.com/items',goto:async()=>{},
+    locator:selector=>({waitFor:async()=>{},isVisible:async()=>open,click:async()=>{if(fail)throw new Error('Fallo de preparación');open=!open;clicks++;},first:()=>({waitFor:async()=>{assert.equal(open,true);}}),evaluateAll:async(read,spec)=>read([{textContent:'Fila ficticia'}],spec)}),close:async()=>{}};
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page}),interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'toggle',name:'Panel ficticio',origin:'https://example.com',functions:[{name:'read',description:'Consultar panel',parameters:{},transport:'sequence',path:'/items',steps:[{action:'navigate'},{action:'click',selector:'.toggle',unless_visible:'.panel'}],selector:'.row',ready_selector:'.panel',result_type:'array'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const request={action:'verify',plugin_id:'toggle',function_name:'read',expected_revision:1,arguments:{},program_allowed:true};
+  assert.equal((await plugins.dispatch(request)).status,'ok');
+  assert.equal((await plugins.dispatch(request)).status,'ok');assert.equal(clicks,1);
+  open=false;fail=true;const failed=await plugins.dispatch(request);
+  assert.equal(failed.status,'result_uncertain');assert.equal(failed.diagnostic.step_index,2);assert.equal(clicks,1);
+});
+
+test('carga opcional ausente termina una consulta vacía sin pulsar controles', async t=>{
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-optional-load-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+  let clicks=0,ready=false,available=false;
+  const page={url:()=> 'https://example.com/items',goto:async()=>{},locator:()=>({waitFor:async()=>{},isVisible:async()=>{assert.equal(ready,true);return available;},click:async()=>{clicks++;available=false;},first:()=>({waitFor:async()=>{ready=true;}}),evaluateAll:async(read,spec)=>read(clicks ? [{textContent:'Fila ficticia'}] : [],spec)}),close:async()=>{}};
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page}),interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'optional',name:'Consulta ficticia',origin:'https://example.com',functions:[{name:'read',description:'Leer lista hasta su fin',parameters:{},transport:'sequence',path:'/items',steps:[{action:'navigate'},{action:'wait_visible',selector:'.loaded'},...Array.from({length:8},()=>({action:'click',selector:'.more',if_visible:'.more'}))],selector:'.row',ready_selector:'.empty',result_type:'array'}]};
+  await plugins.dispatch({action:'save',expected_revision:0,manifest});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'optional',expected_revision:1,function_name:'read',arguments:{},program_allowed:true});
+  assert.equal(result.status,'ok');assert.deepEqual(result.data,[]);assert.equal(clicks,0);assert.equal(result.confirmed,undefined);
+  ready=false;available=true;const loaded=await plugins.dispatch({action:'verify',plugin_id:'optional',expected_revision:1,function_name:'read',arguments:{},program_allowed:true});assert.equal(loaded.status,'ok');assert.deepEqual(loaded.data,['Fila ficticia']);assert.equal(clicks,1);
+});
+
+test('extracción identifica campos ausentes sin copiar valores ni selectores', async t=>{
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-missing-fields-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+  const page={route:async()=>{},url:()=> 'https://example.com/items',goto:async()=>{},close:async()=>{},locator:()=>({first:()=>({waitFor:async()=>{}}),evaluateAll:async(read,spec)=>read([{querySelector:selector=>selector==='.name' ? {textContent:'PRIVATE_VALUE'} : {textContent:'   '}}],spec)})};
+  const plugins=createWebPlugins({directory,getContext:()=>({newPage:async()=>page})});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fields',name:'Consulta',origin:'https://example.com',functions:[{name:'read',description:'Leer filas',parameters:{},transport:'page',path:'/items',selector:'.row',fields:{name:'.name',date:'.private-selector'},result_type:'array'}]}});
+  const result=await plugins.dispatch({action:'verify',plugin_id:'fields',function_name:'read',expected_revision:1,arguments:{}});assert.equal(result.status,'site_changed');assert.deepEqual(result.diagnostic.missing_fields,[{field:'date',rows:1}]);assert.ok(!JSON.stringify(result).includes('PRIVATE_VALUE'));assert.ok(!JSON.stringify(result).includes('.private-selector'));
+});
+
+function flowManifest() {
+  return {id:'flow',name:'Lecturas ficticias',origin:'https://example.com',functions:[
+    {name:'items',description:'Lista ficticia',parameters:{},transport:'http',path:'/items',result_type:'object'},
+    {name:'detail',description:'Detalle ficticio',parameters:{id:'string'},transport:'http',path:'/item/{id}',result_type:'object'},
+    {name:'report',description:'Informe compuesto',parameters:{},transport:'read_flow',path:'/',result_type:'object',
+      calls:[{name:'list',function:'items',arguments:{}},{name:'details',function:'detail',foreach:{from:'/steps/list/data/items',max_items:2},arguments:{id:{from:'/item/id'}}}],
+      output:{items:{from:'/steps/details/data'},selection:{from:'/steps/details/processed_count'}}}
+  ]};
+}
+test('composición de lecturas transmite identidades y reúne detalles con límite explícito', async t=>{
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-read-flow-'));t.after(()=>rm(directory,{recursive:true,force:true}));
+  const calls=[];
+  const plugins=createWebPlugins({directory,getContext:()=>({request:{get:async url=>{
+    calls.push(new URL(url).pathname);const data=new URL(url).pathname==='/items'?{items:[{id:'a'},{id:'b'},{id:'c'}]}:{body:`Detalle ${new URL(url).pathname}`};
+    return {status:()=>200,headers:()=>({'content-type':'application/json'}),body:async()=>Buffer.from(JSON.stringify(data)),dispose:async()=>{}};
+  }}}),interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  await plugins.dispatch({action:'save',manifest:flowManifest(),expected_revision:0});
+  const request={plugin_id:'flow',function_name:'report',expected_revision:1,arguments:{},program_allowed:true};
+  const prepared=await plugins.dispatch({...request,action:'preflight',operation:'verify'});
+  assert.equal(prepared.observation_only,true);assert.equal(calls.length,0);
+  const result=await plugins.dispatch({...request,action:'verify'});
+  assert.equal(result.status,'ok');assert.deepEqual(calls,['/items','/item/a','/item/b']);
+  assert.equal(result.data.selection,2);
+  assert.deepEqual(result.data.items.map(row=>[row.item.id,row.data.body]),[['a','Detalle /item/a'],['b','Detalle /item/b']]);
+  assert.equal(result.confirmed,undefined);
+});
+test('composición rechaza escrituras, ciclos, referencias futuras y salidas inventadas antes de IO',()=>{
+  const invalid=[];
+  let m=flowManifest();m.functions[1]={name:'detail',description:'Acción',parameters:{},transport:'sequence',path:'/',result_type:'object',steps:[{action:'navigate'},{action:'click',selector:'#send'}]};invalid.push(m);
+  m=flowManifest();m.functions[2].calls[0].function='report';invalid.push(m);
+  m=flowManifest();m.functions[2].calls[0].arguments={id:{from:'/steps/details/data'}};invalid.push(m);
+  m=flowManifest();m.functions[2].output={items:'datos inventados'};invalid.push(m);
+  m=flowManifest();m.functions[2].calls[1].foreach.max_items=101;invalid.push(m);
+  m=flowManifest();m.functions[2].parameters={unnecessary:'string'};invalid.push(m);
+  for(const manifest of invalid)assert.throws(()=>validateWebPlugin(manifest),{code:'invalid_plugin'});
+});
+test('la prueba de una composición no sobrevive a cambiar una función que utiliza',async t=>{
+  const f=await fixture(t);f.reply(200,{items:[{id:'one'}]});const m=flowManifest();await f.save(m);
+  const base={plugin_id:'flow',expected_revision:1,action:'verify'};
+  for(const [function_name,args] of [['items',{}],['detail',{id:'one'}],['report',{}]])assert.equal((await f.plugins.dispatch({...base,function_name,arguments:args})).status,'ok');
+  const published=(await f.plugins.dispatch({action:'get',plugin_id:'flow'})).plugin;
+  const changed=structuredClone(m);changed.functions[1].query={variant:'changed'};
+  const candidate=createWebPlugins({directory:path.join(f.directory,'candidates','dependency'),getContext:()=>{throw new Error('No IO');},verificationBase:published});
+  await candidate.dispatch({action:'save',manifest:changed,expected_revision:0});
+  const record=(await candidate.dispatch({action:'get',plugin_id:'flow'})).plugin;
+  assert.equal(record.verified.report,undefined);assert.ok(record.verified.items);
+  assert.equal((await candidate.dispatch({action:'preflight',operation:'run',plugin_id:'flow',function_name:'report',expected_revision:1,arguments:{}})).status,'verification_required');
+});

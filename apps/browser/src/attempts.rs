@@ -143,7 +143,7 @@ impl Store {
             let tx=c.transaction()?;
             let pending:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM browser_web_attempts WHERE plugin_id=?1 AND function_name=?2 AND state IN ('running','uncertain'))",params![plugin,function],|r|r.get(0))?;
             if pending {return Err("Revisa el resultado web pendiente antes de continuar".into());}
-            tx.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,observation_only) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,name,function,revision,candidate,operation,super::is_controlled_read_transport(metadata["transport"].as_str())]) ?;
+            tx.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,observation_only) VALUES(?1,?2,?3,?4,?5,?6,?7)",params![plugin,name,function,revision,candidate,operation,super::is_controlled_read_preflight(metadata)]) ?;
             if let Some(evidence) = metadata.get("gmail_evidence") {
                 let account = evidence["account_hash"].as_str().filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("Identidad de cuenta inválida")?;
                 let thread = evidence["thread_id"].as_str().filter(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_hexdigit())).ok_or("Identidad de conversación inválida")?;

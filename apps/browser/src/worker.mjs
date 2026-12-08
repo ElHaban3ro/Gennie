@@ -34,7 +34,24 @@ function httpUrl(value) {
 function elementInfo(node) {
   const visible = !!node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
   const label = node.getAttribute('aria-label') || [...(node.labels || [])].map(x => x.innerText).join(' ') || node.innerText || node.getAttribute('placeholder') || node.getAttribute('title') || node.getAttribute('alt') || '';
-  return { tag: node.tagName.toLowerCase(), role: node.getAttribute('role'), type: node.getAttribute('type'), label: label.trim().slice(0, 400), href: node.getAttribute('href')?.slice(0, 1000) || null, disabled: !!node.disabled, visible, connected: node.isConnected };
+  return { tag: node.tagName.toLowerCase(), role: node.getAttribute('role'), type: node.getAttribute('type'), label: label.trim().slice(0, 400), href: node.getAttribute('href')?.slice(0, 1000) || null, disabled: !!node.disabled || node.getAttribute('aria-disabled') === 'true', expanded:node.getAttribute('aria-expanded'), pressed:node.getAttribute('aria-pressed'), visible, connected: node.isConnected };
+}
+// Evidencia DOM para construir selectores; no forma parte de la huella de las referencias.
+function selectorEvidence(node) {
+  const names = ['id','class','role','aria-label','aria-labelledby','aria-expanded','aria-pressed','aria-disabled','title','name','placeholder'];
+  const attributes = Object.fromEntries(names.flatMap(name => {
+    const value = node.getAttribute(name);
+    return value === null || value === '' ? [] : [[name, value.slice(0,240)]];
+  }));
+  const parents = [];
+  for (let parent=node.parentElement; parent && parents.length<3; parent=parent.parentElement) {
+    const attributes = Object.fromEntries(['id','class','role','aria-label'].flatMap(name => {
+      const value=parent.getAttribute(name);
+      return value === null || value === '' ? [] : [[name,value.slice(0,120)]];
+    }));
+    parents.push({tag:parent.tagName.toLowerCase(),attributes});
+  }
+  return { attributes, text_content:(node.textContent || '').trim().slice(0,240), parents };
 }
 async function bounded(promise, milliseconds) {
   let timer;
@@ -454,7 +471,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
           if (!info?.visible) { await handle.dispose(); continue; }
           const ref = `p${state.id}s${generation}e${targets.length + 1}`;
           state.refs.set(ref, { handle, fingerprint: JSON.stringify(info) });
-          targets.push({ ref, frame_id: frameId, ...info });
+          targets.push({ ref, frame_id: frameId, ...info, selector_evidence:await handle.evaluate(selectorEvidence).catch(()=>null) });
         }
       } catch { tree = '[Contenido no disponible en este frame]'; }
       full.push(`[${frameId}]\n${tree}`);
@@ -717,7 +734,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
             if (!info?.visible) { await handle.dispose(); continue; }
             const ref = `p${state.id}s${current.snapshot_id}e${state.refs.size + 1}`;
             state.refs.set(ref, { handle, fingerprint: JSON.stringify(info) });
-            targets.push({ ref, frame_id: frameId, ...info });
+            targets.push({ ref, frame_id: frameId, ...info, selector_evidence:await handle.evaluate(selectorEvidence).catch(()=>null) });
           }
         }
         return { page_id: state.id, snapshot_id: current.snapshot_id, matches: lines.slice(0, request.limit ?? 20).map(line => line.slice(0, 1500)), targets, truncated: lines.length > (request.limit ?? 20) };
