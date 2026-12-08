@@ -1,4 +1,6 @@
 import { useState } from "react"
+import { Archive, ArrowLeft, Braces, FileText, ListChecks, Play, Save, SlidersHorizontal } from "lucide-react"
+import { ActionMenu } from "./row-actions"
 import { Button } from "@/components/ui/button"
 import { Select } from "@/components/ui/select"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
@@ -44,11 +46,11 @@ export function AssignmentEditor({ item, timezone, busy, onAction, onClose }: {
           <Select id="assignment-priority" value={draft.priority} disabled={busy}
             options={[{ value: "low", label: "Baja" }, { value: "normal", label: "Normal" }, { value: "high", label: "Alta" }, { value: "critical", label: "Crítica" }]}
             onValueChange={priority => setDraft({ ...draft, priority })} />
-          <Button variant="outline" size="sm" type="button" onClick={() => setTechnical(JSON.stringify(draft, null, 2))}>Editar datos del plan</Button>
+          <Button variant="outline" size="sm" type="button" className="w-fit" onClick={() => setTechnical(JSON.stringify(draft, null, 2))}><Braces /> Editar datos del plan</Button>
         </> : <>
           <Label htmlFor="assignment-document">Datos del plan (JSON)</Label>
           <Textarea id="assignment-document" rows={14} className="font-mono" value={technical} onChange={event => setTechnical(event.target.value)} />
-          <Button variant="outline" size="sm" type="button" onClick={() => {
+          <Button variant="outline" size="sm" type="button" className="w-fit" onClick={() => {
             try {
               const parsed = JSON.parse(technical)
               if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw new Error("El plan debe ser un objeto JSON.")
@@ -56,10 +58,10 @@ export function AssignmentEditor({ item, timezone, busy, onAction, onClose }: {
               setTechnical(null)
               setError("")
             } catch (error) { setError((error as Error).message) }
-          }}>Volver al formulario</Button>
+          }}><ArrowLeft /> Volver al formulario</Button>
         </>}
         {error && <p role="alert" className="text-destructive">{error}</p>}
-        <DialogFooter><Button disabled={busy}>{busy ? "Guardando…" : "Guardar encargo"}</Button></DialogFooter>
+        <DialogFooter><Button disabled={busy}><Save /> {busy ? "Guardando…" : "Guardar encargo"}</Button></DialogFooter>
       </form>
     </DialogContent>
   </Dialog>
@@ -110,13 +112,13 @@ export function AssignmentRecords({ item }: { item: Assignment }) {
   }
   return <div className="grid gap-2">
     <div className="flex flex-wrap gap-2">
-      <Button size="sm" variant="outline" disabled={pending} onClick={() => void read("Políticas", "policies")}>Ver políticas</Button>
-      <Button size="sm" variant="outline" disabled={pending} onClick={() => void read("Propuestas", "proposals")}>Ver propuestas</Button>
-      <Button size="sm" variant="outline" disabled={pending} onClick={() => void read("Archivadas", "archived")}>Ver archivadas</Button>
+      <ActionMenu label="Políticas y propuestas" icon={ListChecks} actions={[
+        { label: "Ver políticas", icon: ListChecks, disabled: pending, run: () => void read("Políticas", "policies") },
+        { label: "Ver propuestas", icon: FileText, disabled: pending, run: () => void read("Propuestas", "proposals") },
+        { label: "Ver archivadas", icon: Archive, disabled: pending, run: () => void read("Archivadas", "archived") },
+        { label: advanced ? "Ocultar gestión avanzada" : "Gestionar políticas y propuestas", icon: SlidersHorizontal, run: () => setAdvanced(!advanced) },
+      ]} />
     </div>
-    <Button type="button" size="sm" variant="ghost" className="w-fit" onClick={() => setAdvanced(!advanced)}>
-      {advanced ? "Ocultar gestión avanzada" : "Gestionar políticas y propuestas"}
-    </Button>
     {advanced && <form className="grid gap-2" onSubmit={async event => {
       event.preventDefault()
       if (!operation || !selected) return
@@ -149,7 +151,7 @@ export function AssignmentRecords({ item }: { item: Assignment }) {
       {selected && <>
         <Label htmlFor="assignment-operation-parameters">Parámetros (JSON)</Label>
         <Textarea id="assignment-operation-parameters" rows={6} required value={payload} onChange={event => setPayload(event.target.value)} className="font-mono" />
-        <Button type="submit" size="sm" disabled={pending}>{selected[0]}</Button>
+        <Button type="submit" size="sm" disabled={pending}><Play /> {selected[0]}</Button>
       </>}
     </form>}
     {error && <p role="alert" className="text-destructive">{error}</p>}

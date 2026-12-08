@@ -1,13 +1,19 @@
 import { useState } from "react"
+import { Trash2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 
-export function ConfirmAction({ label, description, disabled, onConfirm }: {
-  label: string; description: string; disabled?: boolean; onConfirm: () => Promise<boolean>
+type Confirmation = { label: string; description: string; onConfirm: () => Promise<boolean> }
+
+export function ConfirmActionDialog({ label, description, onConfirm, open, onOpenChange, returnFocus }: Confirmation & {
+  open: boolean; onOpenChange: (open: boolean) => void; returnFocus?: () => void
 }) {
-  const [open, setOpen] = useState(false)
   const [pending, setPending] = useState(false)
   const [error, setError] = useState("")
+  function setOpen(value: boolean) {
+    setError("")
+    onOpenChange(value)
+  }
   async function confirm() {
     setPending(true)
     setError("")
@@ -20,14 +26,13 @@ export function ConfirmAction({ label, description, disabled, onConfirm }: {
       setPending(false)
     }
   }
-  return <Dialog open={open} onOpenChange={value => { if (!pending) { setOpen(value); setError("") } }}>
-    <DialogTrigger asChild><Button type="button" variant="outline" size="sm" disabled={disabled}>{label}</Button></DialogTrigger>
-    {open && <DialogContent>
+  return <Dialog open={open} onOpenChange={value => { if (!pending) setOpen(value) }}>
+    {open && <DialogContent onCloseAutoFocus={returnFocus && (event => { event.preventDefault(); returnFocus() })}>
       <DialogHeader><DialogTitle>{label}</DialogTitle><DialogDescription>{description}</DialogDescription></DialogHeader>
       {error && <p role="alert" className="text-destructive">{error}</p>}
       <DialogFooter>
         <Button variant="outline" disabled={pending} onClick={() => setOpen(false)}>Cancelar</Button>
-        <Button variant="destructive" disabled={pending} onClick={() => void confirm()}>{pending ? "Eliminando…" : "Eliminar"}</Button>
+        <Button variant="destructive" disabled={pending} onClick={() => void confirm()}><Trash2 /> {pending ? "Eliminando…" : "Eliminar"}</Button>
       </DialogFooter>
     </DialogContent>}
   </Dialog>

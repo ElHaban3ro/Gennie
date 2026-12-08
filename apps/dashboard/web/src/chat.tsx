@@ -1,4 +1,4 @@
-import { ArrowUp, ChevronRight, MessageSquareText, Plus, Reply, Search, Square, X } from "lucide-react"
+import { ArrowUp, Ellipsis, MessageSquareText, Plus, RefreshCw, Reply, Search, Square, X } from "lucide-react"
 import { useEffect, useLayoutEffect, useRef, useState } from "react"
 import Markdown from "react-markdown"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -6,24 +6,22 @@ import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
-import { ConfirmAction } from "./confirm-action"
+import { ActionMenu, RowActions, type RowAction } from "./row-actions"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
-import { Label } from "@/components/ui/label"
 import { date, Empty, Status } from "./overview"
-import { type Cursor, type History, type Message, type DashboardAction, type Snapshot, request } from "./bridge"
+import { type Conversation, type Cursor, type History, type Message, type DashboardAction, type Snapshot, request } from "./bridge"
 
 type Draft = { text: string; quote: Message | null }
 type Awaiting = { key: string; text: string; sequence: number }
 const blank: Draft = { text: "", quote: null }
 
-export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew }: {
+export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conversationActions }: {
   snapshot: Snapshot; visible: boolean; busy: boolean
   onAction: (command: DashboardAction) => Promise<Snapshot | null>
-  onSelect: (id: string) => void; onNew: () => void
+  onSelect: (id: string) => void; onNew: () => void; conversationActions: (chat: Conversation) => RowAction[]
 }) {
   const [filter, setFilter] = useState("")
   const [confirmLive, setConfirmLive] = useState(false)
-  const [rename, setRename] = useState<{ id: string; title: string } | null>(null)
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [awaiting, setAwaiting] = useState<Awaiting | null>(null)
   const [latest, setLatest] = useState<History | null>(null)
@@ -139,34 +137,42 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew }: {
   return <div className="grid gap-4 lg:grid-cols-[230px_minmax(0,1fr)]">
     <Card className="surface h-fit">
       <div className="surface-header"><h2 className="section-title">Historial</h2>
-        <Button variant="ghost" size="icon-sm" onClick={onNew} disabled={!chatEnabled || busy || !!snapshot.turn} aria-label="Nueva conversación"><Plus /></Button>
+        <div className="flex items-center gap-1">
+          <Button variant="ghost" size="icon-sm" onClick={onNew} disabled={!chatEnabled || busy || !!snapshot.turn} aria-label="Nueva conversación"><Plus /></Button>
+          {!!snapshot.conversations.length && <ActionMenu label="Acciones del historial" icon={Ellipsis} iconOnly align="end" actions={[{
+            label: "Eliminar todos los chats", disabled: busy || snapshot.busy || snapshot.live_active, confirm: {
+              description: "Se eliminará el historial local de las conversaciones de la lista, incluidas las de Telegram. El historial del proveedor se administra por separado.",
+              run: async () => {
+                if (!await onAction({ action: "delete_all_chats", confirmed: true })) return false
+                setDrafts({})
+                setAwaiting(null)
+                setLatest(null)
+                setOlder(null)
+                return true
+              },
+            },
+          }]} />}
+        </div>
       </div>
-      {!!snapshot.conversations.length && <div className="border-b p-3">
-        <ConfirmAction label="Eliminar todos los chats" disabled={busy || snapshot.busy || snapshot.live_active}
-          description="Se eliminará el historial local de las conversaciones de la lista, incluidas las de Telegram. El historial del proveedor se administra por separado."
-          onConfirm={async () => {
-            if (!await onAction({ action: "delete_all_chats", confirmed: true })) return false
-            setDrafts({})
-            setAwaiting(null)
-            setLatest(null)
-            setOlder(null)
-            return true
-          }} />
-      </div>}
       <div className="relative border-b p-3">
         <Search size={14} className="subtle absolute top-5 left-5.5" />
         <Input aria-label="Filtrar conversaciones" className="h-8 pl-8 text-xs" placeholder="Filtrar chats…" value={filter} onChange={event => setFilter(event.target.value)} />
       </div>
       <div className="max-h-[55vh] overflow-y-auto p-1.5">
         {!filtered.length && <p className="subtle px-3 py-4 text-xs">{filter ? "Sin coincidencias" : "El historial está vacío."}</p>}
-        {filtered.map(chat => <Button key={chat.id} variant={selected === chat.id ? "secondary" : "ghost"} aria-pressed={selected === chat.id}
-          onClick={() => onSelect(chat.id)} disabled={busy || reading} className="h-auto min-h-10 w-full justify-start gap-2 px-2.5 text-left">
-          <MessageSquareText className="subtle" />
-          <span className="min-w-0 flex-1"><span className="block truncate">{chat.title || "Conversación"}</span>
-            <span className="mono-data subtle block">{date(chat.updated_at, snapshot.timezone)}</span></span>
-          {chat.id === snapshot.active_id && <span className="size-1.5 shrink-0 rounded-full bg-[#518363]" title="Activa" />}
-          <ChevronRight className="subtle" />
-        </Button>)}
+        {filtered.map(chat => <RowActions key={chat.id} label={chat.title || "Conversación"} actions={conversationActions(chat)}
+          onOpen={busy || reading ? undefined : () => onSelect(chat.id)}>{control =>
+          <div className="flex items-center gap-1">
+            <Button variant={selected === chat.id ? "secondary" : "ghost"} aria-pressed={selected === chat.id}
+              onClick={() => onSelect(chat.id)} disabled={busy || reading} className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-2 px-2.5 text-left">
+              <MessageSquareText className="subtle" />
+              <span className="min-w-0 flex-1"><span className="block truncate">{chat.title || "Conversación"}</span>
+                <span className="mono-data subtle block">{date(chat.updated_at, snapshot.timezone)}</span></span>
+              {chat.id === snapshot.active_id && <span className="size-1.5 shrink-0 rounded-full bg-[#518363]" title="Activa" />}
+            </Button>
+            {control}
+          </div>
+        }</RowActions>)}
       </div>
     </Card>
 
@@ -182,12 +188,6 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew }: {
             }}>
             {snapshot.live_active ? "Finalizar modo en vivo" : "Iniciar modo en vivo"}
           </Button>}
-          {conversation && <>
-            <Button size="sm" variant="outline" disabled={busy} onClick={() => setRename({ id: conversation.id, title: conversation.title })}>Renombrar</Button>
-            <ConfirmAction key={conversation.id} label="Eliminar chat" disabled={busy || snapshot.busy || snapshot.live_active}
-              description={`Se eliminará el historial local de «${conversation.title}».`}
-              onConfirm={async () => !!await onAction({ action: "delete_chat", id: conversation.id })} />
-          </>}
           {selected && <Status label={active ? "Activa" : "Historial"} tone={active ? "good" : "neutral"} />}
         </div>
       </div>
@@ -196,7 +196,7 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew }: {
         stayAtBottom.current = area.scrollHeight - area.scrollTop - area.clientHeight < 80
       }}>
         {readerError && <Alert variant="destructive" className="mb-3">
-          <AlertDescription>{readerError}<Button variant="outline" size="sm" onClick={() => setHistoryAttempt(n => n + 1)}>Recargar historial</Button></AlertDescription>
+          <AlertDescription>{readerError}<Button variant="outline" size="sm" onClick={() => setHistoryAttempt(n => n + 1)}><RefreshCw /> Recargar historial</Button></AlertDescription>
         </Alert>}
         {cursor && <div className="mb-4 flex justify-center">
           <Button variant="outline" size="sm" disabled={reading} onClick={() => void loadOlder(cursor)}><ArrowUp /> {reading ? "Cargando…" : "Mensajes anteriores"}</Button>
@@ -213,11 +213,11 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew }: {
       <div className="border-t bg-[#fafafa] p-3">
         {snapshot.active_chat_deleted ? <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="subtle text-xs">Inicia un chat para abrir una sesión nueva.</span>
-          <Button variant="outline" size="sm" disabled={busy || !chatEnabled || snapshot.busy} onClick={onNew}>Nueva conversación</Button>
+          <Button variant="outline" size="sm" disabled={busy || !chatEnabled || snapshot.busy} onClick={onNew}><Plus /> Nueva conversación</Button>
         </div> : snapshot.live_active ? <p className="subtle text-xs">La sesión en vivo usa el audio de este equipo. Finalízala para volver al chat escrito.</p> : !active ? <div className="subtle flex items-center justify-between gap-2 text-xs">
           <span>Estás viendo el historial de una conversación anterior.</span>
           {snapshot.active_id && <Button variant="outline" size="sm" disabled={busy} onClick={() => onSelect(snapshot.active_id!)}>Volver al chat activo</Button>}
-          {!snapshot.active_id && <Button variant="outline" size="sm" disabled={!chatEnabled || busy} onClick={onNew}>Nueva conversación</Button>}
+          {!snapshot.active_id && <Button variant="outline" size="sm" disabled={!chatEnabled || busy} onClick={onNew}><Plus /> Nueva conversación</Button>}
         </div> : !chatEnabled ? <p className="subtle text-xs">El servicio de conversación está desactivado.</p> : <form className="grid gap-2" onSubmit={event => { event.preventDefault(); void submit() }}>
           {draft.quote && <div className="subtle flex items-center gap-2 rounded border bg-white px-2 py-1 text-xs">
             <Reply size={14} /><span className="min-w-0 flex-1 truncate">{draft.quote.text}</span>
@@ -252,19 +252,7 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew }: {
         </DialogFooter>
       </DialogContent>
     </Dialog>
-    <Dialog open={!!rename} onOpenChange={open => { if (!open && !busy) setRename(null) }}>
-      {rename && <DialogContent>
-        <DialogHeader><DialogTitle>Renombrar chat</DialogTitle><DialogDescription>Cambia el nombre en el historial local.</DialogDescription></DialogHeader>
-        <form className="grid gap-3" onSubmit={async event => {
-          event.preventDefault()
-          if (await onAction({ action: "rename_chat", id: rename.id, title: rename.title })) setRename(null)
-        }}>
-          <Label htmlFor="chat-title">Nombre</Label>
-          <Input id="chat-title" value={rename.title} maxLength={200} required onChange={event => setRename({ ...rename, title: event.target.value })} />
-          <DialogFooter><Button disabled={busy || !rename.title.trim()}>Guardar</Button></DialogFooter>
-        </form>
-      </DialogContent>}
-    </Dialog>
+
   </div>
 }
 
@@ -275,17 +263,20 @@ function SafeMarkdown({ text }: { text: string }) {
 function MessageRow({ message, snapshot, onQuote }: { message: Message; snapshot: Snapshot; onQuote?: () => void }) {
   const user = message.speaker === "user"
   const label = user ? "Tú" : message.speaker === "system" ? "Sistema" : snapshot.assistant || "Gennie"
-  return <div className={`grid gap-1.5 ${user ? "justify-items-end" : "justify-items-start"}`}>
-    {message.starts_session && <div className="subtle mb-1 w-full border-b pb-2 text-center text-xs">Inicio de sesión</div>}
-    <div className="flex items-center gap-2 text-xs"><span className="font-medium">{label}</span><span className="mono-data subtle">{date(message.created_at, snapshot.timezone)}</span>
-      {onQuote && <Button variant="ghost" size="icon-xs" aria-label="Citar mensaje" onClick={onQuote}><Reply /></Button>}</div>
-    <div className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "bg-[#eff5ff]" : "bg-[#fafafa]"}`}>
-      {message.quote && <blockquote className="line-clamp-3">{message.quote.text}</blockquote>}
-      {user ? <p className="whitespace-pre-wrap">{message.text}</p> : <SafeMarkdown text={message.text} />}
-      {message.interruption && <div className="mt-2"><Status label={message.interruption === "cancelled" ? "Detenida" : "Interrumpida"} tone={message.interruption === "failed" ? "error" : "neutral"} /></div>}
-      {!!message.tools.length && <div className="mt-2 flex flex-wrap gap-1">{message.tools.map(tool =>
-        <Status key={tool.id} label={tool.name} tone={tool.outcome === "completed" ? "good" : tool.outcome === "failed" ? "error" : "neutral"} />,
-      )}</div>}
+  return <RowActions label="Mensaje" direct={{ icon: <Reply /> }}
+    actions={onQuote ? [{ label: "Citar mensaje", run: onQuote }] : []}>{control =>
+    <div className={`grid gap-1.5 ${user ? "justify-items-end" : "justify-items-start"}`}>
+      {message.starts_session && <div className="subtle mb-1 w-full border-b pb-2 text-center text-xs">Inicio de sesión</div>}
+      <div className="flex items-center gap-2 text-xs"><span className="font-medium">{label}</span><span className="mono-data subtle">{date(message.created_at, snapshot.timezone)}</span>
+        {control}</div>
+      <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "bg-[#eff5ff]" : "bg-[#fafafa]"}`}>
+        {message.quote && <blockquote className="line-clamp-3">{message.quote.text}</blockquote>}
+        {user ? <p className="whitespace-pre-wrap">{message.text}</p> : <SafeMarkdown text={message.text} />}
+        {message.interruption && <div className="mt-2"><Status label={message.interruption === "cancelled" ? "Detenida" : "Interrumpida"} tone={message.interruption === "failed" ? "error" : "neutral"} /></div>}
+        {!!message.tools.length && <div className="mt-2 flex flex-wrap gap-1">{message.tools.map(tool =>
+          <Status key={tool.id} label={tool.name} tone={tool.outcome === "completed" ? "good" : tool.outcome === "failed" ? "error" : "neutral"} />,
+        )}</div>}
+      </div>
     </div>
-  </div>
+  }</RowActions>
 }

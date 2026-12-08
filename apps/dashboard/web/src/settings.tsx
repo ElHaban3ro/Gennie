@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { AudioLines, Check, Cpu, Mic, Radio, Settings2, ShieldX, UserRound } from "lucide-react"
+import { AudioLines, Check, Cpu, Download, Mic, Pencil, Radio, Save, Settings2, ShieldX, Unplug, UserRound } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { CheckboxField } from "@/components/ui/checkbox"
@@ -8,6 +8,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
 import { request, type DashboardAction, type EmployeeCatalogue, type GeneralSettings, type Snapshot, type TelegramAccount } from "./bridge"
+import { RowActions, type RowAction } from "./row-actions"
 import { DictationForm, VoiceForm } from "./audio-settings"
 import { Empty, Services, Status, type Tone } from "./overview"
 
@@ -66,7 +67,7 @@ export function Settings({ snapshot, busy, onAction }: {
       <TabsContent value="integrations" className={panelClass}>
         <Services snapshot={snapshot} showConversationModel={false} onConnect={() => void onAction({ action: "connect" })} busy={busy} />
         {snapshot.general && <Card className="surface">
-          <div className="surface-header"><h2 className="section-title"><Settings2 size={15} className="subtle" /> Integraciones</h2><Button size="sm" variant="outline" disabled={busy} onClick={() => setGeneral(snapshot.general)}>Editar integraciones</Button></div>
+          <div className="surface-header"><h2 className="section-title"><Settings2 size={15} className="subtle" /> Integraciones</h2><Button size="sm" variant="outline" disabled={busy} onClick={() => setGeneral(snapshot.general)}><Pencil /> Editar integraciones</Button></div>
           <dl className="divide-y">{Object.entries(snapshot.general.integrations).map(([key, enabled]) =>
             <div key={key} className="flex min-h-9 items-center justify-between gap-2 px-4">
               <dt className="text-xs">{integrationLabels[key] || key}</dt>
@@ -89,23 +90,25 @@ export function Settings({ snapshot, busy, onAction }: {
             description={bot ? "Los usuarios aparecen aquí al escribir /start al bot." : snapshot.telegram.status || "Canal sin configurar."} />
             : <div className="divide-y">{snapshot.telegram.accounts.map(account => {
               const [label, tone] = accessLabels[account.access]
-              return <div key={account.id} className="flex flex-wrap items-center gap-2 px-4 py-2.5">
-                <div className="min-w-0 flex-1"><p className="truncate font-medium">{account.name || account.id}</p>
-                  {account.username && <p className="subtle truncate text-xs">@{account.username}</p>}</div>
-                <Status label={label} tone={tone} />
-                {bot && account.access === "approved" && <Select className="w-full sm:w-48"
-                  aria-label={`Perfil de Telegram de ${account.name || account.id}`} disabled={busy} value={account.profile ?? ""}
-                  options={[
-                    { value: "", label: "Perfil predeterminado" },
-                    ...profiles.filter(profile => (profile.enabled && profile.provider === "codex_chatgpt") || profile.id === account.profile)
-                      .map(profile => ({ value: profile.id, label: profile.name })),
-                  ]}
-                  onValueChange={profile => void onAction({ action: "set_telegram_profile", bot, user: account.id, profile: profile || null })} />}
-                {account.access !== "approved" && <Button variant="outline" size="sm" disabled={!bot || busy}
-                  onClick={() => setDecision({ account, access: "approved" })}><Check /> Aprobar</Button>}
-                {account.access !== "blocked" && <Button variant="outline" size="sm" disabled={!bot || busy}
-                  onClick={() => setDecision({ account, access: "blocked" })}><ShieldX /> Bloquear</Button>}
-              </div>
+              const actions: RowAction[] = []
+              if (account.access !== "approved") actions.push({ label: "Aprobar", icon: Check, disabled: !bot || busy, run: () => setDecision({ account, access: "approved" }) })
+              if (account.access !== "blocked") actions.push({ label: "Bloquear", icon: ShieldX, disabled: !bot || busy, run: () => setDecision({ account, access: "blocked" }) })
+              return <RowActions key={account.id} label={account.name || account.id} actions={actions} direct>{control =>
+                <div className="flex flex-wrap items-center gap-2 px-4 py-2.5">
+                  <div className="min-w-0 flex-1"><p className="truncate font-medium">{account.name || account.id}</p>
+                    {account.username && <p className="subtle truncate text-xs">@{account.username}</p>}</div>
+                  <Status label={label} tone={tone} />
+                  {bot && account.access === "approved" && <div onContextMenu={event => event.stopPropagation()} className="w-full sm:w-48"><Select className="w-full"
+                    aria-label={`Perfil de Telegram de ${account.name || account.id}`} disabled={busy} value={account.profile ?? ""}
+                    options={[
+                      { value: "", label: "Perfil predeterminado" },
+                      ...profiles.filter(profile => (profile.enabled && profile.provider === "codex_chatgpt") || profile.id === account.profile)
+                        .map(profile => ({ value: profile.id, label: profile.name })),
+                    ]}
+                    onValueChange={profile => void onAction({ action: "set_telegram_profile", bot, user: account.id, profile: profile || null })} /></div>}
+                  {control}
+                </div>
+              }</RowActions>
             })}</div>}
         </Card>
       </TabsContent>
@@ -115,13 +118,17 @@ export function Settings({ snapshot, busy, onAction }: {
           <div className="grid gap-2 p-4">
             {snapshot.models.map(model => {
               const kind = model.kind === "dictation" ? "dictation" : "voice"
+              const label = kind === "dictation" ? "Nemotron" : "Kokoro"
               const loaded = model.state === "ready"
               const available = !["disabled", "unavailable", "loading", "downloading"].includes(model.state)
-              return <div key={kind} className="flex flex-wrap items-center justify-between gap-2">
-                <span>{kind === "dictation" ? "Nemotron" : "Kokoro"}</span>
-                <Button size="sm" variant="outline" disabled={busy || !available || snapshot.live_active}
-                  onClick={() => void onAction({ action: "set_model", model: kind, loaded: !loaded })}>{loaded ? "Liberar modelo" : "Cargar modelo"}</Button>
-              </div>
+              return <RowActions key={kind} label={label} direct actions={[{
+                label: loaded ? "Liberar modelo" : "Cargar modelo", icon: loaded ? Unplug : Download, disabled: busy || !available || snapshot.live_active,
+                run: () => void onAction({ action: "set_model", model: kind, loaded: !loaded }),
+              }]}>{control =>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>{label}</span>{control}
+                </div>
+              }</RowActions>
             })}
             <CheckboxField label="Reducir movimiento" checked={snapshot.reduced_motion} disabled={busy}
               onCheckedChange={enabled => void onAction({ action: "save_motion", enabled })} />
@@ -146,7 +153,7 @@ export function Settings({ snapshot, busy, onAction }: {
               label={integrationLabels[key] || key} checked={checked} disabled={busy}
               onCheckedChange={enabled => setGeneral({ ...general, integrations: { ...general.integrations, [key]: enabled } })} />)}
           </fieldset>
-          <DialogFooter><Button disabled={busy}>Guardar integraciones</Button></DialogFooter>
+          <DialogFooter><Button disabled={busy}><Save /> Guardar integraciones</Button></DialogFooter>
         </form>
       </DialogContent>}
     </Dialog>
@@ -158,7 +165,7 @@ export function Settings({ snapshot, busy, onAction }: {
           <Button variant="outline" size="sm" disabled={busy} onClick={() => setDecision(null)}>Cancelar</Button>
           <Button size="sm" disabled={!bot || busy} onClick={async () => {
             if (bot && await onAction({ action: "set_telegram_access", user: decision.account.id, access: decision.access, bot })) setDecision(null)
-          }}>{decision.access === "approved" ? "Aprobar" : "Bloquear"}</Button>
+          }}>{decision.access === "approved" ? <Check /> : <ShieldX />}{decision.access === "approved" ? "Aprobar" : "Bloquear"}</Button>
         </DialogFooter>
         {snapshot.error && <p role="alert" className="text-destructive">{snapshot.error}</p>}
       </DialogContent>}

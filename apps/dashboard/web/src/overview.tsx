@@ -1,9 +1,10 @@
 import Markdown from "react-markdown"
 import {
-  Activity, ArrowDownRight, ArrowRight, ArrowUpRight, AudioLines, CalendarClock, ChevronRight,
-  ClipboardList, Clock3, Globe2, Inbox, MessageSquareText, Mic, Radio, SquareTerminal,
+  Activity, ArrowRight, ArrowUpRight, AudioLines, CalendarClock,
+  ClipboardList, Clock3, Inbox, MessageSquareText, Mic, Radio, SquareTerminal,
   type LucideIcon,
 } from "lucide-react"
+import { RowActions, type RowAction } from "./row-actions"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -52,35 +53,36 @@ export function Empty({ icon: Icon = Inbox, title, description, action }: {
   </div>
 }
 
-export function AssignmentTable({ items, zone, onOpen, empty }: {
-  items: Assignment[]; zone: string; onOpen: (item: Assignment) => void; empty: React.ReactNode
+export function AssignmentTable({ items, zone, onOpen, actionsFor, empty }: {
+  items: Assignment[]; zone: string; onOpen: (item: Assignment) => void; actionsFor: (item: Assignment) => RowAction[]; empty: React.ReactNode
 }) {
   return <Table className="min-w-115 table-fixed">
-    <colgroup><col /><col className="w-27" /><col className="w-39" /><col className="w-10" /></colgroup>
+    <colgroup><col /><col className="w-27" /><col className="w-39" /><col className="w-12" /></colgroup>
     <TableHeader className="bg-[#fafafa]">
       <TableRow className="hover:bg-transparent">
         <TableHead className="h-9 min-w-40 pl-4 text-xs text-muted-foreground">Encargo</TableHead>
         <TableHead className="h-9 text-xs text-muted-foreground">Estado</TableHead>
         <TableHead className="h-9 text-xs text-muted-foreground">Próxima ejecución</TableHead>
-        <TableHead className="w-8"><span className="sr-only">Detalles</span></TableHead>
+        <TableHead className="w-8"><span className="sr-only">Acciones</span></TableHead>
       </TableRow>
     </TableHeader>
     <TableBody>
       {!items.length && <TableRow className="hover:bg-transparent"><TableCell colSpan={4} className="p-0">{empty}</TableCell></TableRow>}
       {items.map(item => {
         const [label, tone] = assignmentStates[item.status ?? ""] ?? ["Sin estado", "neutral"]
-        return <TableRow key={item.id}>
-          <TableCell className="max-w-0 py-1.5 pl-2">
-            <Button variant="ghost" size="sm" className="h-auto min-h-9 max-w-full justify-start gap-3 px-2 py-1" onClick={() => onOpen(item)} title={item.title || undefined}>
-              <AssignmentIcon item={item} /><span className="truncate">{item.title || "Encargo sin título"}</span>
-            </Button>
-          </TableCell>
-          <TableCell><Status label={label} tone={tone} /></TableCell>
-          <TableCell className="mono-data subtle">{item.next ? date(item.next, zone) : "—"}</TableCell>
-          <TableCell className="pr-3">
-            <Button variant="ghost" size="icon-xs" aria-label={`Ver ${item.title || "encargo"}`} onClick={() => onOpen(item)}><ChevronRight /></Button>
-          </TableCell>
-        </TableRow>
+        const open = () => onOpen(item)
+        return <RowActions key={item.id} label={item.title || "Encargo"} actions={actionsFor(item)} onOpen={open}>{control =>
+          <TableRow>
+            <TableCell className="max-w-0 py-1.5 pl-2">
+              <Button variant="ghost" size="sm" className="h-auto min-h-9 w-full justify-start gap-3 px-2 py-1 hover:bg-transparent" onClick={open} title={item.title || undefined}>
+                <AssignmentIcon item={item} /><span className="truncate">{item.title || "Encargo sin título"}</span>
+              </Button>
+            </TableCell>
+            <TableCell><Status label={label} tone={tone} /></TableCell>
+            <TableCell className="mono-data subtle">{item.next ? date(item.next, zone) : "—"}</TableCell>
+            <TableCell className="text-right">{control}</TableCell>
+          </TableRow>
+        }</RowActions>
       })}
     </TableBody>
   </Table>
@@ -168,8 +170,8 @@ export function Services({ snapshot, onConnect, onSettings, showConversationMode
   </Card>
 }
 
-export function RecentChats({ conversations, zone, onOpen, onAll, onNew, busy }: {
-  conversations: Conversation[]; zone: string; onOpen: (id: string) => void; onAll: () => void; onNew: () => void; busy: boolean
+export function RecentChats({ conversations, zone, onOpen, onAll, onNew, actionsFor, busy }: {
+  conversations: Conversation[]; zone: string; onOpen: (id: string) => void; onAll: () => void; onNew: () => void; actionsFor: (chat: Conversation) => RowAction[]; busy: boolean
 }) {
   return <Card className="surface">
     <div className="surface-header"><h2 className="section-title"><MessageSquareText size={15} className="subtle" /> Conversaciones recientes</h2>
@@ -179,33 +181,37 @@ export function RecentChats({ conversations, zone, onOpen, onAll, onNew, busy }:
       ? <Empty icon={MessageSquareText} title="Aún no hay conversaciones" description="Abre un chat para empezar a trabajar con Gennie."
           action={<Button variant="outline" size="sm" disabled={busy} onClick={onNew}>Abrir chat <ArrowRight /></Button>} />
       : <div className="divide-y">{conversations.slice(0, 4).map(chat =>
-        <Button key={chat.id} variant="ghost" disabled={busy} onClick={() => onOpen(chat.id)} className="h-auto min-h-13 w-full justify-start gap-3 rounded-none px-4 py-2 text-left">
-          <MessageSquareText className="subtle" />
-          <span className="min-w-0 flex-1"><span className="block truncate">{chat.title || "Conversación"}</span>
-            {chat.last_message && <span className="subtle block truncate text-xs font-normal">
-              <Markdown skipHtml unwrapDisallowed allowedElements={["p", "strong", "em", "code"]}
-                components={{ p: ({ children }) => <span>{children}</span> }}>
-                {chat.last_message.trim().split(/\r?\n/, 1)[0]}
-              </Markdown>
-            </span>}</span>
-          <span className="mono-data subtle">{date(chat.updated_at, zone)}</span><ChevronRight className="subtle" />
-        </Button>
+        <RowActions key={chat.id} label={chat.title || "Conversación"} actions={actionsFor(chat)} onOpen={busy ? undefined : () => onOpen(chat.id)}>{control =>
+          <div className="flex items-center gap-1 pr-2">
+            <Button variant="ghost" disabled={busy} onClick={() => onOpen(chat.id)} className="h-auto min-h-13 min-w-0 flex-1 justify-start gap-3 rounded-none px-4 py-2 text-left">
+              <MessageSquareText className="subtle" />
+              <span className="min-w-0 flex-1"><span className="block truncate">{chat.title || "Conversación"}</span>
+                {chat.last_message && <span className="subtle block truncate text-xs font-normal">
+                  <Markdown skipHtml unwrapDisallowed allowedElements={["p", "strong", "em", "code"]}
+                    components={{ p: ({ children }) => <span>{children}</span> }}>
+                    {chat.last_message.trim().split(/\r?\n/, 1)[0]}
+                  </Markdown>
+                </span>}</span>
+              <span className="mono-data subtle">{date(chat.updated_at, zone)}</span>
+            </Button>
+            {control}
+          </div>
+        }</RowActions>
       )}</div>}
   </Card>
 }
 
-export function Overview({ snapshot, onOpenAssignment, onOpenChat, onAssignments, onChats, onSettings, onNew, onConnect, onBrowser, busy }: {
-  snapshot: Snapshot; onOpenAssignment: (item: Assignment) => void; onOpenChat: (id: string) => void
+export function Overview({ snapshot, assignmentActions, conversationActions, onOpenAssignment, onOpenChat, onAssignments, onChats, onSettings, onNew, onConnect, busy }: {
+  snapshot: Snapshot; assignmentActions: (item: Assignment) => RowAction[]; conversationActions: (chat: Conversation) => RowAction[]
+  onOpenAssignment: (item: Assignment) => void; onOpenChat: (id: string) => void
   onAssignments: () => void; onChats: () => void; onSettings: () => void; onNew: () => void
-  onConnect: () => void; onBrowser: () => void; busy: boolean
+  onConnect: () => void; busy: boolean
 }) {
   const active = snapshot.assignments.filter(item => item.status === "active")
   const scheduled = [...snapshot.assignments].filter(item => item.next).sort((a, b) => (a.next ?? "").localeCompare(b.next ?? ""))
   const upcoming = scheduled[0]
   const priority = [...snapshot.assignments].sort((a, b) =>
     Number(b.status === "active") - Number(a.status === "active") || b.updated_at.localeCompare(a.updated_at))
-  const browserEnabled = snapshot.browser_available
-
   return <div className="grid gap-5">
     <Card className="surface grid grid-cols-3 divide-x" aria-label="Resumen del espacio">
       {[
@@ -224,25 +230,29 @@ export function Overview({ snapshot, onOpenAssignment, onOpenChat, onAssignments
           <div className="surface-header"><h2 className="section-title"><ClipboardList size={15} className="subtle" /> Encargos</h2>
             <Button variant="ghost" size="sm" className="subtle" onClick={onAssignments}>Ver todos <ArrowRight /></Button>
           </div>
-          <AssignmentTable items={priority.slice(0, 5)} zone={snapshot.timezone} onOpen={onOpenAssignment}
+          <AssignmentTable actionsFor={assignmentActions} items={priority.slice(0, 5)} zone={snapshot.timezone} onOpen={onOpenAssignment}
             empty={<Empty icon={Inbox} title={snapshot.assignments_enabled ? "Aún no hay encargos" : "Encargos desactivados"}
               description={snapshot.assignments_enabled ? "Puedes convertir una petición del chat en un encargo para seguirlo aquí." : "Consulta el estado del módulo en Ajustes."}
               action={<Button variant="outline" size="sm" onClick={snapshot.assignments_enabled ? onChats : onSettings}>{snapshot.assignments_enabled ? "Ir a Chats" : "Ir a Ajustes"} <ArrowRight /></Button>} />} />
         </Card>
-        <RecentChats conversations={snapshot.conversations} zone={snapshot.timezone} onOpen={onOpenChat} onAll={onChats} onNew={onNew} busy={busy} />
+        <RecentChats actionsFor={conversationActions} conversations={snapshot.conversations} zone={snapshot.timezone} onOpen={onOpenChat} onAll={onChats} onNew={onNew} busy={busy} />
       </div>
       <div className="grid min-w-0 gap-5">
         <Services snapshot={snapshot} onConnect={onConnect} onSettings={onSettings} busy={busy} />
         <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><Clock3 size={15} className="subtle" /> Agenda</h2></div>
           {scheduled.length ? <div className="divide-y">{scheduled.slice(0, 3).map(item =>
-            <Button key={item.id} variant="ghost" className="h-auto w-full justify-start gap-3 rounded-none px-4 py-2.5 text-left" onClick={() => onOpenAssignment(item)}>
-              <AssignmentIcon item={item} /><span className="min-w-0 flex-1"><span className="block truncate">{item.title || "Encargo"}</span>
-                <span className="mono-data subtle block">{item.next && date(item.next, snapshot.timezone)}</span></span><ArrowDownRight className="subtle" />
-            </Button>)}</div>
+            <RowActions key={item.id} label={item.title || "Encargo"} actions={assignmentActions(item)} onOpen={() => onOpenAssignment(item)}>{control =>
+              <div className="flex items-center gap-1 pr-2">
+                <Button variant="ghost" className="h-auto min-w-0 flex-1 justify-start gap-3 rounded-none px-4 py-2.5 text-left" onClick={() => onOpenAssignment(item)}>
+                  <AssignmentIcon item={item} /><span className="min-w-0 flex-1"><span className="block truncate">{item.title || "Encargo"}</span>
+                    <span className="mono-data subtle block">{item.next && date(item.next, snapshot.timezone)}</span></span>
+                </Button>
+                {control}
+              </div>
+            }</RowActions>)}</div>
             : <div className="subtle flex items-center gap-2.5 px-4 py-4 text-xs"><CalendarClock size={15} /> No hay ejecuciones programadas.</div>}
         </Card>
-        {browserEnabled && <Button variant="outline" size="sm" className="justify-start bg-white" disabled={busy} onClick={onBrowser}><Globe2 /> Abrir Gennie Web <ArrowUpRight className="ml-auto" /></Button>}
       </div>
     </div>
   </div>

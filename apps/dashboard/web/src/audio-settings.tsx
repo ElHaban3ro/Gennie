@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react"
+import { Keyboard, Save, Volume2 } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { CheckboxField } from "@/components/ui/checkbox"
@@ -76,9 +77,9 @@ export function VoiceForm({ settings, snapshot, busy, onAction }: {
       {snapshot.voice_save.error && <p role="alert" className="text-destructive sm:col-span-2">{snapshot.voice_save.error}</p>}
       {snapshot.voice_save.revision > 0 && !pending && !snapshot.voice_save.error && <p className="subtle text-xs sm:col-span-2">Último guardado confirmado.</p>}
       <div className="flex flex-wrap gap-2 sm:col-span-2">
-        <Button size="sm" disabled={busy || pending}>{pending ? "Guardando…" : "Guardar narración"}</Button>
+        <Button size="sm" disabled={busy || pending}><Save /> {pending ? "Guardando…" : "Guardar narración"}</Button>
         <Button type="button" size="sm" variant="outline" disabled={busy || pending || snapshot.live_active}
-          onClick={() => void onAction({ action: "preview_voice", settings: draft })}>Probar voz</Button>
+          onClick={() => void onAction({ action: "preview_voice", settings: draft })}><Volume2 /> Probar voz</Button>
       </div>
     </form>
   </Card>
@@ -126,8 +127,8 @@ export function DictationForm({ settings, snapshot, busy, onAction }: {
       {(snapshot.dictation_save.error || error) && <p role="alert" className="text-destructive sm:col-span-2">{snapshot.dictation_save.error || error}</p>}
       {snapshot.dictation_save.revision > 0 && !pending && !snapshot.dictation_save.error && <p className="subtle text-xs sm:col-span-2">Último guardado confirmado.</p>}
       <div className="flex flex-wrap gap-2 sm:col-span-2">
-        <Button size="sm" disabled={busy || pending}>{pending ? "Guardando…" : "Guardar dictado"}</Button>
-        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void onAction({ action: "authorize_shortcut" })}>Autorizar atajo</Button>
+        <Button size="sm" disabled={busy || pending}><Save /> {pending ? "Guardando…" : "Guardar dictado"}</Button>
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => void onAction({ action: "authorize_shortcut" })}><Keyboard /> Autorizar atajo</Button>
       </div>
     </form>
   </Card>

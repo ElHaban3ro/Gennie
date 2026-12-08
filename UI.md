@@ -10,6 +10,12 @@ Ejecuta `cargo run --locked` y abre el enlace que imprime la terminal. El servid
 - **Plugins** permite administrar recetas publicadas, fuentes MCP y trabajos de construcción. Los plugins web muestran el logo del sitio en el catálogo y en su ficha. **Empleados** permite crear perfiles, editar modelos, esfuerzo, instrucciones y permisos, y retirar perfiles adicionales. El perfil de Gennie reúne también el nombre y la imagen del asistente principal.
 - **Ajustes** está al pie de la barra lateral y se divide en Narración, Dictado, Integraciones, Telegram y Modelos y apariencia. Los cambios generales de integración se aplican al reiniciar.
 
+**Abrir Gennie Web** está en la barra superior cuando el navegador está habilitado. Su tooltip indica en qué equipo se abre la ventana.
+
+En las listas, un clic en la fila abre su ficha cuando está disponible. El botón de **tres puntos** y el **clic derecho** sobre la fila abren el mismo menú de acciones. Acciones únicas como **Citar mensaje** conservan su botón directo y también están disponibles con clic derecho.
+
+Las fichas agrupan las acciones relacionadas en menús con nombre. Guardar, crear y las demás acciones principales siguen visibles. El borrado de todo el historial se encuentra en el menú de **Historial**.
+
 **⌘K** en macOS o **Ctrl+K** abre la búsqueda de secciones, encargos y chats.
 
 ## Integración

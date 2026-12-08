@@ -2,15 +2,15 @@
 
 ## Requisito y alcance
 
-Un navegador dedicado que pueda abrir el usuario desde la cabecera del chat para iniciar sesión y preparar sitios. La ventana visible y la automatización alternan el uso del mismo perfil persistente; no se copia ni automatiza el navegador personal. No se incorporan conectores de IA ni un servidor HTTP/CDP.
+Un navegador dedicado que pueda abrir el usuario desde la barra superior del dashboard para iniciar sesión y preparar sitios. La ventana visible y la automatización alternan el uso del mismo perfil persistente; no se copia ni automatiza el navegador personal. No se incorporan conectores de IA ni un servidor HTTP/CDP.
 
-`apps/browser` posee Controller, proceso Node y contexto Chromium. Bootstrap inyecta el mismo controlador en el runtime, las herramientas MCP y el módulo de lifecycle. El frontend solo llama `open_browser` por FRB. Arrancar el módulo no abre ventanas, instala paquetes ni accede al perfil. El navegador se abre únicamente por acción explícita; repetir apertura trae al frente la pestaña seleccionada. Cerrar manualmente Chromium permite abrirlo de nuevo con el mismo perfil. Dos instancias de Gennie no pueden compartirlo simultáneamente: Chromium conserva su exclusión y el error se presenta sin cambiar a un perfil temporal.
+`apps/browser` posee Controller, proceso Node y contexto Chromium. Bootstrap inyecta el mismo controlador en el runtime, las herramientas MCP y el módulo de lifecycle. El dashboard envía el comando `open_browser` a su servidor local. Arrancar el módulo no abre ventanas, instala paquetes ni accede al perfil. El navegador se abre únicamente por acción explícita; repetir apertura trae al frente la pestaña seleccionada. Cerrar manualmente Chromium permite abrirlo de nuevo con el mismo perfil. Dos instancias de Gennie no pueden compartirlo simultáneamente: Chromium conserva su exclusión y el error se presenta sin cambiar a un perfil temporal.
 
 ## Datos locales
 
 ### Identidad Gennie Web
 
-El nombre visible del navegador en macOS es **Gennie Web** (`com.gennie.web`), con un globo de trazo blanco sobre el mismo fondo oscuro de Gennie. SVG fuente y PNG/ICNS en `apps/browser/assets`; el botón del chat comparte el motivo de globo y usa «Abrir Gennie Web».
+El nombre visible del navegador en macOS es **Gennie Web** (`com.gennie.web`), con un globo de trazo blanco sobre el mismo fondo oscuro de Gennie. SVG fuente y PNG/ICNS en `apps/browser/assets`; el botón del dashboard comparte el motivo de globo y usa «Abrir Gennie Web».
 
 `scripts/brand_browser.py` prepara una copia privada versionada en `runtime-patchright-1.64.2/Gennie Web.app`, partiendo del Chromium instalado por Patchright. Usa clonación APFS cuando está disponible, modifica solo identidad/icono del paquete y nombres localizados, conserva copyright/licencias y firma local ad hoc. No toca el navegador descargado original ni el perfil. La firma se verifica antes de colocar el bundle; una marca de versión/icono permite reutilizarlo. Actualizar un bundle abierto requiere cerrar solo ese navegador. Patchright recibe explícitamente su ejecutable, sin fallback silencioso al navegador original. Los nombres de binarios, framework y textos internos de Chromium permanecen; no es una compilación propia del motor ni una distribución notarizada.
 
@@ -95,7 +95,7 @@ Chromium puede restaurar una ventana pequeña ignorando `--window-size`. Una ext
 
 Ejecutar `./scripts/setup_browser.sh` con Node >=20 instalado. Usa `npm ci --ignore-scripts` e instala Chromium mediante Patchright; no inicia el navegador ni altera el perfil. La instalación es explícita y externa al build: tanto desarrollo como release usan el runtime local del usuario; empaquetar una distribución autónoma de Node/Chromium queda fuera de este cambio.
 
-`node scripts/open_browser.mjs` permite abrir el navegador dedicado sin reiniciar Gennie. Ese proceso termina al cerrar su navegador. Debe cerrarse antes de que otra instancia tome el perfil; no hay control cruzado entre procesos independientes. En la app, usar «Abrir Gennie Web», a la izquierda del menú de tres puntos. Mientras abre, el botón muestra progreso y bloquea pulsaciones repetidas; errores mediante el flujo común del escritorio.
+`node scripts/open_browser.mjs` permite abrir el navegador dedicado sin reiniciar Gennie. Ese proceso termina al cerrar su navegador. Debe cerrarse antes de que otra instancia tome el perfil; no hay control cruzado entre procesos independientes. En el dashboard, el tooltip de «Abrir Gennie Web» indica que la ventana se abre en el equipo donde se ejecuta Gennie. Mientras abre, el botón muestra progreso y bloquea pulsaciones repetidas. El dashboard muestra el error si falla la apertura.
 
 ## Verificación
 

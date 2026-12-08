@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react"
-import { Boxes, Globe2, Network, RefreshCw, Users } from "lucide-react"
+import { Boxes, CheckCircle2, ClipboardCheck, ClipboardList, Eye, Globe2, Hammer, History, EyeOff, Network, Pencil, Play, Plug, PlugZap, Plus, RefreshCw, RotateCcw, Save, Square, Unplug, UserPlus, Users, Wrench } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Select } from "@/components/ui/select"
@@ -11,7 +11,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { type Employee, type EmployeeCatalogue, type McpSource, type PluginCatalogue, request } from "./bridge"
 import { Empty, Status, type Tone } from "./overview"
-import { ConfirmAction } from "./confirm-action"
+import { ActionMenu, RowActions, type RowAction } from "./row-actions"
 import { SourceLogo, webLogo } from "./source-logo"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
@@ -100,48 +100,72 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
         </div>
       </div>
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && <Tabs defaultValue="web" className="gap-0">
-        <div className="border-b p-2"><TabsList><TabsTrigger value="web">Web</TabsTrigger><TabsTrigger value="mcp">Fuentes MCP</TabsTrigger><TabsTrigger value="builds">Construcciones</TabsTrigger></TabsList></div>
+        <div className="border-b p-2"><TabsList className="h-auto max-w-full flex-wrap justify-start"><TabsTrigger value="web"><Globe2 /> Web</TabsTrigger><TabsTrigger value="mcp"><Network /> Fuentes MCP</TabsTrigger><TabsTrigger value="builds"><Hammer /> Construcciones</TabsTrigger></TabsList></div>
         <TabsContent value="web">
           {!webAvailable ? <Empty icon={Globe2} title="Catálogo web no disponible" description="Actualiza el catálogo para comprobar su estado." />
             : !plugins.length ? <Empty icon={Globe2} title="Sin plugins web publicados" description="Puedes pedir a Gennie que prepare uno desde el chat." />
             : <div className="divide-y">{plugins.map(({ manifest, revision }) => {
               const label = manifest.name || manifest.title || manifest.display_name || manifest.id
-              return <div key={manifest.id} className="flex flex-wrap items-center gap-2 px-3 py-1"><Button variant="ghost" className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-3 px-2" onClick={() => setDetail({ label, description: manifest.description || manifest.id, website: manifest.origin ?? "" })}>
-                <SourceLogo source={webLogo(manifest.origin)} name={label} /> <span className="min-w-0 flex-1 truncate text-left">{label}</span><Status label="Publicado" tone="good" />
-              </Button>
-              <Button size="sm" variant="outline" disabled={pending} onClick={() => setPluginTools({
-                id: manifest.id, label, revision, origin: manifest.origin, functions: manifest.functions?.map(item => item.name) ?? [],
-              })}>Funciones</Button>
-              <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
-                try {
-                  const result = await change({ action: "web_attempts", plugin_id: manifest.id, after: null }, false)
-                  setDetail({ label: "Intentos web", description: JSON.stringify(result, null, 2) })
-                } catch { /* El aviso permanece visible. */ }
-              }}>Ver intentos</Button>
-              <Button size="sm" variant="outline" disabled={pending} onClick={() => setEditor({
-                title: "Editar manifiesto", text: JSON.stringify(manifest, null, 2),
-                save: value => ({ action: "save", manifest: { ...(value as Record<string, unknown>), id: manifest.id }, expected_revision: revision }),
-              })}>Editar</Button>
-              <ConfirmAction label="Eliminar plugin" description={`Se retirará «${label}» del catálogo web.`}
-                disabled={pending || !revision} onConfirm={async () => {
-                  await change({ action: "delete", plugin_id: manifest.id, expected_revision: revision })
-                  return true
-                }} />
-              </div>
+              const open = () => setDetail({ label, description: manifest.description || manifest.id, website: manifest.origin ?? "" })
+              const actions: RowAction[] = [
+                { label: "Funciones", icon: Wrench, disabled: pending, run: () => setPluginTools({
+                  id: manifest.id, label, revision, origin: manifest.origin, functions: manifest.functions?.map(item => item.name) ?? [],
+                }) },
+                { label: "Ver intentos", icon: History, disabled: pending, run: async () => {
+                  try {
+                    const result = await change({ action: "web_attempts", plugin_id: manifest.id, after: null }, false)
+                    setDetail({ label: "Intentos web", description: JSON.stringify(result, null, 2) })
+                  } catch { /* El aviso permanece visible. */ }
+                } },
+                { label: "Editar", icon: Pencil, disabled: pending, run: () => setEditor({
+                  title: "Editar manifiesto", text: JSON.stringify(manifest, null, 2),
+                  save: value => ({ action: "save", manifest: { ...(value as Record<string, unknown>), id: manifest.id }, expected_revision: revision }),
+                }) },
+                { label: "Eliminar plugin", disabled: pending || !revision, confirm: {
+                  description: `Se retirará «${label}» del catálogo web.`,
+                  run: async () => {
+                    await change({ action: "delete", plugin_id: manifest.id, expected_revision: revision })
+                    return true
+                  },
+                } },
+              ]
+              return <RowActions key={manifest.id} label={label} actions={actions} onOpen={open}>{control =>
+                <div className="flex items-center gap-2 px-3 py-1">
+                  <Button variant="ghost" className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-3 px-2 hover:bg-transparent" onClick={open}>
+                    <SourceLogo source={webLogo(manifest.origin)} name={label} />
+                    <span className="min-w-0 flex-1 truncate text-left">{label}</span><Status label="Publicado" tone="good" />
+                  </Button>
+                  {control}
+                </div>
+              }</RowActions>
             })}</div>}
         </TabsContent>
         <TabsContent value="mcp">
-          <div className="border-b px-4 py-2"><Button size="sm" variant="outline" onClick={() => editSource(null)}>Añadir fuente MCP</Button></div>
+          <div className="border-b px-4 py-2"><Button size="sm" variant="outline" onClick={() => editSource(null)}><Plus /> Añadir fuente MCP</Button></div>
           {!data.mcp_sources?.length ? <Empty icon={Network} title="Sin fuentes MCP configuradas" />
             : <div className="divide-y">{data.mcp_sources.map(item => {
               const source = item.server ?? item
-              return <div key={source.id} className="flex min-h-12 items-center gap-3 px-4 py-2">
-                <span className="icon-tile"><Network size={16} /></span><span className="min-w-0 flex-1 truncate font-medium">{source.label || source.name || source.id}</span>
-                <Status label={source.enabled === false ? "Desactivada" : "Configurada"} />
-                <Button size="sm" variant="outline" disabled={pending} onClick={() => void openSource(source.id)}>Gestionar</Button>
-                <ConfirmAction label="Eliminar fuente" disabled={pending || !source.revision} description={`Se retirará «${source.label || source.name || source.id}» de las fuentes MCP.`}
-                  onConfirm={async () => { await change({ action: "mcp_delete", server_id: source.id, expected_revision: source.revision }); return true }} />
-              </div>
+              const label = source.label || source.name || source.id
+              const open = () => void openSource(source.id)
+              return <RowActions key={source.id} label={label} onOpen={pending ? undefined : open} actions={[
+                { label: "Gestionar", icon: Wrench, disabled: pending, run: open },
+                { label: "Eliminar fuente", disabled: pending || !source.revision, confirm: {
+                  description: `Se retirará «${label}» de las fuentes MCP.`,
+                  run: async () => {
+                    await change({ action: "mcp_delete", server_id: source.id, expected_revision: source.revision })
+                    return true
+                  },
+                } },
+              ]}>{control =>
+                <div className="flex items-center gap-2 px-3 py-1">
+                  <Button variant="ghost" className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-3 px-2 hover:bg-transparent" disabled={pending} onClick={open}>
+                    <span className="icon-tile"><Network size={16} /></span>
+                    <span className="min-w-0 flex-1 truncate text-left">{label}</span>
+                    <Status label={source.enabled === false ? "Desactivada" : "Configurada"} />
+                  </Button>
+                  {control}
+                </div>
+              }</RowActions>
             })}</div>}
         </TabsContent>
         <TabsContent value="builds">
@@ -151,28 +175,44 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
               save: value => ({ action: "build", trigger_conversation_id: activeChat === null ? null : Number(activeChat),
                 request: { ...(value as Record<string, unknown>), request_key: requestKey } }),
             })
-          }}>Construir plugin web</Button></div>}
+          }}><Hammer /> Construir plugin web</Button></div>}
           {!jobs.length ? <Empty icon={Boxes} title="Sin construcciones visibles" />
-            : <Table><TableHeader><TableRow><TableHead className="pl-4">Plugin</TableHead><TableHead>Estado</TableHead><TableHead>Acciones</TableHead></TableRow></TableHeader>
+            : <Table><TableHeader><TableRow><TableHead className="pl-4">Plugin</TableHead><TableHead>Estado</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
               <TableBody>{jobs.map(job => {
                 const [label, tone] = pluginStatus[job.state] ?? [job.state, "neutral"]
-                return <TableRow key={job.id}><TableCell className="pl-4"><span className="flex items-center gap-2"><SourceLogo source={webLogo(job.origin)} name={job.plugin_id} />{job.plugin_id}</span></TableCell><TableCell><Status label={label} tone={tone} /></TableCell>
-                  <TableCell><div className="flex flex-wrap gap-2">
-                    <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
-                      try {
-                        const result = await change({ action: "get_job", job_id: Number(job.id) }, false)
-                        setDetail({ label: job.plugin_id, description: JSON.stringify(result, null, 2), website: job.origin ?? "" })
-                      } catch { /* El aviso permanece visible. */ }
-                    }}>Ver trabajo</Button>
-                    {(["running", "queued", "waiting_user", "interrupted", "blocked"].includes(job.state)) &&
-                      <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "cancel", job_id: Number(job.id) }).catch(() => {})}>Cancelar trabajo</Button>}
-                    {(["waiting_user", "interrupted", "blocked"].includes(job.state)) &&
-                      <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "resume", job_id: Number(job.id) }).catch(() => {})}>Continuar</Button>}
-                    {job.state === "waiting_user" && <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "connect", job_id: Number(job.id) }, false).catch(() => {})}>Abrir acceso web</Button>}
-                    <Button size="sm" variant="outline" disabled={pending} onClick={() =>
-                      operation("Revisar mensaje del constructor", "review_builder_message", { message_id: 0, resolution: "" }, { job_id: Number(job.id) })}>Revisar mensaje</Button>
-                    {job.state === "cancelled" && <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "hide_cancelled_job", job_id: Number(job.id) }).catch(() => {})}>Ocultar</Button>}
-                  </div></TableCell></TableRow>
+                const job_id = Number(job.id)
+                const open = async () => {
+                  try {
+                    const result = await change({ action: "get_job", job_id }, false)
+                    setDetail({ label: job.plugin_id, description: JSON.stringify(result, null, 2), website: job.origin ?? "" })
+                  } catch { /* El aviso permanece visible. */ }
+                }
+                const actions: RowAction[] = [{ label: "Ver trabajo", icon: Eye, disabled: pending, run: open }]
+                if (["running", "queued", "waiting_user", "interrupted", "blocked"].includes(job.state)) {
+                  actions.push({ label: "Cancelar trabajo", icon: Square, disabled: pending, run: () => void change({ action: "cancel", job_id }).catch(() => {}) })
+                }
+                if (["waiting_user", "interrupted", "blocked"].includes(job.state)) {
+                  actions.push({ label: "Continuar", icon: Play, disabled: pending, run: () => void change({ action: "resume", job_id }).catch(() => {}) })
+                }
+                if (job.state === "waiting_user") {
+                  actions.push({ label: "Abrir acceso web", icon: Globe2, disabled: pending, run: () => void change({ action: "connect", job_id }, false).catch(() => {}) })
+                }
+                actions.push({ label: "Revisar mensaje", icon: ClipboardList, disabled: pending, run: () =>
+                  operation("Revisar mensaje del constructor", "review_builder_message", { message_id: 0, resolution: "" }, { job_id }) })
+                if (job.state === "cancelled") {
+                  actions.push({ label: "Ocultar", icon: EyeOff, disabled: pending, run: () => void change({ action: "hide_cancelled_job", job_id }).catch(() => {}) })
+                }
+                return <RowActions key={job.id} label={job.plugin_id} actions={actions} onOpen={pending ? undefined : open}>{control =>
+                  <TableRow>
+                    <TableCell className="py-1 pl-2">
+                      <Button variant="ghost" className="h-auto min-h-10 justify-start gap-2 px-2 hover:bg-transparent" disabled={pending} onClick={open}>
+                        <SourceLogo source={webLogo(job.origin)} name={job.plugin_id} />{job.plugin_id}
+                      </Button>
+                    </TableCell>
+                    <TableCell><Status label={label} tone={tone} /></TableCell>
+                    <TableCell className="text-right">{control}</TableCell>
+                  </TableRow>
+                }</RowActions>
               })}</TableBody>
             </Table>}
         </TabsContent>
@@ -199,14 +239,20 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
           </div>
         </DialogHeader>
         <div className="flex flex-wrap gap-2">
-          {([["Preparar función", "prepare"], ["Verificar función", "verify"], ["Ejecutar función", "run"]] as const).map(([label, action]) =>
-            <Button key={action} size="sm" variant="outline" onClick={() => operation(label, action,
-              { function_name: pluginTools.functions[0] ?? "", arguments: {} },
-              { plugin_id: pluginTools.id, expected_revision: pluginTools.revision })}>{label}</Button>)}
-          <Button size="sm" variant="outline" onClick={() => operation("Resolver intento web", "web_reconcile",
-            { attempt_id: 0, expected_revision: 0, resolution: "" }, { plugin_id: pluginTools.id })}>Resolver intento</Button>
-          <Button size="sm" variant="outline" onClick={() => operation("Cerrar intento sin confirmación", "web_close_unconfirmed",
-            { attempt_id: 0, expected_revision: 0 }, { plugin_id: pluginTools.id })}>Cerrar intento sin confirmación</Button>
+          <ActionMenu label="Probar función" icon={Wrench} actions={[
+            { label: "Preparar función", icon: ClipboardList, run: () => operation("Preparar función", "prepare",
+              { function_name: pluginTools.functions[0] ?? "", arguments: {} }, { plugin_id: pluginTools.id, expected_revision: pluginTools.revision }) },
+            { label: "Verificar función", icon: CheckCircle2, run: () => operation("Verificar función", "verify",
+              { function_name: pluginTools.functions[0] ?? "", arguments: {} }, { plugin_id: pluginTools.id, expected_revision: pluginTools.revision }) },
+            { label: "Ejecutar función", icon: Play, run: () => operation("Ejecutar función", "run",
+              { function_name: pluginTools.functions[0] ?? "", arguments: {} }, { plugin_id: pluginTools.id, expected_revision: pluginTools.revision }) },
+          ]} />
+          <ActionMenu label="Intentos web" icon={History} actions={[
+            { label: "Resolver intento", icon: ClipboardCheck, run: () => operation("Resolver intento web", "web_reconcile",
+              { attempt_id: 0, expected_revision: 0, resolution: "" }, { plugin_id: pluginTools.id }) },
+            { label: "Cerrar intento sin confirmación", icon: Square, run: () => operation("Cerrar intento sin confirmación", "web_close_unconfirmed",
+              { attempt_id: 0, expected_revision: 0 }, { plugin_id: pluginTools.id }) },
+          ]} />
         </div>
       </DialogContent>}
     </Dialog>
@@ -224,37 +270,45 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
         <Label htmlFor="allowed-tools">Herramientas permitidas (una por línea)</Label>
         <Textarea id="allowed-tools" value={(mcp.allowed_tools ?? []).join("\n")} onChange={event => setMcp({ ...mcp, allowed_tools: event.target.value.split("\n") })} />
         {operationError && <p role="alert" className="text-destructive">{operationError}</p>}
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="outline" disabled={pending} onClick={() => { editSource(mcp); setMcp(null) }}>Editar conexión</Button>
-          <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
-            try {
-              const result = await change({ action: "mcp_attempts", server_id: mcp.id, after: null }, false)
-              setMcp(null)
-              setDetail({ label: "Intentos MCP", description: JSON.stringify(result, null, 2) })
-            } catch { /* El diálogo muestra el error. */ }
-          }}>Ver intentos</Button>
-          <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
-            try { await change({ action: "mcp_connect", server_id: mcp.id, expected_revision: mcp.revision }); await openSource(mcp.id) } catch { /* El diálogo muestra el error. */ }
-          }}>Conectar</Button>
-          <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
-            try { await change({ action: "mcp_disconnect", server_id: mcp.id }); await openSource(mcp.id) } catch { /* El diálogo muestra el error. */ }
-          }}>Desconectar</Button>
-          <Button size="sm" variant="outline" disabled={pending || !mcp.enabled} onClick={() =>
-            operation("Preparar llamada MCP", "mcp_prepare", { tool: mcp.allowed_tools?.[0] ?? "", arguments: {} },
-              { server_id: mcp.id, expected_revision: mcp.revision })}>Preparar llamada</Button>
-          <Button size="sm" variant="outline" disabled={pending || !mcp.enabled} onClick={() =>
-            operation("Ejecutar herramienta MCP", "mcp_run", { tool: mcp.allowed_tools?.[0] ?? "", arguments: {} },
-              { server_id: mcp.id, expected_revision: mcp.revision })}>Ejecutar herramienta</Button>
-          <Button size="sm" variant="outline" disabled={pending} onClick={() =>
-            operation("Resolver intento MCP", "mcp_reconcile", { attempt_id: 0, resolution: "" },
-              { server_id: mcp.id, expected_revision: mcp.revision })}>Resolver intento</Button>
+        <div className="flex flex-wrap items-center gap-2">
+          <ActionMenu label="Conexión" icon={Plug} actions={[
+            { label: "Editar conexión", icon: Pencil, disabled: pending, run: () => { editSource(mcp); setMcp(null) } },
+            { label: "Conectar", icon: PlugZap, disabled: pending, run: async () => {
+              try { await change({ action: "mcp_connect", server_id: mcp.id, expected_revision: mcp.revision }); await openSource(mcp.id) } catch { /* El diálogo muestra el error. */ }
+            } },
+            { label: "Desconectar", icon: Unplug, disabled: pending, run: async () => {
+              try { await change({ action: "mcp_disconnect", server_id: mcp.id }); await openSource(mcp.id) } catch { /* El diálogo muestra el error. */ }
+            } },
+          ]} />
+          <ActionMenu label="Herramientas" icon={Wrench} actions={[
+            { label: "Preparar llamada", icon: ClipboardList, disabled: pending || !mcp.enabled, run: () =>
+              operation("Preparar llamada MCP", "mcp_prepare", { tool: mcp.allowed_tools?.[0] ?? "", arguments: {} },
+                { server_id: mcp.id, expected_revision: mcp.revision }) },
+            { label: "Ejecutar herramienta", icon: Play, disabled: pending || !mcp.enabled, run: () =>
+              operation("Ejecutar herramienta MCP", "mcp_run", { tool: mcp.allowed_tools?.[0] ?? "", arguments: {} },
+                { server_id: mcp.id, expected_revision: mcp.revision }) },
+          ]} />
+          <ActionMenu label="Intentos" icon={History} actions={[
+            { label: "Ver intentos", icon: Eye, disabled: pending, run: async () => {
+              try {
+                const result = await change({ action: "mcp_attempts", server_id: mcp.id, after: null }, false)
+                setMcp(null)
+                setDetail({ label: "Intentos MCP", description: JSON.stringify(result, null, 2) })
+              } catch { /* El diálogo muestra el error. */ }
+            } },
+            { label: "Resolver intento", icon: ClipboardCheck, disabled: pending, run: () =>
+              operation("Resolver intento MCP", "mcp_reconcile", { attempt_id: 0, resolution: "" },
+                { server_id: mcp.id, expected_revision: mcp.revision }) },
+          ]} />
+        </div>
+        <div className="flex justify-end">
           <Button size="sm" disabled={pending} onClick={async () => {
             try {
               await change({ action: "mcp_permissions", server_id: mcp.id, expected_revision: mcp.revision,
                 allowed_tools: (mcp.allowed_tools ?? []).map(name => name.trim()).filter(Boolean), enabled: !!mcp.enabled })
               setMcp(null)
             } catch { /* El diálogo muestra el error. */ }
-          }}>Guardar permisos</Button>
+          }}><Save /> Guardar permisos</Button>
         </div>
       </DialogContent>}
     </Dialog>
@@ -274,7 +328,9 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
           <Label htmlFor="plugin-config">Configuración JSON</Label>
           <Textarea id="plugin-config" rows={14} className="font-mono" value={editor.text} onChange={event => setEditor({ ...editor, text: event.target.value })} />
           {operationError && <p role="alert" className="text-destructive">{operationError}</p>}
-          <Button size="sm" disabled={pending}>{editor.showResult ? editor.title : "Guardar"}</Button>
+          <div className="flex justify-end">
+            <Button size="sm" disabled={pending}>{editor.showResult ? <Play /> : <Save />}{editor.showResult ? editor.title : "Guardar"}</Button>
+          </div>
         </form>
       </DialogContent>}
     </Dialog>
@@ -345,32 +401,40 @@ export function Employees({ avatarRevision }: { avatarRevision: string | null })
     <Card className="surface">
       <div className="surface-header"><h2 className="section-title"><Users size={15} className="subtle" /> Perfiles</h2>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => edit()}>Crear empleado</Button>
+          <Button variant="outline" size="sm" onClick={() => edit()}><UserPlus /> Crear empleado</Button>
           <Button variant="ghost" size="icon-sm" disabled={loading} onClick={reload} aria-label="Actualizar empleados"><RefreshCw /></Button>
         </div>
       </div>
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && (!data.profiles?.length
         ? <Empty icon={Users} title="Sin perfiles disponibles" />
         : <Table>
-          <TableHeader className="bg-[#fafafa]"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead>Acciones</TableHead></TableRow></TableHeader>
-          <TableBody>{data.profiles.map(item => <TableRow key={item.id}>
-            <TableCell className="pl-4">
-              <span className="font-medium">{item.name || item.id}</span>
-              {item.id === "gennie" && <span className="subtle block text-xs">Asistente principal</span>}
-            </TableCell>
-            <TableCell>{roles[item.role] ?? item.role}</TableCell><TableCell className="mono-data">{item.model || "—"}</TableCell>
-            <TableCell>{efforts.find(option => option.value === item.effort)?.label ?? item.effort ?? "—"}</TableCell>
-            <TableCell><Status label={item.enabled ? "Activo" : "Desactivado"} tone={item.enabled ? "good" : "neutral"} /></TableCell>
-            <TableCell><div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" onClick={() => edit(item)} aria-label={`Editar ${item.name || item.id}`}>Editar</Button>
-              {!baseProfiles.includes(item.id) && <ConfirmAction label="Eliminar empleado" description={`Se retirará el perfil «${item.name || item.id}».`}
-                onConfirm={async () => {
-                  await request({ action: "employee_change", change: { action: "remove", id: item.id, revision: item.revision } })
-                  reload()
-                  return true
-                }} />}
-            </div></TableCell>
-          </TableRow>)}</TableBody>
+          <TableHeader className="bg-[#fafafa]"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
+          <TableBody>{data.profiles.map(item => {
+            const name = item.name || item.id
+            const open = () => edit(item)
+            const actions: RowAction[] = [{ label: "Editar", icon: Pencil, run: open }]
+            if (!baseProfiles.includes(item.id)) actions.push({ label: "Eliminar empleado", confirm: {
+              description: `Se retirará el perfil «${name}».`,
+              run: async () => {
+                await request({ action: "employee_change", change: { action: "remove", id: item.id, revision: item.revision } })
+                reload()
+                return true
+              },
+            } })
+            return <RowActions key={item.id} label={name} actions={actions} onOpen={open}>{control =>
+              <TableRow>
+                <TableCell className="py-1 pl-2">
+                  <Button variant="ghost" className="h-auto min-h-10 justify-start px-2 text-left hover:bg-transparent" onClick={open}>
+                    <span>{name}{item.id === "gennie" && <span className="subtle block text-xs">Asistente principal</span>}</span>
+                  </Button>
+                </TableCell>
+                <TableCell>{roles[item.role] ?? item.role}</TableCell><TableCell className="mono-data">{item.model || "—"}</TableCell>
+                <TableCell>{efforts.find(option => option.value === item.effort)?.label ?? item.effort ?? "—"}</TableCell>
+                <TableCell><Status label={item.enabled ? "Activo" : "Desactivado"} tone={item.enabled ? "good" : "neutral"} /></TableCell>
+                <TableCell className="text-right">{control}</TableCell>
+              </TableRow>
+            }</RowActions>
+          })}</TableBody>
         </Table>)}
     </Card>
     <Dialog open={!!draft} onOpenChange={open => { if (!open && !pending && !readingAvatar) setDraft(null) }}>
@@ -400,7 +464,7 @@ export function Employees({ avatarRevision }: { avatarRevision: string | null })
                   reader.readAsDataURL(file)
                 }} />
               <Button type="button" size="sm" variant="outline" disabled={pending || readingAvatar}
-                onClick={() => { setAvatar(""); setAvatarError("") }}>Restaurar imagen</Button>
+                onClick={() => { setAvatar(""); setAvatarError("") }}><RotateCcw /> Restaurar imagen</Button>
             </div>
             {avatarError && <p role="alert" className="text-destructive">{avatarError}</p>}
           </div>}
@@ -432,7 +496,7 @@ export function Employees({ avatarRevision }: { avatarRevision: string | null })
               onCheckedChange={checked => setDraft({ ...draft, [key]: checked })} />)}
           </fieldset>
           {saveError && <p role="alert" className="text-destructive">{saveError}</p>}
-          <Button disabled={pending || readingAvatar || !draft.name.trim() || !draft.model.trim()}>{pending ? "Guardando…" : "Guardar empleado"}</Button>
+          <Button disabled={pending || readingAvatar || !draft.name.trim() || !draft.model.trim()}><Save /> {pending ? "Guardando…" : "Guardar empleado"}</Button>
         </form>
       </DialogContent>}
     </Dialog>

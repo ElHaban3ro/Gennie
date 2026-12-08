@@ -5,8 +5,9 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import {
   ArrowRight, ArrowUpRight, Boxes, ChevronRight, CircleAlert, ClipboardList, Command as CommandIcon,
-  Inbox, LayoutDashboard, MessageSquareText, Plus, Search, Settings2, Users,
+  Ellipsis, Eye, Globe2, Inbox, LayoutDashboard, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, Users,
 } from "lucide-react"
+import { Tooltip } from "radix-ui"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
@@ -14,13 +15,15 @@ import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, C
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { request, type Assignment, type DashboardAction, type Snapshot } from "./bridge"
+import { request, type Assignment, type Conversation, type DashboardAction, type Snapshot } from "./bridge"
 import { AssignmentDetails, AssignmentTable, connectionTone, Empty, Overview, Status } from "./overview"
 import { Chat } from "./chat"
 import { Employees, Plugins } from "./catalogues"
 import { Settings } from "./settings"
 import { AssignmentEditor, AssignmentRecords } from "./assignment-editor"
-import { ConfirmAction } from "./confirm-action"
+import { ActionMenu, type RowAction } from "./row-actions"
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { Label } from "@/components/ui/label"
 
 const pages = {
   overview: { label: "Resumen", title: "Resumen", icon: LayoutDashboard },
@@ -40,8 +43,11 @@ function App() {
   const [loadError, setLoadError] = useState("")
   const [operationError, setOperationError] = useState("")
   const [notice, setNotice] = useState("")
-  const [busy, setBusy] = useState(false)
+  const [pendingAction, setPendingAction] = useState<DashboardAction["action"] | null>(null)
+  const busy = pendingAction !== null
+  const openingBrowser = pendingAction === "open_browser"
   const [palette, setPalette] = useState(false)
+  const [rename, setRename] = useState<{ id: string; title: string } | null>(null)
   const [assignmentEdit, setAssignmentEdit] = useState<Assignment | "new" | null>(null)
   const [detail, setDetail] = useState<string | null>(null)
   const [assignmentSearch, setAssignmentSearch] = useState("")
@@ -85,7 +91,7 @@ function App() {
     if (acting.current) return null
     acting.current = true
     actionRevision.current += 1
-    setBusy(true)
+    setPendingAction(command.action)
     setOperationError("")
     setNotice("")
     try {
@@ -99,7 +105,7 @@ function App() {
       return null
     } finally {
       acting.current = false
-      setBusy(false)
+      setPendingAction(null)
     }
   }, [])
   const openChat = (id: string) => {
@@ -124,6 +130,44 @@ function App() {
   }, [])
 
   const showAssignment = (item: Assignment) => setDetail(item.id)
+  const editAssignment = (item: Assignment) => {
+    setDetail(null)
+    setAssignmentEdit(item)
+  }
+  const canPrepareAssignment = (item: Assignment) =>
+    snapshot?.assignment_plugin_available && item.document.applications.some(app => app.kind === "web")
+  const prepareAssignment = (item: Assignment) =>
+    void action({ action: "prepare_assignment", id: item.id, revision: item.revision })
+  const assignmentRemoval = (item: Assignment) => ({
+    description: `Se eliminará «${item.title || "Encargo"}» de la lista.`,
+    run: async () => {
+      if (!await action({ action: "delete_assignment", id: item.id, revision: item.revision })) return false
+      setDetail(null)
+      return true
+    },
+  })
+  function assignmentSecondaryActions(item: Assignment): RowAction[] {
+    const actions: RowAction[] = []
+    if (canPrepareAssignment(item)) actions.push({ label: "Preparar plugin", icon: PackagePlus, disabled: busy, run: () => prepareAssignment(item) })
+    actions.push({ label: "Eliminar encargo", disabled: busy, confirm: assignmentRemoval(item) })
+    return actions
+  }
+  function assignmentActions(item: Assignment): RowAction[] {
+    return [
+      { label: "Ver detalles", icon: Eye, run: () => showAssignment(item) },
+      { label: "Editar encargo", icon: Pencil, disabled: busy, run: () => editAssignment(item) },
+      ...assignmentSecondaryActions(item),
+    ]
+  }
+  function conversationActions(chat: Conversation): RowAction[] {
+    return [
+      { label: "Renombrar", icon: Pencil, disabled: busy, run: () => setRename({ id: chat.id, title: chat.title }) },
+      { label: "Eliminar chat", disabled: busy || snapshot?.busy || snapshot?.live_active, confirm: {
+        description: `Se eliminará el historial local de «${chat.title || "Conversación"}».`,
+        run: async () => !!await action({ action: "delete_chat", id: chat.id }),
+      } },
+    ]
+  }
   const browser = () => void action({ action: "open_browser" })
   const connect = () => void action({ action: "connect" })
   const title = pages[page].title
@@ -163,13 +207,27 @@ function App() {
     </aside>
 
     <div className="flex min-h-0 min-w-0 flex-col">
-      <header className="flex h-13 shrink-0 items-center justify-between gap-3 border-b bg-white px-4 md:px-6">
-        <div className="flex min-w-0 items-center gap-2 text-xs">
+      <header className="flex h-13 shrink-0 items-center gap-3 border-b bg-white px-2 sm:px-4 md:px-6">
+        <div className="hidden min-w-0 items-center gap-2 text-xs sm:flex">
           <span className="subtle hidden lg:inline">Espacio de trabajo</span><ChevronRight size={12} className="subtle hidden lg:block" /><span className="truncate font-medium">{pages[page].label}</span>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="ml-auto flex items-center gap-2 sm:gap-3">
           {snapshot && <span className="hidden sm:inline-flex"><Status label={chatEnabled ? snapshot.connection : "Chat desactivado"} tone={chatEnabled ? connectionTone(snapshot.connection) : "neutral"} /></span>}
-          <Button size="sm" disabled={!snapshot || !chatEnabled || busy || !!snapshot.turn || snapshot.live_active} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
+          {snapshot?.browser_available && <Tooltip.Provider delayDuration={350}>
+            <Tooltip.Root>
+              <Tooltip.Trigger asChild>
+                <Button variant="outline" size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={busy} aria-busy={openingBrowser} onClick={browser}>
+                  {openingBrowser ? <LoaderCircle className="motion-safe:animate-spin" /> : <Globe2 />} Abrir Gennie Web
+                </Button>
+              </Tooltip.Trigger>
+              <Tooltip.Portal>
+                <Tooltip.Content side="bottom" sideOffset={6} className="z-50 max-w-56 rounded-md bg-primary px-2.5 py-1.5 text-xs text-primary-foreground shadow-md">
+                  Se abre en el equipo donde corre Gennie.
+                </Tooltip.Content>
+              </Tooltip.Portal>
+            </Tooltip.Root>
+          </Tooltip.Provider>}
+          <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || busy || !!snapshot.turn || snapshot.live_active} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
         </div>
       </header>
       <main ref={main} className="min-h-0 flex-1 overflow-auto" id="main">
@@ -185,25 +243,27 @@ function App() {
           {notice && <Alert className="mb-4 bg-white"><AlertTitle className="line-clamp-none break-words">{notice}</AlertTitle></Alert>}
           {!snapshot && !loadError && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
           {snapshot && <>
-            {page === "overview" && <Overview snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
+            {page === "overview" && <Overview assignmentActions={assignmentActions} conversationActions={conversationActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
               onAssignments={() => navigate("assignments")} onChats={() => navigate("chats")} onSettings={() => navigate("settings")}
-              onNew={() => void newChat()} onConnect={connect} onBrowser={browser} />}
+              onNew={() => void newChat()} onConnect={connect} />}
             <section hidden={page !== "chats"} aria-label="Conversaciones">
-              <Chat snapshot={snapshot} visible={page === "chats"} busy={busy} onAction={action} onSelect={openChat} onNew={() => void newChat()} />
+              <Chat conversationActions={conversationActions} snapshot={snapshot} visible={page === "chats"} busy={busy} onAction={action} onSelect={openChat} onNew={() => void newChat()} />
             </section>
             {page === "assignments" && <Card className="surface">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b px-3 py-2.5">
-                <Tabs value={assignmentFilter} onValueChange={setAssignmentFilter}>
-                  <TabsList aria-label="Estado de encargos"><TabsTrigger value="all">Todos</TabsTrigger><TabsTrigger value="active">Activos</TabsTrigger>
+              <div className="flex flex-wrap items-center gap-3 border-b px-3 py-2.5">
+                <Tabs value={assignmentFilter} onValueChange={setAssignmentFilter} className="min-w-0">
+                  <TabsList aria-label="Estado de encargos" className="h-auto max-w-full flex-wrap justify-start"><TabsTrigger value="all">Todos</TabsTrigger><TabsTrigger value="active">Activos</TabsTrigger>
                     <TabsTrigger value="scheduled">Programados</TabsTrigger><TabsTrigger value="completed">Completados</TabsTrigger></TabsList>
                 </Tabs>
-                {snapshot.assignments_enabled && <Button size="sm" onClick={() => setAssignmentEdit("new")}><Plus /> Crear encargo</Button>}
-                <div className="relative">
-                  <Search size={14} className="subtle absolute top-2.5 left-2.5" />
-                  <Input aria-label="Filtrar encargos" className="h-8 pl-8" placeholder="Filtrar encargos…" value={assignmentSearch} onChange={event => setAssignmentSearch(event.target.value)} />
+                <div className="ml-auto flex w-full min-w-0 items-center gap-2 sm:w-auto">
+                  <div className="relative min-w-0 flex-1 sm:w-56">
+                    <Search size={14} className="subtle absolute top-2.5 left-2.5" />
+                    <Input aria-label="Filtrar encargos" className="h-8 pl-8" placeholder="Filtrar encargos…" value={assignmentSearch} onChange={event => setAssignmentSearch(event.target.value)} />
+                  </div>
+                  {snapshot.assignments_enabled && <Button size="sm" onClick={() => setAssignmentEdit("new")}><Plus /> Crear encargo</Button>}
                 </div>
               </div>
-              <AssignmentTable items={filtered} zone={snapshot.timezone} onOpen={showAssignment}
+              <AssignmentTable actionsFor={assignmentActions} items={filtered} zone={snapshot.timezone} onOpen={showAssignment}
                 empty={<Empty icon={Inbox} title={!snapshot.assignments_enabled ? "Encargos desactivados" : query || assignmentFilter !== "all" ? "Sin coincidencias" : "Aún no hay encargos"}
                   action={snapshot.assignments_enabled && !query && assignmentFilter === "all" ? <Button size="sm" variant="outline" onClick={() => navigate("chats")}>Ir a Chats <ArrowRight /></Button> : undefined} />} />
               <div className="subtle border-t px-4 py-2 text-xs">{filtered.length} de {snapshot.assignments.length} encargos</div>
@@ -211,26 +271,31 @@ function App() {
             {page === "plugins" && (snapshot.plugins_available
               ? <Plugins browserEnabled={snapshot.browser_available} busy={busy} onBrowser={browser} activeChat={snapshot.active_id} />
               : <Card className="surface"><Empty icon={Boxes} title="Plugins desactivados"
-                action={<Button size="sm" variant="outline" onClick={() => navigate("settings")}>Abrir Ajustes</Button>} /></Card>)}
+                action={<Button size="sm" variant="outline" onClick={() => navigate("settings")}><Settings2 /> Abrir Ajustes</Button>} /></Card>)}
             {page === "employees" && <Employees avatarRevision={snapshot.avatar_revision} />}
             {page === "settings" && <Settings snapshot={snapshot} busy={busy} onAction={action} />}
             <AssignmentDetails item={selectedAssignment} zone={snapshot.timezone} onClose={() => setDetail(null)}>
               {selectedAssignment && <>
                 <AssignmentRecords key={selectedAssignment.id} item={selectedAssignment} />
-                <div className="flex flex-wrap gap-2">
-                  <Button size="sm" variant="outline" disabled={busy} onClick={() => { setDetail(null); setAssignmentEdit(selectedAssignment) }}>Editar encargo</Button>
-                  {snapshot.assignment_plugin_available && selectedAssignment.document.applications.some(app => app.kind === "web") &&
-                    <Button size="sm" variant="outline" disabled={busy} onClick={() => void action({ action: "prepare_assignment", id: selectedAssignment.id, revision: selectedAssignment.revision })}>Preparar plugin</Button>}
-                  <ConfirmAction key={selectedAssignment.id} label="Eliminar encargo" disabled={busy}
-                    description={`Se eliminará «${selectedAssignment.title || "Encargo"}» de la lista.`}
-                    onConfirm={async () => {
-                      if (!await action({ action: "delete_assignment", id: selectedAssignment.id, revision: selectedAssignment.revision })) return false
-                      setDetail(null)
-                      return true
-                    }} />
+                <div className="flex flex-wrap justify-end gap-2 border-t pt-3">
+                  <Button size="sm" variant="outline" disabled={busy} onClick={() => editAssignment(selectedAssignment)}><Pencil /> Editar encargo</Button>
+                  <ActionMenu key={selectedAssignment.id} label="Más acciones" icon={Ellipsis} actions={assignmentSecondaryActions(selectedAssignment)} />
                 </div>
               </>}
             </AssignmentDetails>
+            <Dialog open={!!rename} onOpenChange={open => { if (!open && !busy) setRename(null) }}>
+              {rename && <DialogContent>
+                <DialogHeader><DialogTitle>Renombrar chat</DialogTitle><DialogDescription>Cambia el nombre en el historial local.</DialogDescription></DialogHeader>
+                <form className="grid gap-3" onSubmit={async event => {
+                  event.preventDefault()
+                  if (await action({ action: "rename_chat", id: rename.id, title: rename.title })) setRename(null)
+                }}>
+                  <Label htmlFor="chat-title">Nombre</Label>
+                  <Input id="chat-title" value={rename.title} maxLength={200} required onChange={event => setRename({ ...rename, title: event.target.value })} />
+                  <DialogFooter><Button disabled={busy || !rename.title.trim()}><Save /> Guardar</Button></DialogFooter>
+                </form>
+              </DialogContent>}
+            </Dialog>
             {assignmentEdit && <AssignmentEditor item={assignmentEdit === "new" ? null : assignmentEdit} timezone={snapshot.timezone}
               busy={busy} onAction={action} onClose={() => setAssignmentEdit(null)} />}
           </>}
