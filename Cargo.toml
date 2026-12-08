@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/proactivity", "apps/telegram", "kernel/config", "kernel/db", "kernel/core", "kernel/mcp", "apps/browser", "apps/plugins", "apps/assignments", "apps/presence", "apps/transcription", "apps/llm", "apps/tts", "bootstrap", "apps/dashboard", "apps/employees", "apps/configs", "apps/live"]
+members = ["apps/proactivity", "apps/telegram", "kernel/config", "kernel/db", "kernel/core", "kernel/mcp", "apps/browser", "apps/plugins", "apps/assignments", "apps/presence", "apps/transcription", "apps/llm", "apps/tts", "bootstrap", "apps/dashboard", "apps/employees", "apps/configs", "apps/live", "apps/tools"]
 default-members = ["apps/dashboard"]
 exclude = ["apps/tui"]
 resolver = "3"
@@ -13,6 +13,7 @@ publish = false
 [workspace.dependencies]
 gennie-backend = { path = "bootstrap" }
 gennie-live = { path = "apps/live" }
+gennie-tools = { path = "apps/tools" }
 gennie-configs = { path = "apps/configs" }
 gennie-employees = { path = "apps/employees" }
 gennie-telegram = { path = "apps/telegram" }

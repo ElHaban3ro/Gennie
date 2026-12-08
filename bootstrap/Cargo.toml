@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 gennie-live.workspace = true
+gennie-tools.workspace = true
 gennie-configs.workspace = true
 gennie-employees.workspace = true
 gennie-telegram.workspace = true

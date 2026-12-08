@@ -4,11 +4,12 @@ Gennie ejecuta un dashboard de escritorio y el backend local en Rust. El coordin
 
 ```text
 apps/dashboard → API Rust (bootstrap/src/api.rs) → runtime.rs
-bootstrap → configs, employees, live, presence, transcription, llm, tts, assignments, browser, plugins, proactivity, telegram, mcp
-browser → core, mcp
-plugins → browser, llm, core, db, mcp
-proactivity → core, reqwest
-telegram → core, db, mcp, reqwest
+bootstrap → assignments, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, tools, transcription, tts
+browser → core, db, mcp
+plugins → browser, core, db, employees, llm, mcp
+proactivity → core
+telegram → core, db, mcp
+tools → core, mcp
 assignments → core, db, mcp
 llm → mcp
 mcp → core

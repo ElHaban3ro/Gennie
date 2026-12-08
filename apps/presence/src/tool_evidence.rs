@@ -228,7 +228,13 @@ fn append_response_state(
                 return Ok(false);
             }
         }
-        tx.execute("INSERT INTO presence_history(conversation_id,speaker,text,provider_turn_id,provider_item_id,interruption) VALUES(?1,'assistant',?2,?3,?4,?5)",params![conversation,text,turn,item,interruption.map(|v|v.as_str())])?;
+        tx.execute(
+            "INSERT INTO presence_history(conversation_id,speaker,text,provider_turn_id,provider_item_id,interruption,live_channel_reply)
+             VALUES(?1,'assistant',?2,?3,?4,?5,?5 IS NULL AND EXISTS(
+                SELECT 1 FROM presence_channel_conversations WHERE conversation_id=?1
+             ))",
+            params![conversation,text,turn,item,interruption.map(|v|v.as_str())],
+        )?;
         let message = tx.last_insert_rowid();
         tx.execute("UPDATE presence_tool_uses SET message_id=?2 WHERE user_message_id=?1 AND turn_id=?3 AND message_id=?1",params![user,message,turn])?;
         tx.execute("UPDATE presence_conversations SET updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",[conversation])?;

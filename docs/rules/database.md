@@ -174,3 +174,7 @@ La migración 0010 de plugins guarda las fichas de trabajos cancelados retiradas
 La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisión de cada empleado. La migración del catálogo mantiene el espacio histórico `llm/0017` para leer perfiles y conservar las FK de recibos previos. `employees/0001` importa la apariencia de Presence tras completar sus migraciones, conserva la personalización del nombre del chat y retira los campos de perfil de Presence. El historial solo conserva el ID del ámbito y la relación con la conversación. `presence_tool_uses` sigue asociando llamadas por turno y mensaje.
 
 `configs` conserva el espacio de migraciones `bootstrap` para `modules` y `system_modes`. La nueva migración retira las entradas de Decisions y Recordatorios del registro. Las tablas de datos de instalaciones anteriores se preservan.
+
+## Mensajes conversacionales de canal
+
+Presence 0023 añade `live_channel_reply` con valor inicial cero. El diario lo activa en la misma transacción que guarda una respuesta completa y correlacionada del canal. Los cierres registrados en Presence 0022 conservan su elegibilidad histórica y los mensajes intermedios históricos quedan fuera de la entrega. Telegram reutiliza su cursor y el recibo por mensaje/parte para evitar duplicados.

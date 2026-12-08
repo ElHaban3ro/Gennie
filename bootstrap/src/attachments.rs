@@ -10,6 +10,19 @@ pub(crate) struct Observations(
     Arc<Mutex<std::collections::BTreeMap<String, std::collections::VecDeque<PathBuf>>>>,
 );
 impl Observations {
+    fn remember(&self, key: String, path: &std::path::Path) -> gennie_core::Result<()> {
+        let path = path.canonicalize()?;
+        let mut map = self.0.lock().map_err(|_| "Estado de adjuntos inválido")?;
+        let queue = map.entry(key).or_default();
+        if !queue.contains(&path) {
+            queue.push_back(path);
+        }
+        while queue.len() > 128 {
+            queue.pop_front();
+        }
+        Ok(())
+    }
+
     fn allows(&self, key: &str, path: &std::path::Path) -> bool {
         let Ok(path) = path.canonicalize() else {
             return false;
@@ -17,6 +30,48 @@ impl Observations {
         self.0
             .lock()
             .is_ok_and(|map| map.get(key).is_some_and(|paths| paths.contains(&path)))
+    }
+}
+
+pub(crate) fn scope_desktop_capture(
+    tool: ContextTool,
+    db: gennie_db::Database,
+    invocation: Arc<Mutex<Option<String>>>,
+    telegram: gennie_telegram::Controller,
+    observations: Observations,
+) -> ContextTool {
+    ContextTool {
+        definition: tool.definition,
+        call: Box::new(move |args, context| {
+            context.check()?;
+            let thread = invocation
+                .lock()
+                .map_err(|_| "Origen de captura inválido")?
+                .clone()
+                .ok_or("La captura de escritorio requiere un turno activo")?;
+            let key = gennie_presence::channels::key_for_thread(&db, &thread)?;
+            let settings = if let Some(key) = &key {
+                let profile = telegram.channel_profile(key)?;
+                crate::runtime::telegram_settings(&db, profile.as_deref())?
+            } else {
+                gennie_employees::runtime_settings(&db, gennie_employees::Role::Bot)?
+            };
+            if !settings.local_actions || !settings.run_commands {
+                return Err(
+                    "La captura de escritorio requiere el permiso de control de apps y navegador"
+                        .into(),
+                );
+            }
+            let result = (tool.call)(args, context.clone())?;
+            context.check()?;
+            if let Some(key) = key {
+                let path = result["artifact"]["path"]
+                    .as_str()
+                    .ok_or("Captura sin archivo")?;
+                observations.remember(key, std::path::Path::new(path))?;
+            }
+            Ok(result)
+        }),
     }
 }
 pub(crate) fn tools(
@@ -109,21 +164,11 @@ pub(crate) fn observe_browser_tools(
                 {
                     let mut candidates = Vec::new();
                     paths(&result, &mut candidates);
-                    if let Ok(mut map) = observed.0.lock() {
-                        let queue = map.entry(key).or_default();
-                        for path in candidates
-                            .into_iter()
-                            .filter(|path| browser.is_artifact(path))
-                        {
-                            if let Ok(path) = path.canonicalize() {
-                                if !queue.contains(&path) {
-                                    queue.push_back(path);
-                                }
-                                while queue.len() > 128 {
-                                    queue.pop_front();
-                                }
-                            }
-                        }
+                    for path in candidates
+                        .into_iter()
+                        .filter(|path| browser.is_artifact(path))
+                    {
+                        let _ = observed.remember(key.clone(), &path);
                     }
                 }
             }
@@ -183,7 +228,7 @@ mod tests {
         }
     }
     #[test]
-    fn a_browser_capture_is_attachable_only_in_its_observed_channel() {
+    fn browser_and_desktop_captures_are_attachable_in_the_observed_channel() {
         use gennie_core::AppModule;
         let folder = folder();
         let db = gennie_db::Database::memory().unwrap();
@@ -196,7 +241,7 @@ mod tests {
         let mut profile = gennie_employees::load(&db, gennie_employees::Role::Bot).unwrap();
         profile.read_files = false;
         profile.write_files = false;
-        gennie_employees::save(&db, &profile).unwrap();
+        let mut profile = gennie_employees::save(&db, &profile).unwrap();
         let journal = presence.conversation_journal(db.clone());
         db.with_connection(|c|{
             for (user,key,thread) in [(1,"channel-a","thread-a"),(2,"channel-b","thread-b")] {
@@ -236,7 +281,13 @@ mod tests {
             definition: serde_json::json!({"name":"browser_screenshot"}),
             call: Box::new(move |_, _| Ok(serde_json::json!({"artifact":{"path":captured}}))),
         }];
-        observe_browser_tools(&mut captures, db, invocation.clone(), browser, observed);
+        observe_browser_tools(
+            &mut captures,
+            db.clone(),
+            invocation.clone(),
+            browser,
+            observed.clone(),
+        );
         (captures[0].call)(serde_json::json!({}), gennie_mcp::CallContext::default()).unwrap();
         let receipt = (sender.call)(
             serde_json::json!({"path":path}),
@@ -250,7 +301,43 @@ mod tests {
                 .unwrap(),
             b"captured bytes"
         );
+        let desktop = folder.0.join("desktop.jpg");
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
+        std::fs::write(&desktop, jpeg).unwrap();
+        let captured = desktop.clone();
+        let capture = scope_desktop_capture(
+            ContextTool {
+                definition: serde_json::json!({"name":"screen_capture"}),
+                call: Box::new(move |_, _| Ok(serde_json::json!({"artifact":{"path":captured}}))),
+            },
+            db.clone(),
+            invocation.clone(),
+            control.clone(),
+            observed.clone(),
+        );
+        profile.local_actions = false;
+        let mut profile = gennie_employees::save(&db, &profile).unwrap();
+        assert!((capture.call)(serde_json::json!({}), gennie_mcp::CallContext::default()).is_err());
+        assert!(!observed.allows("channel-a", &desktop));
+        profile.run_commands = true;
+        profile.local_actions = true;
+        gennie_employees::save(&db, &profile).unwrap();
+        (capture.call)(serde_json::json!({}), gennie_mcp::CallContext::default()).unwrap();
+        let receipt = (sender.call)(
+            serde_json::json!({"path":desktop}),
+            gennie_mcp::CallContext::default(),
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "ready");
+        assert_eq!(receipt["attachment"]["kind"], "photo");
+        assert_eq!(
+            control
+                .attachment_bytes("channel-a", receipt["attachment"]["id"].as_i64().unwrap())
+                .unwrap(),
+            jpeg
+        );
         *invocation.lock().unwrap() = Some("thread-b".into());
+        assert!(!observed.allows("channel-b", &desktop));
         assert!(
             (sender.call)(
                 serde_json::json!({"path":path}),

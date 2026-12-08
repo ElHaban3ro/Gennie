@@ -42,7 +42,22 @@ pub struct Notice {
 pub fn notices(db: &Database, key: &str, after: i64) -> Result<Vec<Notice>> {
     validate(key)?;
     db.with_connection(|c| {
-        let mut q=c.prepare("SELECT h.id,h.text,(h.provider_turn_id IS NOT NULL),h.created_at FROM presence_channel_conversations r JOIN presence_conversations c ON c.id=r.conversation_id JOIN presence_history h ON h.conversation_id=c.id WHERE r.channel_key=?1 AND c.deleted=0 AND h.id>?2 AND h.speaker='assistant' AND h.interruption IS NULL AND (EXISTS(SELECT 1 FROM presence_turn_outputs o WHERE o.message_id=h.id) OR EXISTS(SELECT 1 FROM presence_execution_messages e WHERE e.message_id=h.id) OR EXISTS(SELECT 1 FROM presence_delegation_messages d WHERE d.message_id=h.id AND d.state IN ('completed','blocked','waiting_user','interrupted','cancelled'))) ORDER BY h.id LIMIT 32")?;
+        let mut q=c.prepare(
+            "SELECT h.id,h.text,(h.provider_turn_id IS NOT NULL),h.created_at
+             FROM presence_channel_conversations r
+             JOIN presence_conversations c ON c.id=r.conversation_id
+             JOIN presence_history h ON h.conversation_id=c.id
+             WHERE r.channel_key=?1 AND c.deleted=0 AND h.id>?2
+               AND h.speaker='assistant' AND h.interruption IS NULL
+               AND (
+                   h.live_channel_reply=1
+                   OR EXISTS(SELECT 1 FROM presence_turn_outputs o WHERE o.message_id=h.id)
+                   OR EXISTS(SELECT 1 FROM presence_execution_messages e WHERE e.message_id=h.id)
+                   OR EXISTS(SELECT 1 FROM presence_delegation_messages d
+                             WHERE d.message_id=h.id AND d.state IN ('completed','blocked','waiting_user','interrupted','cancelled'))
+               )
+             ORDER BY h.id LIMIT 32"
+        )?;
         Ok(q.query_map(params![key,after],|r|Ok(Notice{id:r.get(0)?,text:r.get(1)?,is_response:r.get(2)?,created_at:r.get(3)?}))?.collect::<std::result::Result<Vec<_>,_>>()?)
     })
 }

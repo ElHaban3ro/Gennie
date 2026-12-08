@@ -101,7 +101,6 @@ fn channel_uses_same_journal_context_and_notices_without_switching_local_chat() 
         "Estoy preparando tu revisión",
     )
     .unwrap();
-    // Solo la respuesta de cierre del turno se selecciona, no la narración intermedia.
     j.append_response(
         "codex",
         "remote-a",
@@ -116,20 +115,22 @@ fn channel_uses_same_journal_context_and_notices_without_switching_local_chat() 
     notice(&j, remote, 901, &report);
     notice(&j, local, 902, "LOCAL_PRIVATE_NOTICE");
     let outgoing = crate::channels::notices(&j.db, "telegram:alice:9", 0).unwrap();
-    assert_eq!(outgoing.len(), 2);
+    assert_eq!(outgoing.len(), 3);
+    assert_eq!(outgoing[0].text, "Estoy preparando tu revisión");
+    assert!(outgoing[0].is_response);
     assert_eq!(
-        outgoing[0].text,
+        outgoing[1].text,
         "Ya inicié el trabajo; te aviso al terminar"
     );
-    assert!(outgoing[0].is_response);
-    assert_eq!(outgoing[1].text, report);
+    assert!(outgoing[1].is_response);
+    assert_eq!(outgoing[2].text, report);
     assert!(
         crate::channels::notices(&j.db, "telegram:bob:9", 0)
             .unwrap()
             .is_empty()
     );
     assert!(
-        crate::channels::notices(&j.db, "telegram:alice:9", outgoing[1].id)
+        crate::channels::notices(&j.db, "telegram:alice:9", outgoing[2].id)
             .unwrap()
             .is_empty()
     );

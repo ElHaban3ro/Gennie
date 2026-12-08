@@ -3,7 +3,7 @@ use gennie_core::AppModule;
 use gennie_llm::delegation::{Kind, State, Update};
 
 #[test]
-fn start_questions_and_finish_are_selected_without_streaming_background_progress() {
+fn conversational_replies_are_selected_without_streaming_background_progress() {
     let db = Database::memory().unwrap();
     let module = crate::PresenceModule::default();
     db.migrate("presence", module.migrations()).unwrap();
@@ -24,7 +24,9 @@ fn start_questions_and_finish_are_selected_without_streaming_background_progress
         "Voy a revisar las herramientas",
     )
     .unwrap();
-    assert!(notices(&db, "telegram:test", 0).unwrap().is_empty());
+    let intermediate = notices(&db, "telegram:test", 0).unwrap();
+    assert_eq!(intermediate.len(), 1);
+    assert_eq!(intermediate[0].text, "Voy a revisar las herramientas");
     j.append_response(
         "codex",
         "thread",
@@ -35,8 +37,9 @@ fn start_questions_and_finish_are_selected_without_streaming_background_progress
     .unwrap();
     j.finish_turn_with_result("codex", "thread", "start", true)
         .unwrap();
-    let initial = notices(&db, "telegram:test", 0).unwrap();
+    let initial = notices(&db, "telegram:test", intermediate[0].id).unwrap();
     assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].text, "Trabajo iniciado. Te aviso al terminar.");
     let first = initial[0].id;
     let id = crate::history::conversation_for_thread(&db, "thread").unwrap();
     let origin = crate::delegation::origin(&db, id).unwrap().unwrap();
@@ -93,7 +96,64 @@ fn start_questions_and_finish_are_selected_without_streaming_background_progress
     let end = notices(&db, "telegram:test", answer[0].id).unwrap();
     assert_eq!(end.len(), 1);
     assert!(end[0].text.contains("finalizado"));
-    assert_eq!(notices(&db, "telegram:test", 0).unwrap().len(), 3);
+    assert_eq!(notices(&db, "telegram:test", 0).unwrap().len(), 4);
+}
+
+#[test]
+fn upgrade_preserves_historical_delivery_selection_and_ignores_interrupted_fragments() {
+    let db = Database::memory().unwrap();
+    let module = crate::PresenceModule::default();
+    db.migrate("presence", &module.migrations()[..22]).unwrap();
+    let journal = module.conversation_journal(db.clone());
+    db.with_connection(|c| {
+        journal.activate_channel(c, "telegram:test", "thread")?;
+        c.execute(
+            "INSERT INTO presence_history(conversation_id,speaker,text,provider_turn_id)
+             VALUES (1,'assistant','Mensaje intermedio antiguo','old'),
+                    (1,'assistant','Respuesta final antigua','old')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    journal
+        .finish_turn_with_result("codex", "thread", "old", true)
+        .unwrap();
+    db.migrate("presence", module.migrations()).unwrap();
+    let old = notices(&db, "telegram:test", 0).unwrap();
+    assert_eq!(old.len(), 1);
+    assert_eq!(old[0].text, "Respuesta final antigua");
+
+    journal
+        .prepare_user("codex", "thread", "Consulta nueva", None)
+        .unwrap();
+    journal.begin_turn("codex", "thread", "new").unwrap();
+    journal
+        .append_response(
+            "codex",
+            "thread",
+            "new",
+            Some("first"),
+            "Mensaje intermedio nuevo",
+        )
+        .unwrap();
+    journal
+        .append_interrupted_response(
+            "codex",
+            "thread",
+            "new",
+            Some("partial"),
+            "Fragmento incompleto",
+            gennie_llm::ReplyInterruption::Failed,
+        )
+        .unwrap();
+    journal
+        .finish_turn_with_result("codex", "thread", "new", false)
+        .unwrap();
+    let new = notices(&db, "telegram:test", old[0].id).unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0].text, "Mensaje intermedio nuevo");
+    assert!(notices(&db, "telegram:test", new[0].id).unwrap().is_empty());
 }
 
 #[test]
