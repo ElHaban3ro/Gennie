@@ -466,6 +466,8 @@ impl Session {
             "-c",
             "features.apps=false",
             "-c",
+            ORCA_SKILLS_CONFIG,
+            "-c",
             "web_search=\"live\"",
         ]);
         command.args([
@@ -1764,6 +1766,12 @@ fn session_capabilities(settings: &Settings, tool_names: &[String]) -> Value {
     })
 }
 const TELEGRAM_ATTACHMENT_INSTRUCTIONS: &str = "Cuando el usuario te pida pasarle, mostrarle o mandarle una captura o un archivo en este chat de Telegram, entrega el archivo real. Para una captura web, toma la imagen con browser_screenshot y pasa su artifact.path a chat_attach_file, con kind=photo. Si ya tienes el archivo solicitado, adjúntalo con su ruta real. Una ruta local o un enlace Markdown no entrega el archivo. Consulta chat_attachment_delivery por el id del adjunto; solo confirma la entrega tras recibir sent y message_id. Si sigue pendiente, falló o es incierta, di cuál es el estado. Envía únicamente los adjuntos expresamente solicitados.";
+const ORCA_SKILLS_CONFIG: &str = concat!(
+    "skills.config=[",
+    r#"{name="computer-use",enabled=false},"#,
+    r#"{name="orca-cli",enabled=false},"#,
+    r#"{name="orchestration",enabled=false}]"#,
+);
 
 fn telegram_instructions(settings: &Settings, tool_names: &[String]) -> String {
     let instructions = instructions(settings, tool_names);
