@@ -1,5 +1,7 @@
 # D-020 — Operación musical antes de resolver aplicaciones
 
+Histórico. El módulo fue retirado del producto y los comandos de esta etapa corresponden a su versión original.
+
 2026-10-12. El usuario muestra «Pausa la música.» seguido de «La aplicación solicitada está en primer plano». El diario contiene aperturas verificadas de Apple Music, pero no guarda las frases y no permite vincular una fila con certeza a esa captura. La instancia abierta conservaba un binario anterior; no se reinició durante este trabajo.
 
 ## Diagnóstico y cambio
@@ -24,6 +26,6 @@ El ejecutor, comprobación real del efecto, diario y consumo único de autorizac
 
 Las dos regresiones se observaron fallar antes del cambio y pasar después. 57 pruebas Python pasan; incluyen protocolo decide→execute, una única orden pause dirigida a Spotify y ninguna apertura, veto previo al modelo, incertidumbre, dos reproductores, destino explícito y contexto anterior.
 
-[`check_music_decisions.py`](../../scripts/check_music_decisions.py) comprueba 13 casos con Laya real y contexto simulado. Resultado final: **13/13 en 5,12 s**, incluida carga, sin efectos, micrófono ni escritura en la DB del usuario. Para los ejemplos negativos mide ausencia de acción, sin afirmar que todas las rutas no ejecutables sean equivalentes. `--exact-only` limita la comprobación a la frase de la captura. [Informe](../verification/music-routing.json).
+`check_music_decisions.py` comprueba 13 casos con Laya real y contexto simulado. Resultado final: **13/13 en 5,12 s**, incluida carga, sin efectos, micrófono ni escritura en la DB del usuario. Para los ejemplos negativos mide ausencia de acción, sin afirmar que todas las rutas no ejecutables sean equivalentes. `--exact-only` limita la comprobación a la frase de la captura. [Informe](../verification/music-routing.json).
 
 Cada proceso de comprobación con modelo se limitó a 30 segundos. No se ejecutó una campaña extensa, no se volvió a entrenar y no se probó la pausa sobre Spotify real. `cargo build --locked -p gennie` compiló el binario en 5,69 s, dentro del límite de 30 s; conserva el aviso previo de Chat::cancel sin uso. Invariantes documentales, pruebas Python y revisión de espacios pasan. No se reinició Gennie: reabrir el binario actualizado es necesario para activar el cambio. El aviso de USB Audio CODEC sin audio no se reprodujo ni se modificó en esta intervención.

@@ -1,6 +1,6 @@
 # Interfaz de terminal
 
-La interfaz vive en `bootstrap/src/tui`. [UI.md](../../UI.md) define la navegación, el foco y los recorridos. La interfaz consume la API Rust de bootstrap y recibe el último estado publicado. El coordinador conserva SQLite, proveedores, procesos y validación.
+La interfaz vive en `apps/tui`. [UI.md](../../UI.md) define la navegación, el foco y los recorridos. La interfaz consume la API Rust de bootstrap y recibe el último estado publicado. El coordinador conserva SQLite, proveedores, procesos y validación.
 
 - Mantener IO fuera del bucle del terminal. Confirmar guardados con el estado publicado después del commit. Los fallos conservan el borrador.
 - Usar foco visible, controles clicables, atajos documentados y la paleta de [UI.md](../../UI.md). Comprobar el compositor con Intro, Ctrl+J y el botón Enviar. Verificar texto Unicode, pegado, scroll y terminal estrecho.

@@ -25,11 +25,12 @@ El terminal usa su propia fuente. La jerarquía depende de pesos, márgenes y su
 - En Ajustes, Intro abre el editor de la sección. Voz, Dictado y Conversación y permisos se editan con campos, interruptores y selectores. Guardar aplica el formulario. Un error conserva el borrador.
 - Ajustes carga la configuración guardada del constructor. Al seleccionar Constructor de plugins se ven directamente Modelo y Esfuerzo, con Editar encima de los campos; clic o Intro abre su formulario. Guardar conserva instrucciones, permisos y revisión, actualiza los valores visibles y se aplica a las próximas construcciones, independientemente del modelo de conversación.
 - En Ajustes → Telegram puedes ver el bot conectado, aprobar o bloquear usuarios y asignar un perfil a cada cuenta aprobada. El estado muestra las entregas inciertas.
-- Los contratos estructurados de Encargos, Plugins y Arquitectos conservan sus editores y validación Rust. Ctrl+S guarda ediciones. Escape cierra los diálogos y Ctrl+Q solicita salir.
+- Los contratos estructurados de Encargos, Plugins y Empleados conservan sus editores y validación Rust. Ctrl+S guarda ediciones. Escape cierra los diálogos y Ctrl+Q solicita salir.
+- Ajustes incluye Modos e integraciones. Los cambios se aplican al volver a abrir Gennie. El modo local usa el atajo de Dictado y la voz de salida configurada.
 - GPT Live requiere confirmación del envío de audio a OpenAI y posible cargo. Usa el micrófono guardado y la salida predeterminada. Conserva el borrador escrito.
 
 ## Integración
 
-`cargo run` inicia el mismo coordinador Rust y los módulos existentes. Ratatui dibuja la interfaz y Crossterm gestiona los eventos. El cierre restaura el terminal.
+`cargo run` inicia el binario de `apps/tui`, que consume el coordinador de `bootstrap`. Ratatui dibuja la interfaz y Crossterm gestiona los eventos. El cierre restaura el terminal.
 
 Plugins respeta los trabajos ocultos. Un trabajo terminado cuyo plugin ya no existe deja de ocupar el catálogo solo cuando la lectura del catálogo confirma su ausencia; el diario histórico se conserva y una respuesta ocupada o no disponible no se presenta como vacía.

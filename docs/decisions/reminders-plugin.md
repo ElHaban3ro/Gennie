@@ -1,5 +1,7 @@
 # Reminders plugin
 
+Histórico. El módulo fue retirado del producto y los comandos de esta etapa corresponden a su versión original.
+
 > Contexto histórico: la UI descrita aquí fue retirada al migrar a Flutter. La cara, presencia flotante, globos y sus sondas no forman parte del producto vigente. Para arquitectura y verificación actuales, consultar los documentos de arquitectura y reglas del índice. Las migraciones y los datos conservan su historia.
 
 `gennie-reminders-plugin` conecta Gennie con Recordatorios de macOS mediante EventKit. `bootstrap` registra el módulo `reminders_plugin`, activo por defecto, sin tablas ni variables de entorno nuevas. El crate compila un ejecutable Swift local durante el build y expone un `Controller` Rust para consultar listas y recordatorios, crear, leer, editar y borrar. La aplicación de Gennie todavía no presenta estos datos en la UI ni se los entrega a la IA; ese cableado queda para otro cambio.

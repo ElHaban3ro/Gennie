@@ -1,5 +1,7 @@
 # Auditoría de experiencia de control por voz — 2026-10-12
 
+Evidencia histórica de la integración retirada. Los comandos se reproducen desde el checkout de esa etapa.
+
 > Contexto histórico: la UI descrita aquí fue retirada al migrar a Flutter. La cara, presencia flotante, globos y sus sondas no forman parte del producto vigente. Para arquitectura y verificación actuales, consultar los documentos de arquitectura y reglas del índice. Las migraciones y los datos conservan su historia.
 
 Se amplió la investigación tras el rechazo de «Abre Discord.». Se corrigieron defectos reproducibles del controlador, inventario, protocolo y selección de reproductor. La batería amplia encontró una limitación semántica pendiente de Laya: los cambios de infraestructura no la resuelven. No se activó ninguna adaptación ni se cambió el modelo, los cortes o las preguntas a partir de los resultados reservados.

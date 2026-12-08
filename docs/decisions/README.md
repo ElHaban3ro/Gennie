@@ -2,7 +2,7 @@
 
 Estado actual: interfaz de terminal Rust; ver [arquitectura](../architecture/overview.md) y [UI](../../UI.md). Los documentos de escritorio conservan evidencia histórica anterior a la TUI; no reintroducir la presencia flotante ni sus sondas.
 
-- [Arquitectos D-029](architects.md): configuración por rol y mediación del constructor al chat mediante el bot; auditoría completa pendiente.
+- [Antecedente de Empleados D-029](architects.md): configuración por rol y mediación del constructor al chat mediante el bot; auditoría completa pendiente.
 - [Propuestas de Encargos D-030](assignment-proposals.md): selección humana, borradores del bot, guía opcional y aplicación transaccional; evaluación semántica pendiente; ejecución/resultados continúan en D-031/D-032.
 
 - [Plugins web D-027](web-plugins.md): recetas HTTP/DOM verificadas, sesión bajo demanda y plan del constructor aislado.

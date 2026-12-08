@@ -1,5 +1,7 @@
 # D-019 — Ajustes propios de Laya
 
+Histórico. El módulo fue retirado del producto y los comandos de esta etapa corresponden a su versión original.
+
 > Contexto histórico: la UI descrita aquí fue retirada al migrar a Flutter. La cara, presencia flotante, globos y sus sondas no forman parte del producto vigente. Para arquitectura y verificación actuales, consultar los documentos de arquitectura y reglas del índice. Las migraciones y los datos conservan su historia.
 
 Estado vigente desde 2026-10-25: Laya permanece en `gennie-decisions` para herramientas independientes; Presence no muestra una pestaña ni crea su Controller. Bootstrap conecta un Controller manual para los controles de carga/liberación y estado de la barra vertical Flutter, sin precarga al conectar ni integración con el chat. Las referencias a UI y precarga de sesión a continuación describen la integración anterior.

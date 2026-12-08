@@ -1,5 +1,7 @@
 # Verificación de D-017 — 2026-10-12
 
+Evidencia histórica de la integración retirada. Los comandos se reproducen desde el checkout de esa etapa.
+
 La revisión posterior del fallo concreto «Abre Safari.» está en [regresión del router](safari-router.md); las mediciones del modelo base que siguen corresponden a antes de esa corrección.
 
 Estado: implementación de intención/disponibilidad/contexto y herramientas de adaptación/revisión. Los pesos candidatos no se equiparan a una mejora hasta medirlos. El usuario pidió dejar preparada la prueba con su voz; no se capturó micrófono en esta sesión.

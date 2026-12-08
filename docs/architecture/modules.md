@@ -2,22 +2,23 @@
 
 | Componente | Responsabilidad |
 |---|---|
-| bootstrap/src/tui | Pantallas, teclado, historial y ajustes en terminal |
+| gennie-configs | Ajustes generales, modos e integraciones |
+| gennie-employees | Catálogo, nombre, avatar, configuración y permisos por empleado |
+| gennie-live | Interacción hablada local y transporte de GPT Live |
+| apps/tui | Pantallas, teclado, historial y ajustes en terminal |
 | gennie-config | Config/Secrets, .env y validación |
 | gennie-db | Una conexión SQLite compartida, transacciones y migraciones verificadas |
 | gennie-core | AppModule, AppState y Shutdown; independiente de apps/frontend |
-| gennie-presence | Datos de historial, ConversationJournal, preparación de respuestas y narración; sin ventanas |
+| gennie-presence | Historial y ConversationJournal |
 | gennie-transcription | Preferencias, atajo, micrófono, archivos de audio, descarga verificada y helpers Nemotron |
 | gennie-telegram | Recepción HTTPS saliente de texto/adjuntos, catálogo privado de archivos, MCP contextual, usuarios aprobados, contexto por chat/tema y diario de entregas |
 | gennie-proactivity | Cliente de decisiones OpenRouter bajo demanda para Jev y OpenAI, sin rutinas automáticas |
-| gennie-decisions | Catálogo, intención, disponibilidad, Laya y ejecutores locales comprobados |
 | gennie-llm | Preferencias, worker de conversación, proceso Codex app-server y thread_id |
-| gennie-tts | Preferencias y worker de voz: Kokoro local o Inworld remoto; audio no persistido |
+| gennie-tts | Preparación de respuestas y narración con Kokoro local o Inworld remoto, con audio en memoria |
 | gennie-mcp | Biblioteca MCP reutilizable, registro/contexto de cancelación y transporte privado sin datos de negocio |
 | gennie-browser | Contexto Patchright persistente y proceso Node propios; apertura desde la API Rust y 24 herramientas MCP comparten el controlador; referencias, imágenes, HTTP de sesión, artifacts y recetas verificadas; diario SQLite de intentos web (D-044) |
 | gennie-plugins | Constructor Codex aislado bajo demanda, candidatos y trabajos/outbox entregados al bot para el chat de origen; sin scheduler |
 | gennie-assignments | Planes, propuestas y políticas de ejecución local explícita, calendario/diario y herramientas de registro; resultados por el bot elegidos por el usuario |
-| gennie-reminders-plugin | Controlador y observador EventKit local; sin consumidor UI/IA |
 | bootstrap / gennie_backend | Composición, API Rust, runtime serial y secuencia de cierre |
 | gennie (binario) | TUI y entradas de helpers de audio/inferencia y MCP |
 
@@ -25,23 +26,23 @@ Cada encargo conserva una identidad de instancia independiente de su número y r
 
 El grafo es acíclico; composición en bootstrap. Presence depende de llm para el trait público del diario, core y db. Bootstrap inyecta ese diario y conecta transcription, llm y tts. Los detalles de proveedor no entran en widgets. [Reglas de módulos](../rules/modules.md).
 
-Presence mantiene las migraciones históricas y catálogo `presence_conversations`, `presence_current_conversation`, `presence_history`; no borrar tablas de apariencia ni alterar checksums por retirar su interfaz. Bootstrap posee `modules`; cada app conserva sus preferencias. Kernel no posee tablas de producto.
+Presence mantiene las migraciones históricas y el catálogo `presence_conversations`, `presence_current_conversation` y `presence_history`. Employees importa la apariencia de perfil durante la actualización. Configs administra `modules` y `system_modes`. Kernel no posee tablas de producto.
 
 La TUI ejecuta operaciones asíncronas de `bootstrap/src/api.rs` y lee el estado publicado. `runtime.rs` posee controladores y workers, y cierra recursos antes de SQLite.
 
-Dictado envía frases finalizadas a llm; Laya permanece separado. La selección de historial es de lectura y no reactiva un hilo. Renombrar/eliminar son locales; Codex conserva sus hilos. La narración usa texto de respuesta y cola acotada, sin persistir audio. [Historial](../decisions/chat-history.md), [conversación](../decisions/llm-conversation.md), [voz](../decisions/tts.md).
+Dictado envía frases finalizadas al modo de conversación de llm. La selección de historial es de lectura y no reactiva un hilo. Renombrar/eliminar son locales; Codex conserva sus hilos. La narración usa texto de respuesta y cola acotada, sin persistir audio. [Historial](../decisions/chat-history.md), [conversación](../decisions/llm-conversation.md), [voz](../decisions/tts.md).
 
 La interfaz flotante y el escritorio y sus sondas visuales se retiraron. La documentación de esa etapa registra evidencia histórica.
 
 Encargos separa objetivo, referencia de método y autorización. Bootstrap inyecta un proveedor del catálogo web a Store; la resolución técnica es calculada, sin dependencia de crates entre assignments/browser ni modificaciones a permisos. Plugins expone sus hitos persistidos también en la ficha.
 
-Presence también posee la identidad persistente del asistente inicial y la asociación de sus sesiones desde 0012. El repositorio `assistants` permite personalizar el nombre y consultar mensajes paginados entre sesiones sin reactivar hilos; La API Rust expone ese perfil, su renombrado y páginas del historial. Flutter utiliza el perfil en la cabecera y permite editar su nombre; el lector continuo consume páginas entre sesiones con procedencia y marcadores propios, y la sidebar presenta al asistente en lugar de sesiones. Los snapshots de compatibilidad también limitan sus mensajes. Se conservan el diario, selección y catálogos por sesión durante la transición.
+
 
 
 Presence posee también citas y estabilidad de IDs de mensajes (0013). LLM recibe su contenido validado mediante el diario existente; bootstrap transmite IDs y compone API/worker sin añadir dependencias inversas. El prompt citado pertenece a la entrada actual y no hidrata historiales ajenos. Flutter reutiliza MessageQuote para cita persistida y borrador y navega al original mediante páginas locales.
 
 
-Presence posee la imagen del asistente y su preparación con límites desde 0014. La TUI puede importar un archivo elegido explícitamente y restaurar la imagen original. La persistencia permanece en Presence.
+
 
 Presence posee la evidencia de llamadas por turno y mensaje (0015), su deduplicación/asociación transaccional y recuperación de pendientes. LLM traduce eventos del proveedor a metadatos acotados mediante ConversationJournal. Browser aporta el nombre publicado junto con identidad/función en su resultado estructurado; no escribe historial. Bootstrap traduce datos a DTO FRB y Flutter los presenta bajo el mensaje. No hay almacén de cuerpos de herramientas, conexión SQLite adicional ni datos nuevos en kernel. Sesiones técnicas y títulos efímeros quedan fuera de esta evidencia conversacional.
 
@@ -58,7 +59,7 @@ D-041 compone los proxies MCP del bot con Plugins/LLM activos, sin exigir browse
 Plugins posee además plugin_mcp_attempts (0007): reserva previa al efecto, recuperación conservadora y revisión humana con cambio de revisión. El gate de lifecycle espera escrituras finales tras cancelar transportes. La TUI consulta estos metadatos por la API JSON existente; no añade SQL o lógica de proveedor a widgets ni herramientas de autoaprobación al modelo.
 
 
-D-029/D-057: llm::architects posee las bases llm_architects, el catálogo adicional llm_architect_instances, la vista conjunta llm_architect_profiles y el espejo histórico llm_preferences; valida identidades, revisión y permisos. Worker LLM guarda. Plugins recibe AgentSettings (usuario/helper separados), aplica gate de configuración/construcción y toma perfil efectivo por trabajo. Su outbox entrega una actualización estructurada a llm::delegation por bootstrap. Este módulo posee inbox/worker de redacción; presence confirma el mensaje y su atribución mediante ConversationJournal, dentro de la transacción de entrega. Cada app conserva su SQL. Proactivity recibe GuideProvider desde bootstrap, sin dependencia de llm ni acceso SQL propio; evalúa solo bajo demanda explícita con su cliente. No se añaden módulos kernel ni chats técnicos visibles. D-030 integra borradores y valoración de guía mediante callbacks de bootstrap, con tablas y resolución en assignments. Contexto remoto principal incorporado en D-033; rutas narrativas actuales auditadas y comprobaciones acotadas con proveedores reales registradas en el cierre funcional.
+
 
 
 D-032: Assignments posee outbox de resultados explícitos, LLM un inbox separado de los trabajos del helper y Presence la referencia de ejecución del mensaje. Bootstrap adapta los hechos al bot; el worker serial existente redacta o conserva fallback fijo, sin herramientas. Fuente y recibo confirman antes del ACK, mensaje y recibo final juntos. No hay arquitecto ficticio para el ejecutor ni SQL entre propietarios. La vista de intento se comparte entre chat y ficha por FRB.

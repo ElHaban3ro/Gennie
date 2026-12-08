@@ -1,5 +1,7 @@
 # D-018 — Precarga de Laya y aplicaciones instaladas
 
+Histórico. El módulo fue retirado del producto y los comandos de esta etapa corresponden a su versión original.
+
 > Contexto histórico: la UI descrita aquí fue retirada al migrar a Flutter. La cara, presencia flotante, globos y sus sondas no forman parte del producto vigente. Para arquitectura y verificación actuales, consultar los documentos de arquitectura y reglas del índice. Las migraciones y los datos conservan su historia.
 
 2026-10-12. El usuario pidió precargar Laya al abrir Gennie y resolver aplicaciones instaladas, incluida «Por favor, abre Discord.».

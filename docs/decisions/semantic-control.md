@@ -1,5 +1,7 @@
 # D-017 — Intención semántica, contexto y adaptación de Laya
 
+Histórico. El módulo fue retirado del producto y los comandos de esta etapa corresponden a su versión original.
+
 2026-10-12. El usuario autorizó implementar los cinco puntos de mejora de D-016. Esta decisión reemplaza su autorización por gramática de frases: el router ya no contiene una lista de formas admitidas ni el archivo policy.py. Conserva catálogo cerrado, ejecución única, comprobación del OS y diario.
 
 La clasificación previa de operación, la referencia genérica a música y el veto independiente de efectos se actualizan en [D-020](music-routing.md). No hay una lista de órdenes positivas admitidas; sí un veto conservador de señales negativas/temporales que el modelo no puede anular. Las métricas de esta página son históricas.

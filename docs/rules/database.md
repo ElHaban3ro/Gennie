@@ -168,3 +168,9 @@ Presence 0019 añade interruption opcional cancelled/failed con CHECK de emisor 
 Presence 0020 conserva diagnósticos locales reconocidos y categorías fijas de fallos de herramientas, separados de los códigos previos. Los errores antiguos sin causa permanecen desconocidos; no se guardan argumentos, credenciales, datos personales ni errores libres de servidores. Cuando no se reconoce la causa, se registra esa limitación sin inventar una explicación.
 
 La migración 0010 de plugins guarda las fichas de trabajos cancelados retiradas por el usuario. Conserva trabajos, eventos e intentos web; la marca se aplica por ID de trabajo.
+
+## Propiedad de perfiles y ajustes generales
+
+La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisión de cada empleado. La migración del catálogo mantiene el espacio histórico `llm/0017` para leer perfiles y conservar las FK de recibos previos. `employees/0001` importa la apariencia de Presence tras completar sus migraciones, conserva la personalización del nombre del chat y retira los campos de perfil de Presence. El historial solo conserva el ID del ámbito y la relación con la conversación. `presence_tool_uses` sigue asociando llamadas por turno y mensaje.
+
+`configs` conserva el espacio de migraciones `bootstrap` para `modules` y `system_modes`. La nueva migración retira las entradas de Decisions y Recordatorios del registro. Las tablas de datos de instalaciones anteriores se preservan.

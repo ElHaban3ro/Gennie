@@ -14,7 +14,8 @@ Bootstrap consume Controllers públicos de transcription, llm, tts y decisions (
 
 `gennie-tts` se compone en bootstrap sin dependencia visual de presence. Posee su Controller y recursos propios; ver [D-022](../decisions/tts.md).
 
-`gennie-reminders-plugin` es una app independiente registrada en bootstrap, sin dependencias de otras apps ni tablas. Su Controller bloqueante debe consumirse fuera de main. El observador EventKit pertenece al módulo y se detiene antes del cierre; ver [diseño](../decisions/reminders-plugin.md).
+
+`apps/tui` produce el ejecutable y consume la biblioteca de bootstrap. Bootstrap compone `configs`, `employees`, `live` y los módulos de conversación, transcripción y voz. El transporte de audio Live cumple la interfaz de conexión en tiempo real del modo Codex, mientras que los ayudantes de audio y la coordinación del modo local viven en Live.
 
 ## Dependencias
 Antes de añadir/actualizar: verificar versión exacta en registro oficial y mantenedor, MSRV/plataforma/features/licencia y avisos RustSec o del mantenedor. Guardar fuentes, fecha y límites en docs/decisions/dependencies.md. Lockfile versionado; no afirmar ausencia de vulnerabilidades porque no haya avisos. Revisar tránsito y artefacto objetivo; no habilitar Qt, servidores, red o tray sin necesidad. La API Rust de bootstrap conserva las interfaces de los módulos.

@@ -1,5 +1,7 @@
 # Verificación del control local — 2026-10-12
 
+Evidencia histórica de la integración retirada. Los comandos se reproducen desde el checkout de esa etapa.
+
 Evidencia histórica de D-016; la campaña vigente se documenta en [D-017](semantic-control.md).
 
 Fuente: library_all.jsonl / library_all.csv del directorio `/Users/fer/Documents/Codex/2026-10-12/s/outputs/desktop-model-comparison`. Son 6.278 frases escritas, no grabaciones del micrófono ni una muestra de habla futura. Se leyó el README como referencia y se siguió el diagrama/petición del usuario.

@@ -4,7 +4,7 @@ En la TUI, Chats → Opciones ofrece Iniciar GPT Live y Finalizar GPT Live. El i
 
 ## Preparación y uso
 
-Ejecutar `./scripts/setup_live.sh` una vez. Prepara un entorno separado en `~/Library/Application Support/soc/live/.venv`, con versiones fijadas en `apps/llm/python/live-requirements.txt`; no abre dispositivos ni inicia Codex. La preparación se ejecutó correctamente en este Mac con Python 3.13 y macOS ARM64. Estas wheels requieren macOS 14 o posterior; no se acredita compatibilidad Live con versiones anteriores.
+Ejecutar `./scripts/setup_live.sh` una vez. Prepara un entorno separado en `~/Library/Application Support/soc/live/.venv`, con versiones fijadas en `apps/live/python/live-requirements.txt`; no abre dispositivos ni inicia Codex. La preparación se ejecutó correctamente en este Mac con Python 3.13 y macOS ARM64. Estas wheels requieren macOS 14 o posterior; no se acredita compatibilidad Live con versiones anteriores.
 
 Compilar el checkout actualizado con el lanzador habitual. En Chats abrir Opciones y elegir Iniciar GPT Live. Se informa antes de iniciar que el audio se envía a OpenAI y que puede consumir cuota o generar cargos. Usar auriculares: este transporte Python no implementa cancelación acústica de eco. La entrada utiliza el micrófono guardado en Dictado, también cuando ese módulo está apagado. Si Dictado tiene seleccionada la entrada del sistema, Live usa esa entrada. La salida utiliza el dispositivo predeterminado del sistema.
 

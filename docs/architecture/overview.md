@@ -3,24 +3,25 @@
 Gennie ejecuta la interfaz de terminal y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. El producto no abre HTTP entrante. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
 
 ```text
-bootstrap/src/tui → API Rust (bootstrap/src/api.rs) → runtime.rs
-bootstrap → presence, transcription, decisions, llm, tts, reminders-plugin, assignments, browser, plugins, proactivity, telegram, mcp
-browser → core, mcp
-plugins → browser, llm, core, db, mcp
-proactivity → core, reqwest
-telegram → core, db, mcp, reqwest
+apps/tui → API Rust (bootstrap/src/api.rs) → runtime.rs
+bootstrap → assignments, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, transcription, tts
+browser → core, db, mcp
+plugins → browser, core, db, employees, llm, mcp
+proactivity → core
+telegram → core, db, mcp
 assignments → core, db, mcp
-llm → mcp
+llm → configs, core, db, employees, mcp
+live → configs, core, llm, transcription, tts
 mcp → core
-presence → llm, core, db
-transcription / decisions / llm / tts → core, db
-reminders-plugin → core
+presence → core, db, llm
+employees / transcription / tts → configs, core, db
+configs → core, db
 core → config, db
 ```
 
 La interfaz posee el bucle del terminal. El coordinador Rust serializa operaciones, publica el estado y consulta controladores fuera de ese bucle. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
 
-`apps/presence` conserva historial, preparación de respuestas y narración. Su diario se inyecta al worker LLM mediante `ConversationJournal`; activación local y de proveedor comparten transacción. Mensajes finalizados se guardan antes de confirmarse. Leer otro chat no cambia el activo. [D-024](../decisions/chat-history.md).
+`apps/presence` conserva el historial. Bootstrap inyecta su diario al worker LLM mediante `ConversationJournal`. La activación local y la del proveedor comparten transacción. Los mensajes finalizados se guardan antes de confirmarse y la lectura de otro chat conserva el hilo activo. TTS prepara y narra las respuestas. [D-024](../decisions/chat-history.md).
 
 La TUI presenta el chat continuo de Gennie y permite editar su perfil. Presence vincula sus sesiones y pagina por fecha/ID, caracteres, mensajes y hasta tres sesiones distintas; no carga todo el historial ni lo convierte en contexto del modelo. Nueva conversación cambia el hilo del proveedor y conserva las anteriores para lectura. Las citas explícitas y los avisos atribuidos de la misma sesión tienen sus canales delimitados; ver [plan vigente](../plans/gennie-chats-agentes.md), [D-053](../decisions/quote-navigation-focus.md) y [D-054](../decisions/chat-session-budget.md).
 
@@ -46,7 +47,11 @@ Proactivity añade un cliente de decisiones de OpenRouter bajo demanda, con mode
 
 Desde D-058, llm_architect_prompts conserva la personalidad e instrucciones completas de cada instancia; la configuración mostrada por la ficha es la utilizada en las llamadas, con capacidades y contratos de operación separados. Las instrucciones anteriores se materializan una sola vez y se preservan las ediciones del usuario.
 
-Los arquitectos (D-029/D-057) pertenecen a llm: tres bases persistidas para bot/helper/guía y un catálogo ampliable con múltiples instancias y tipos personalizados, gestionado desde su pestaña propia. Los consumidores actuales conservan sus bases y nuevas integraciones pueden referenciar instancias por ID. Se conserva el inbox durable del bot para el outbox del constructor. Bootstrap inyecta perfiles y adapta la entrega; proactivity conserva su interfaz propia y sus secretos. El bot prepara avisos con contexto acotado de la sesión de origen; presence confirma mensaje y atribución junto con el recibo del inbox, sin cambiar la sesión activa. El constructor usa su perfil, el canal MCP el límite del usuario. Configuración no crea chats adicionales o trabajos ni envía consultas de guía. Habilitar el helper permite continuar trabajos previamente encolados y autorizados. D-030 incorpora selección de encargos, borradores del bot y valoración opcional de la guía, con aplicación humana transaccional. D-031/D-032 implementan ejecución local y resultados opt in; D-033 incorpora avisos en el contexto remoto principal de la misma sesión. D-034 integra valoración contextual opt in de preparación, mediada por el bot; las rutas narrativas actuales están auditadas y cuatro acuerdos ficticios posteriores recorrieron guía/bot reales y Presence. La comparación de propuestas cubre diez casos con revisión humana acotada y asistida diferenciadas, sin ganador general; ver el cierre funcional.
+`employees` posee el catálogo de perfiles y la configuración por instancia. El chat, el constructor, la guía y Telegram conservan los identificadores de perfil vigentes. `presence` posee conversaciones, mensajes, citas, recibos de historial y evidencia de herramientas. Bootstrap traduce eventos y compone los módulos con una sola conexión SQLite.
+
+`configs` administra los modos y la activación de integraciones. `llm` selecciona el modo de conversación, `transcription` el motor de dictado y `tts` el motor de síntesis. `live` coordina el modo Codex mediante señalización en tiempo real y el modo local mediante dictado y narración. La TUI consume la interfaz Rust de bootstrap.
+
+Encargos y Plugins se crean por separado. La preparación web desde un encargo es una acción explícita y un plugin puede construirse desde un chat sin registrar un encargo. Vincular un método conserva los permisos y políticas de ejecución existentes.
 
 
 [D-032](../decisions/assignment-notices.md) añade entrega de resultados opt in: ejecución→outbox de Assignments→inbox/worker del bot→mensaje atribuido en Presence. Recuperación sin repetir función o inferencia. D-034 continúa la valoración contextual de preparación con consentimiento y retirada local. D-033 incorpora la entrega atribuida al contexto remoto principal de esa sesión antes del siguiente envío explícito.
