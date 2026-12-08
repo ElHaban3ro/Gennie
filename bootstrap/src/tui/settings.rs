@@ -102,6 +102,34 @@ impl Form {
         )
     }
 
+    pub fn plugin_builder(source: Value, save: Save) -> Self {
+        let mut form = Self::new(
+            "Constructor de plugins",
+            source,
+            vec![
+                Field::text("model", "Modelo"),
+                Field::choice(
+                    "effort",
+                    "Esfuerzo",
+                    &[
+                        ("Bajo", "low"),
+                        ("Medio", "medium"),
+                        ("Alto", "high"),
+                        ("Muy alto", "xhigh"),
+                        ("Máximo", "max"),
+                        ("Ultra", "ultra"),
+                    ],
+                ),
+            ],
+            save,
+        );
+        form.notice = Some(
+            "Se aplica a las próximas construcciones. El modelo del chat se configura por separado."
+                .into(),
+        );
+        form
+    }
+
     pub fn voice(source: api::VoiceSettings, save: Save) -> Self {
         Self::new(
             "Voz de salida",

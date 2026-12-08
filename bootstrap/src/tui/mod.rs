@@ -950,7 +950,12 @@ impl App {
                 if self.selected_row().is_some_and(|row| {
                     matches!(
                         row.id.as_str(),
-                        "profile" | "assistant" | "voice" | "dictation" | "telegram"
+                        "profile"
+                            | "assistant"
+                            | "plugin_builder"
+                            | "voice"
+                            | "dictation"
+                            | "telegram"
                     )
                 }) {
                     self.edit_selected_settings();
@@ -1062,7 +1067,7 @@ fn merge_history(messages: &mut Vec<ChatEntry>, page: Vec<ChatEntry>) {
 fn catalogue_index(page: Page) -> Option<usize> {
     match page {
         Page::Plugins => Some(0),
-        Page::Architects => Some(1),
+        Page::Architects | Page::Settings => Some(1),
         _ => None,
     }
 }
@@ -1169,7 +1174,8 @@ mod tests {
             },
             ..Snapshot::default()
         }));
-        app.open_page(Page::Settings);
+        app.page = Page::Settings;
+        app.focus = Focus::List;
         app.selected = app
             .rows()
             .iter()
@@ -1192,10 +1198,60 @@ mod tests {
             }),
             ..Default::default()
         }));
-        app.open_page(Page::Settings);
+        app.page = Page::Settings;
+        app.focus = Focus::List;
         app.event(Event::Key(KeyEvent::from(KeyCode::Enter)));
         assert!(matches!(&app.modal, Some(Modal::Edit { title, input, .. })
             if title == "Nombre del asistente" && input.text == "Gennie"));
+    }
+
+    #[test]
+    fn builder_settings_are_visible_on_selection_and_editable_with_enter() {
+        let mut app = App::new(Arc::new(Snapshot::default()));
+        app.page = Page::Settings;
+        app.focus = Focus::List;
+        app.catalogues[1] = Some(serde_json::json!({"profiles":[{
+            "id":"plugin_builder", "model":"gpt-6.2-sol", "effort":"high"
+        }]}));
+        app.selected = app
+            .rows()
+            .iter()
+            .position(|row| row.id == "plugin_builder")
+            .unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = terminal.backend().buffer();
+        let lines: Vec<String> = screen
+            .content
+            .chunks(160)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        let model = lines
+            .iter()
+            .position(|line| line.contains("Modelo") && line.contains("gpt-6.2-sol"))
+            .expect("La selección debe mostrar el modelo guardado sin abrir un diálogo");
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("Esfuerzo") && line.contains("high"))
+        );
+        let edit = lines
+            .iter()
+            .position(|line| line.contains("Editar constructor de plugins"))
+            .expect("La acción de editar debe ser visible");
+        assert!(
+            edit < model,
+            "La acción debe estar junto a los campos, no al pie del terminal"
+        );
+        assert!(app.modal.is_none());
+        app.event(Event::Key(KeyEvent::from(KeyCode::Enter)));
+        let pending = app
+            .pending
+            .take()
+            .expect("Intro debe cargar el formulario del constructor");
+        let _ = pending.result.recv_timeout(Duration::from_secs(2)).unwrap();
+        pending.thread.join().unwrap();
     }
 
     #[test]

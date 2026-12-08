@@ -419,8 +419,18 @@ impl App {
         let body = if self.page == Page::Settings
             && let Some((label, _)) = self.primary_setting()
         {
-            let [fields, buttons] =
-                Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+            let (fields, buttons) = if self
+                .selected_row()
+                .is_some_and(|row| row.id == "plugin_builder")
+            {
+                let [buttons, fields] =
+                    Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(body);
+                (fields, buttons)
+            } else {
+                let [fields, buttons] =
+                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(body);
+                (fields, buttons)
+            };
             let width = label
                 .width()
                 .saturating_add(2)
@@ -1051,6 +1061,10 @@ fn record_lines(row: &Row) -> Vec<Line<'static>> {
             ],
         ),
         RowKind::Settings => match row.id.as_str() {
+            "plugin_builder" => (
+                &[("model", "Modelo"), ("effort", "Esfuerzo")],
+                &[("detalle", "Detalle")],
+            ),
             "telegram" => (
                 &[
                     ("estado", "Conexión"),

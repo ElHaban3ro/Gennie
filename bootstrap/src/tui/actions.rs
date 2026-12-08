@@ -119,7 +119,7 @@ fn refresh(page: Page) -> Action {
 pub(super) fn catalogue(page: Page) -> Result<Value> {
     match page {
         Page::Plugins => call(api::plugin_request, json!({"action":"list"})),
-        Page::Architects => call(api::architect_request, json!({"action":"list"})),
+        Page::Architects | Page::Settings => call(api::architect_request, json!({"action":"list"})),
         _ => unreachable!("la pantalla no tiene catálogo"),
     }
 }
@@ -198,6 +198,16 @@ impl App {
                         "assistant",
                         "Conversación y permisos",
                         json!(self.snapshot.assistant),
+                    ),
+                    setting(
+                        "plugin_builder",
+                        "Constructor de plugins",
+                        self.catalogues[1]
+                            .as_ref()
+                            .and_then(|value| value["profiles"].as_array())
+                            .and_then(|profiles| profiles.iter().find(|profile| profile["id"] == "plugin_builder"))
+                            .cloned()
+                            .unwrap_or_else(|| json!({"detalle":"Configuración pendiente de cargar. Abre la edición para volver a consultarla."})),
                     ),
                     setting("voice", "Voz de salida", json!(self.snapshot.voice)),
                     setting(
@@ -695,6 +705,11 @@ impl App {
                     );
                 }
             }
+            "plugin_builder" => add(
+                menu,
+                "Editar constructor de plugins",
+                plugin_builder_settings(api::architect_request),
+            ),
             "voice" => {
                 if let Some(s) = self.snapshot.voice.clone() {
                     add(
@@ -948,6 +963,28 @@ fn assignment_requests(menu: &mut Menu, record: &AssignmentRecord) {
         add(menu, label, request_form(label, proposals, data));
     }
 }
+fn plugin_builder_settings(request: Request) -> Action {
+    Action::Run(Box::new(move || {
+        let response = call(request, json!({"action":"get","id":"plugin_builder"}))?;
+        let profile = response["profile"].clone();
+        if !profile.is_object() {
+            return Err("No se pudo cargar la configuración del constructor de plugins".into());
+        }
+        Ok(Output::Open(Box::new(Action::Form(
+            settings::Form::plugin_builder(
+                profile,
+                Arc::new(move |text| {
+                    call(
+                        request,
+                        json!({"action":"save","profile":decode::<Value>(&text)?}),
+                    )?;
+                    Ok(Output::Refresh(Page::Settings))
+                }),
+            ),
+        ))))
+    }))
+}
+
 fn architect_actions(menu: &mut Menu, row: Option<Row>) {
     let request = api::architect_request;
     add(menu, "Recargar arquitectos", refresh(Page::Architects));
@@ -1013,6 +1050,19 @@ fn plugin_rows(catalogue: &Value) -> Vec<Row> {
             .as_array()
             .into_iter()
             .flatten()
+            .filter(move |item| {
+                if item["hidden"] == true {
+                    return false;
+                }
+                kind != RowKind::Job
+                    || item["state"] != "completed"
+                    || catalogue["catalogue_status"] != "ready"
+                    || catalogue["plugins"].as_array().is_none_or(|plugins| {
+                        plugins
+                            .iter()
+                            .any(|plugin| plugin["manifest"]["id"] == item["plugin_id"])
+                    })
+            })
             .map(move |item| {
                 let data = if kind == RowKind::Mcp && item["server"].is_object() {
                     &item["server"]
@@ -1276,4 +1326,91 @@ fn job_actions(menu: &mut Menu, row: Row) {
             }),
         ),
     );
+}
+
+#[cfg(test)]
+mod builder_settings_tests {
+    use super::*;
+
+    fn profile() -> Value {
+        json!({
+            "id":"plugin_builder", "name":"Constructor de plugins", "role":"helper",
+            "provider":"codex_chatgpt", "revision":7, "enabled":true,
+            "model":"gpt-6.1-terra", "effort":"medium",
+            "personality":"Personalidad guardada", "instructions":"Instrucciones guardadas",
+            "read_files":true, "write_files":false, "run_commands":true, "local_actions":true
+        })
+    }
+
+    fn request(text: String) -> Result<String> {
+        let value: Value = decode(&text)?;
+        match value["action"].as_str() {
+            Some("get") => {
+                assert_eq!(value["id"], "plugin_builder");
+                Ok(json!({"profile":profile()}).to_string())
+            }
+            Some("save") => {
+                let mut expected = profile();
+                expected["model"] = json!("gpt-6.2-sol");
+                expected["effort"] = json!("high");
+                assert_eq!(value["profile"], expected);
+                Ok(json!({"profile":expected}).to_string())
+            }
+            _ => Err("Petición no esperada".into()),
+        }
+    }
+
+    #[test]
+    fn edits_builder_model_and_effort_preserving_the_rest_of_its_profile() {
+        let Action::Run(load) = plugin_builder_settings(request) else {
+            panic!("La configuración debe cargarse fuera del bucle de entrada");
+        };
+        let Output::Open(action) = load().unwrap() else {
+            panic!("Debe abrir el formulario");
+        };
+        let Action::Form(mut form) = *action else {
+            panic!("No debe abrir un editor JSON");
+        };
+        assert_eq!(form.display(0), "gpt-6.1-terra");
+        assert_eq!(form.display(1), "Medio");
+        assert!(
+            form.note()
+                .contains("El modelo del chat se configura por separado")
+        );
+        form.change(true, true);
+        form.editing = Some(Editor::new("gpt-6.2-sol".into()));
+        form.finish_field().unwrap();
+        form.selected = 1;
+        form.change(true, false);
+        assert!(matches!(
+            (form.save)(form.payload()),
+            Ok(Output::Refresh(Page::Settings))
+        ));
+    }
+
+    #[test]
+    fn offers_builder_configuration_directly_in_settings() {
+        let mut app = App::new(Arc::new(api::Snapshot::default()));
+        app.page = Page::Settings;
+        app.selected = app
+            .rows()
+            .iter()
+            .position(|row| row.id == "plugin_builder")
+            .unwrap();
+        let (label, action) = app.primary_setting().unwrap();
+        assert_eq!(label, "Editar constructor de plugins");
+        assert!(matches!(action, Action::Run(_)));
+    }
+    #[test]
+    fn plugin_catalogue_hides_archived_history_without_inventing_an_empty_catalogue() {
+        let jobs = json!([{"id":1,"plugin_id":"gone","state":"completed"},{"id":2,"plugin_id":"pending","state":"waiting_user"},{"id":3,"plugin_id":"cancelled","state":"cancelled","hidden":true}]);
+        let ready = json!({"catalogue_status":"ready","plugins":[],"jobs":jobs});
+        let rows = plugin_rows(&ready);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "2");
+        let busy = json!({"catalogue_status":"busy","plugins":null,"jobs":[{"id":1,"plugin_id":"gone","state":"completed"}]});
+        assert_eq!(plugin_rows(&busy).len(), 1);
+        let published = json!({"catalogue_status":"ready","plugins":[{"manifest":{"id":"live","name":"Plugin"}}],"jobs":[{"id":1,"plugin_id":"live","state":"completed"}]});
+        assert_eq!(plugin_rows(&published).len(), 2);
+    }
 }
