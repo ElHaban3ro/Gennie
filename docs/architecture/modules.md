@@ -5,30 +5,30 @@
 | gennie-configs | Ajustes generales, modos e integraciones |
 | gennie-employees | Catálogo, nombre, avatar, configuración y permisos por empleado |
 | gennie-live | Interacción hablada local y transporte de GPT Live |
-| apps/tui | Pantallas, teclado, historial y ajustes en terminal |
+| apps/dashboard | Ventana local con resumen, historial, catálogos y ajustes |
 | gennie-config | Config/Secrets, .env y validación |
 | gennie-db | Una conexión SQLite compartida, transacciones y migraciones verificadas |
 | gennie-core | AppModule, AppState y Shutdown; independiente de apps/frontend |
-| gennie-presence | Historial y ConversationJournal |
+| gennie-presence | Datos de historial, ConversationJournal, preparación de respuestas y narración; sin ventanas |
 | gennie-transcription | Preferencias, atajo, micrófono, archivos de audio, descarga verificada y helpers Nemotron |
 | gennie-telegram | Recepción HTTPS saliente de texto/adjuntos, catálogo privado de archivos, MCP contextual, usuarios aprobados, contexto por chat/tema y diario de entregas |
 | gennie-proactivity | Cliente de decisiones OpenRouter bajo demanda para Jev y OpenAI, sin rutinas automáticas |
 | gennie-llm | Preferencias, worker de conversación, proceso Codex app-server y thread_id |
-| gennie-tts | Preparación de respuestas y narración con Kokoro local o Inworld remoto, con audio en memoria |
+| gennie-tts | Preferencias y worker de voz: Kokoro local o Inworld remoto; audio no persistido |
 | gennie-mcp | Biblioteca MCP reutilizable, registro/contexto de cancelación y transporte privado sin datos de negocio |
 | gennie-browser | Contexto Patchright persistente y proceso Node propios; apertura desde la API Rust y 24 herramientas MCP comparten el controlador; referencias, imágenes, HTTP de sesión, artifacts y recetas verificadas; diario SQLite de intentos web (D-044) |
 | gennie-plugins | Constructor Codex aislado bajo demanda, candidatos y trabajos/outbox entregados al bot para el chat de origen; sin scheduler |
 | gennie-assignments | Planes, propuestas y políticas de ejecución local explícita, calendario/diario y herramientas de registro; resultados por el bot elegidos por el usuario |
 | bootstrap / gennie_backend | Composición, API Rust, runtime serial y secuencia de cierre |
-| gennie (binario) | TUI y entradas de helpers de audio/inferencia y MCP |
+| gennie (binario) | Dashboard y entradas de helpers de audio/inferencia y MCP |
 
 Cada encargo conserva una identidad de instancia independiente de su número y revisión. Los trabajos de preparación usan esa identidad para no confundirse con trabajos de encargos eliminados; los trabajos anteriores solo se asocian si coinciden el origen y el objetivo y su creación es posterior a la del encargo.
 
 El grafo es acíclico; composición en bootstrap. Presence depende de llm para el trait público del diario, core y db. Bootstrap inyecta ese diario y conecta transcription, llm y tts. Los detalles de proveedor no entran en widgets. [Reglas de módulos](../rules/modules.md).
 
-Presence mantiene las migraciones históricas y el catálogo `presence_conversations`, `presence_current_conversation` y `presence_history`. Employees importa la apariencia de perfil durante la actualización. Configs administra `modules` y `system_modes`. Kernel no posee tablas de producto.
+Presence mantiene las migraciones históricas y catálogo `presence_conversations`, `presence_current_conversation`, `presence_history`; no borrar tablas de apariencia ni alterar checksums por retirar su interfaz. Bootstrap posee `modules`; cada app conserva sus preferencias. Kernel no posee tablas de producto.
 
-La TUI ejecuta operaciones asíncronas de `bootstrap/src/api.rs` y lee el estado publicado. `runtime.rs` posee controladores y workers, y cierra recursos antes de SQLite.
+El dashboard ejecuta operaciones asíncronas de `bootstrap/src/api.rs` y lee el estado publicado. `runtime.rs` posee controladores y workers, y cierra recursos antes de SQLite.
 
 Dictado envía frases finalizadas al modo de conversación de llm. La selección de historial es de lectura y no reactiva un hilo. Renombrar/eliminar son locales; Codex conserva sus hilos. La narración usa texto de respuesta y cola acotada, sin persistir audio. [Historial](../decisions/chat-history.md), [conversación](../decisions/llm-conversation.md), [voz](../decisions/tts.md).
 
