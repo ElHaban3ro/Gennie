@@ -1,6 +1,6 @@
 # Arquitectura vigente
 
-Gennie ejecuta un dashboard de escritorio y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. El producto no abre HTTP entrante. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
+Gennie ejecuta un dashboard web local y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. La interfaz HTTP está limitada a loopback. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
 
 ```text
 apps/dashboard → API Rust (bootstrap/src/api.rs) → runtime.rs
@@ -18,7 +18,7 @@ transcription / llm / tts → core, db
 core → config, db
 ```
 
-La app de escritorio posee el bucle de la ventana y su puente IPC local. Un worker llama a la API Rust de bootstrap fuera del hilo visual. El coordinador serializa operaciones, publica el estado y consulta los controladores. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
+Dashboard sirve los recursos compilados y una ruta HTTP en loopback con una política de acceso separada. Una cola acotada comunica el servidor con un worker que llama a la API Rust de bootstrap. El coordinador serializa operaciones, publica el estado y consulta los controladores. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
 
 `apps/presence` conserva historial, preparación de respuestas y narración. Su diario se inyecta al worker LLM mediante `ConversationJournal`; activación local y de proveedor comparten transacción. Mensajes finalizados se guardan antes de confirmarse. Leer otro chat no cambia el activo. [D-024](../decisions/chat-history.md).
 
@@ -41,14 +41,14 @@ Desarrollo con `cargo run`. Distribución con `cargo build --release --locked`. 
 Proactivity añade un cliente de decisiones de OpenRouter bajo demanda, con modelos Jev y OpenAI seleccionados por el llamador. La clave es opcional, separada de AppState; arrancar no consulta la red ni observa encargos.
 
 
-[Fuentes MCP externas D-028](../decisions/mcp-plugins.md): backend de configuración/permisos/catálogo en Plugins y cliente stdio/HTTP bajo demanda de LLM, sin inferencia ni conversación del usuario. La tabla 0006 conserva los trabajos anteriores; no hay listener HTTP del producto ni conexiones al arrancar. plugin_mcp_catalog/plugin_mcp_run permiten uso por el bot bajo permisos guardados. La TUI integra conexión, permisos, ficha y pruebas manuales en Plugins; diario persistido de resultados inciertos y revisión humana integrados. Los límites vigentes de interacción nativa, semántica y equivalencias entre fuentes están en la [auditoría del plan](../verification/plan-audit.md).
+[Fuentes MCP externas D-028](../decisions/mcp-plugins.md): backend de configuración/permisos/catálogo en Plugins y cliente stdio/HTTP bajo demanda de LLM, sin inferencia ni conversación del usuario. La tabla 0006 conserva los trabajos anteriores; las fuentes se conectan bajo demanda. plugin_mcp_catalog/plugin_mcp_run permiten uso por el bot bajo permisos guardados. Dashboard integra conexión, permisos y ficha en Plugins. El diario conserva los resultados inciertos para revisión humana. Los límites vigentes de interacción nativa, semántica y equivalencias entre fuentes están en la [auditoría del plan](../verification/plan-audit.md).
 
 
 Desde D-058, llm_architect_prompts conserva la personalidad e instrucciones completas de cada instancia; la configuración mostrada por la ficha es la utilizada en las llamadas, con capacidades y contratos de operación separados. Las instrucciones anteriores se materializan una sola vez y se preservan las ediciones del usuario.
 
 `employees` posee el catálogo de perfiles y la configuración por instancia. El chat, el constructor, la guía y Telegram conservan los identificadores de perfil vigentes. `presence` posee conversaciones, mensajes, citas, recibos de historial y evidencia de herramientas. Bootstrap traduce eventos y compone los módulos con una sola conexión SQLite.
 
-`configs` administra los modos y la activación de integraciones. `llm` selecciona el modo de conversación, `transcription` el motor de dictado y `tts` el motor de síntesis. `live` coordina el modo Codex mediante señalización en tiempo real y el modo local mediante dictado y narración. La TUI consume la interfaz Rust de bootstrap.
+`configs` administra los modos y la activación de integraciones. `llm` selecciona el modo de conversación, `transcription` el motor de dictado y `tts` el motor de síntesis. `live` coordina el modo Codex mediante señalización en tiempo real y el modo local mediante dictado y narración. Dashboard consume la interfaz Rust de bootstrap.
 
 Encargos y Plugins se crean por separado. La preparación web desde un encargo es una acción explícita y un plugin puede construirse desde un chat sin registrar un encargo. Vincular un método conserva los permisos y políticas de ejecución existentes.
 

@@ -42,6 +42,8 @@ La migración 0007 de presence añade `floating_visible` booleano NOT NULL con D
 
 ## Catálogo de conversaciones
 
+El borrado de todo el catálogo usa una sola transacción de Presence para eliminar los mensajes y marcar las conversaciones con una nueva época de entrega. Las respuestas tardías conservan el límite del borrado individual. El proveedor mantiene sus propios datos.
+
 La migración 0008 de presence crea `presence_conversations` (ID local, proveedor/hilo opcionales, título, fechas y estado del título automático) y `presence_current_conversation` (chat activo). Reconstruye `presence_history` conservando ID, emisor, texto y fecha y añade `conversation_id` obligatorio con FK e índice por conversación/orden. Todas las filas previas pertenecen a «Historial anterior», sin vínculo inventado con Codex; una instalación vacía no crea esa entrada. Las migraciones 0001..0007 siguen inmutables.
 
 Bootstrap inyecta un `ConversationJournal` implementado por presence. Su activación recibe una conexión prestada dentro de la transacción de llm: catálogo, selección local e ID de proveedor confirman o revierten juntos. Ningún módulo consulta implícitamente tablas ajenas ni kernel conoce este contrato. El aviso de cambios se emite después del commit. Cada mensaje final se escribe junto con la fecha de actividad, sin convertir su contenido en título. Errores nuevos usan `system`; los datos antiguos no se reclasifican sin evidencia. Ver [D-024](../decisions/chat-history.md).
@@ -171,7 +173,7 @@ La migración 0010 de plugins guarda las fichas de trabajos cancelados retiradas
 
 ## Propiedad de perfiles y ajustes generales
 
-La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisión de cada empleado. La migración del catálogo mantiene el espacio histórico `llm/0017` para leer perfiles y conservar las FK de recibos previos. `employees/0001` importa la apariencia de Presence tras completar sus migraciones, conserva la personalización del nombre del chat y retira los campos de perfil de Presence. El historial solo conserva el ID del ámbito y la relación con la conversación. `presence_tool_uses` sigue asociando llamadas por turno y mensaje.
+La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisión de cada empleado. El formulario del asistente principal confirma el modelo, el esfuerzo y cualquier cambio de imagen en una sola revisión. La migración del catálogo mantiene el espacio histórico `llm/0017` para leer perfiles y conservar las FK de recibos previos. `employees/0001` importa la apariencia de Presence tras completar sus migraciones, conserva la personalización del nombre del chat y retira los campos de perfil de Presence. El historial solo conserva el ID del ámbito y la relación con la conversación. `presence_tool_uses` sigue asociando llamadas por turno y mensaje.
 
 `configs` conserva el espacio de migraciones `bootstrap` para `modules` y `system_modes`. La nueva migración retira las entradas de Decisions y Recordatorios del registro. Las tablas de datos de instalaciones anteriores se preservan.
 

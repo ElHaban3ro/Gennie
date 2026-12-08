@@ -3,9 +3,13 @@
 ## Verificación del dashboard
 
 - Formato: `cargo fmt --all -- --check`. Pruebas: `cargo test --workspace --locked`. Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
-- Usar una base temporal. Abrir con `cargo run`, comprobar Resumen y la navegación de la ventana, recorrer los estados vacíos y verificar cierre del backend.
-- Comprobar que los catálogos muestran la evidencia devuelta por bootstrap. En Ajustes, guardar el nombre, cerrar y abrir con la misma base para comprobar persistencia.
-- Verificar servicios reales de audio, navegador, MCP y proveedor por separado de la prueba visual, según permisos y plataforma. Usar perfiles temporales y evitar inferencia durante la revisión del dashboard.
+- Arrancar con base y puerto temporales. Comprobar recursos, rechazo de orígenes ajenos, acceso directo en loopback, acceso opcional con token, respuestas JSON y cierre con Ctrl+C.
+- En navegador, verificar navegación, edición de empleados, creación, edición y eliminación de encargos, eliminación de plugins y confirmación del borrado de conversaciones.
+- Confirmar que los fallos conservan formularios y que los cambios de voz y dictado muestran recibo del backend. Separar la inspección de controles de las sondas reales de micrófono, modelos y proveedor.
+
+La sonda `node scripts/probes/dashboard_web.mjs` usa el binario de desarrollo compilado, Chromium de prueba, SQLite temporal y un puerto efímero. Verifica formularios y persistencia de empleados, encargos, fuentes MCP, configuración general y borrado de chats. La eliminación de plugins web y el control Live se comprueban en el navegador con respuestas controladas. Las pruebas Rust de Browser y Live cubren sus contratos por separado. Para elegir el Chromium de prueba usa `GENNIE_DASHBOARD_TEST_CHROMIUM` y para elegir su instalación de Patchright usa `GENNIE_DASHBOARD_TEST_BROWSER`.
+
+La sonda web también verifica la miniatura y el logo grande de un plugin con una imagen controlada. En macOS comprueba el icono real de Notas con datos temporales y sin abrir la app. Las pruebas del resolver cubren la normalización del origen y la selección del icono anunciado.
 
 Las referencias al escritorio anterior conservan evidencia histórica. Sus lanzadores, widgets y sondas visuales se retiraron con la migración.
 

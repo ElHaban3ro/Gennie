@@ -131,5 +131,8 @@ Telegram pasa a depender explícitamente de `ring` 0.17.14 para volver a verific
 
 ## Dashboard de escritorio (2026-12-08)
 
-- [Tao 0.38.0](https://crates.io/crates/tao/0.38.0) aloja la ventana (Apache-2.0, Rust 1.92). [Wry 0.58.2](https://crates.io/crates/wry/0.58.2) usa la vista web del sistema (Apache-2.0 o MIT, Rust 1.92). Se conservan sus features de plataforma para AppKit/WKWebView en macOS, GTK/WebKitGTK en Linux y WebView2 en Windows. El dashboard configura el esquema de recursos y el IPC local de Wry. Se revisaron las [publicaciones del mantenedor](https://tauri.app/release/) al seleccionar las versiones.
+- El dashboard web reemplaza Tao y Wry por [Axum 0.8.9](https://docs.rs/crate/axum/0.8.9) y [Tokio 1.53.2](https://crates.io/crates/tokio/1.53.2), mantenidos en tokio-rs y licenciados bajo MIT. Axum aporta HTTP/1 y JSON. Tokio ya estaba en el lockfile; se habilitan el runtime, red, señales, colas y plazos. Axum declara Rust 1.80 y el workspace conserva Rust 1.92. Los recursos React siguen embebidos.
+- Para logos, dashboard reutiliza Reqwest 0.12.28, Image 0.25.10 con decodificación ICO y Regex 1.13.1, ya presentes en el lockfile. En macOS reutiliza los bindings [objc2 AppKit](https://docs.rs/objc2-app-kit/0.3.2) y [Foundation](https://docs.rs/objc2-foundation/0.3.2) para consultar los iconos de apps instaladas. La operación queda en dashboard y no añade una ventana.
+
+
 - El frontend usa las fuentes Geist de Fontsource, componentes del [registro ShadCN para Vite](https://ui.shadcn.com/docs/installation/vite), React, Tailwind, Lucide y el renderizador Markdown. Los manifiestos y lockfiles fijan las versiones. Vite y Node se usan durante la compilación. El binario distribuye sus recursos estáticos.
