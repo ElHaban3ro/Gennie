@@ -1,6 +1,7 @@
 mod dashboard;
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
+    let mut web_options = (4173, false);
     if let Some(flag) = arguments.next() {
         if flag == "--mcp" {
             let result = (|| -> gennie_core::Result<()> {
@@ -69,11 +70,31 @@ fn main() {
             }
             return;
         }
-        eprintln!("Argumento no reconocido");
-        std::process::exit(1);
+        let Some(options) = parse_web_options(std::iter::once(flag).chain(arguments)) else {
+            eprintln!("Uso: gennie [--web-port PUERTO] [--web-auth]");
+            std::process::exit(1);
+        };
+        web_options = options;
     }
-    if let Err(error) = dashboard::run() {
+    if let Err(error) = dashboard::run(web_options.0, web_options.1) {
         eprintln!("Gennie: {error}");
         std::process::exit(1);
     }
+}
+
+fn parse_web_options(
+    mut arguments: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<(u16, bool)> {
+    let mut port = None;
+    let mut require_token = false;
+    while let Some(flag) = arguments.next() {
+        match flag.to_str()? {
+            "--web-port" if port.is_none() => {
+                port = Some(arguments.next()?.to_str()?.parse().ok()?)
+            }
+            "--web-auth" if !require_token => require_token = true,
+            _ => return None,
+        }
+    }
+    Some((port.unwrap_or(4173), require_token))
 }

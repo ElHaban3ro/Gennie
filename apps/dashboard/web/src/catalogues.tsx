@@ -1,14 +1,21 @@
 import { useEffect, useState } from "react"
-import { Boxes, Globe2, Plug, RefreshCw, Users } from "lucide-react"
+import { Boxes, Globe2, Network, RefreshCw, Users } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
+import { Select } from "@/components/ui/select"
 import { Card } from "@/components/ui/card"
+import { CheckboxField } from "@/components/ui/checkbox"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { type EmployeeCatalogue, type PluginCatalogue, request } from "./bridge"
+import { type Employee, type EmployeeCatalogue, type McpSource, type PluginCatalogue, request } from "./bridge"
 import { Empty, Status, type Tone } from "./overview"
+import { ConfirmAction } from "./confirm-action"
+import { SourceLogo, webLogo } from "./source-logo"
+import { Input } from "@/components/ui/input"
+import { Label } from "@/components/ui/label"
+import { Textarea } from "@/components/ui/textarea"
 
 function useCatalogue<T>(kind: "plugins" | "employees") {
   const [data, setData] = useState<T>()
@@ -29,20 +36,61 @@ function useCatalogue<T>(kind: "plugins" | "employees") {
 
 const pluginStatus: Record<string, [string, Tone]> = {
   completed: ["Completado", "good"], running: ["En curso", "open"], queued: ["En cola", "neutral"],
-  failed: ["Fallido", "error"], cancelled: ["Cancelado", "neutral"], waiting: ["En espera", "warn"],
+  failed: ["Fallido", "error"], cancelled: ["Cancelado", "neutral"], waiting_user: ["Espera intervención", "warn"],
+  interrupted: ["Interrumpido", "warn"], blocked: ["Bloqueado", "error"], verified: ["Verificado", "good"],
 }
 const roles: Record<string, string> = { bot: "Asistente", helper: "Constructor", guide: "Guía" }
 
-export function Plugins({ browserEnabled, busy, onBrowser }: { browserEnabled: boolean; busy: boolean; onBrowser: () => void }) {
+export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
+  browserEnabled: boolean; busy: boolean; onBrowser: () => void; activeChat: string | null
+}) {
   const { data, error, loading, reload } = useCatalogue<PluginCatalogue>("plugins")
-  const [detail, setDetail] = useState<{ label: string; description: string } | null>(null)
+  const [detail, setDetail] = useState<{ label: string; description: string; website?: string } | null>(null)
+  const [mcp, setMcp] = useState<McpSource | null>(null)
+  const [operationError, setOperationError] = useState("")
+  const [pending, setPending] = useState(false)
+  const [editor, setEditor] = useState<{ title: string; text: string; save: (value: unknown) => Record<string, unknown>; showResult?: boolean } | null>(null)
+  const [pluginTools, setPluginTools] = useState<{ id: string; label: string; revision: number; origin?: string; functions: string[] } | null>(null)
+  async function change(change: Record<string, unknown>, refresh = true) {
+    setPending(true)
+    setOperationError("")
+    try {
+      const result = await request<Record<string, unknown>>({ action: "plugin_change", change })
+      if (refresh) reload()
+      return result
+    } catch (error) {
+      setOperationError((error as Error).message)
+      throw error
+    } finally {
+      setPending(false)
+    }
+  }
+  async function openSource(id: string) {
+    try {
+      const result = await change({ action: "mcp_get", server_id: id }, false)
+      setMcp(result.server as McpSource)
+    } catch { /* El error se muestra en el catálogo. */ }
+  }
+  function editSource(source: McpSource | null) {
+    setEditor({ title: source ? "Editar fuente MCP" : "Nueva fuente MCP",
+      text: JSON.stringify(source?.specification ?? { id: "", name: "", connection: { type: "stdio", command: "", args: [], env_vars: [] }, timeout_seconds: 30 }, null, 2),
+      save: specification => ({ action: "mcp_save", specification, expected_revision: source?.revision ?? 0 }),
+    })
+  }
+  function operation(title: string, action: string, defaults: Record<string, unknown>, fixed: Record<string, unknown>) {
+    setMcp(null)
+    setPluginTools(null)
+    setOperationError("")
+    setEditor({ title, text: JSON.stringify(defaults, null, 2),
+      save: value => ({ ...(value as Record<string, unknown>), ...fixed, action }), showResult: true })
+  }
   const plugins = data?.plugins ?? []
   const jobs = (data?.jobs ?? []).filter(job => !job.hidden &&
     (job.state !== "completed" || data?.catalogue_status !== "ready" || !data.plugins || plugins.some(plugin => plugin.manifest.id === job.plugin_id)))
-  const webAvailable = !data?.catalogue_status || data.catalogue_status === "ready"
+  const webAvailable = data?.catalogue_status === "ready"
 
   return <div className="grid gap-4">
-    {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
+    {(error || operationError) && <Alert variant="destructive"><AlertDescription>{error || operationError}</AlertDescription></Alert>}
     <Card className="surface">
       <div className="surface-header">
         <h2 className="section-title"><Boxes size={15} className="subtle" /> Catálogo</h2>
@@ -56,67 +104,336 @@ export function Plugins({ browserEnabled, busy, onBrowser }: { browserEnabled: b
         <TabsContent value="web">
           {!webAvailable ? <Empty icon={Globe2} title="Catálogo web no disponible" description="Actualiza el catálogo para comprobar su estado." />
             : !plugins.length ? <Empty icon={Globe2} title="Sin plugins web publicados" description="Puedes pedir a Gennie que prepare uno desde el chat." />
-            : <div className="divide-y">{plugins.map(({ manifest }) => {
+            : <div className="divide-y">{plugins.map(({ manifest, revision }) => {
               const label = manifest.name || manifest.title || manifest.display_name || manifest.id
-              return <Button key={manifest.id} variant="ghost" className="h-auto min-h-12 w-full justify-start gap-3 rounded-none px-4" onClick={() => setDetail({ label, description: manifest.description || manifest.id })}>
-                <Globe2 className="subtle" /> <span className="min-w-0 flex-1 truncate text-left">{label}</span><Status label="Publicado" tone="good" />
+              return <div key={manifest.id} className="flex flex-wrap items-center gap-2 px-3 py-1"><Button variant="ghost" className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-3 px-2" onClick={() => setDetail({ label, description: manifest.description || manifest.id, website: manifest.origin ?? "" })}>
+                <SourceLogo source={webLogo(manifest.origin)} name={label} /> <span className="min-w-0 flex-1 truncate text-left">{label}</span><Status label="Publicado" tone="good" />
               </Button>
+              <Button size="sm" variant="outline" disabled={pending} onClick={() => setPluginTools({
+                id: manifest.id, label, revision, origin: manifest.origin, functions: manifest.functions?.map(item => item.name) ?? [],
+              })}>Funciones</Button>
+              <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
+                try {
+                  const result = await change({ action: "web_attempts", plugin_id: manifest.id, after: null }, false)
+                  setDetail({ label: "Intentos web", description: JSON.stringify(result, null, 2) })
+                } catch { /* El aviso permanece visible. */ }
+              }}>Ver intentos</Button>
+              <Button size="sm" variant="outline" disabled={pending} onClick={() => setEditor({
+                title: "Editar manifiesto", text: JSON.stringify(manifest, null, 2),
+                save: value => ({ action: "save", manifest: { ...(value as Record<string, unknown>), id: manifest.id }, expected_revision: revision }),
+              })}>Editar</Button>
+              <ConfirmAction label="Eliminar plugin" description={`Se retirará «${label}» del catálogo web.`}
+                disabled={pending || !revision} onConfirm={async () => {
+                  await change({ action: "delete", plugin_id: manifest.id, expected_revision: revision })
+                  return true
+                }} />
+              </div>
             })}</div>}
         </TabsContent>
         <TabsContent value="mcp">
-          {!data.mcp_sources?.length ? <Empty icon={Plug} title="Sin fuentes MCP configuradas" />
+          <div className="border-b px-4 py-2"><Button size="sm" variant="outline" onClick={() => editSource(null)}>Añadir fuente MCP</Button></div>
+          {!data.mcp_sources?.length ? <Empty icon={Network} title="Sin fuentes MCP configuradas" />
             : <div className="divide-y">{data.mcp_sources.map(item => {
               const source = item.server ?? item
               return <div key={source.id} className="flex min-h-12 items-center gap-3 px-4 py-2">
-                <Plug size={16} className="subtle" /><span className="min-w-0 flex-1 truncate font-medium">{source.label || source.name || source.id}</span>
+                <span className="icon-tile"><Network size={16} /></span><span className="min-w-0 flex-1 truncate font-medium">{source.label || source.name || source.id}</span>
                 <Status label={source.enabled === false ? "Desactivada" : "Configurada"} />
+                <Button size="sm" variant="outline" disabled={pending} onClick={() => void openSource(source.id)}>Gestionar</Button>
+                <ConfirmAction label="Eliminar fuente" disabled={pending || !source.revision} description={`Se retirará «${source.label || source.name || source.id}» de las fuentes MCP.`}
+                  onConfirm={async () => { await change({ action: "mcp_delete", server_id: source.id, expected_revision: source.revision }); return true }} />
               </div>
             })}</div>}
         </TabsContent>
         <TabsContent value="builds">
+          {webAvailable && <div className="border-b px-4 py-2"><Button size="sm" variant="outline" disabled={pending} onClick={() => {
+            const requestKey = crypto.randomUUID()
+            setEditor({ title: "Solicitar construcción", text: JSON.stringify({ plugin_id: "", origin: "", objective: "" }, null, 2),
+              save: value => ({ action: "build", trigger_conversation_id: activeChat === null ? null : Number(activeChat),
+                request: { ...(value as Record<string, unknown>), request_key: requestKey } }),
+            })
+          }}>Construir plugin web</Button></div>}
           {!jobs.length ? <Empty icon={Boxes} title="Sin construcciones visibles" />
-            : <Table><TableHeader><TableRow><TableHead className="pl-4">Plugin</TableHead><TableHead>Estado</TableHead></TableRow></TableHeader>
+            : <Table><TableHeader><TableRow><TableHead className="pl-4">Plugin</TableHead><TableHead>Estado</TableHead><TableHead>Acciones</TableHead></TableRow></TableHeader>
               <TableBody>{jobs.map(job => {
                 const [label, tone] = pluginStatus[job.state] ?? [job.state, "neutral"]
-                return <TableRow key={job.id}><TableCell className="pl-4">{job.plugin_id}</TableCell><TableCell><Status label={label} tone={tone} /></TableCell></TableRow>
+                return <TableRow key={job.id}><TableCell className="pl-4"><span className="flex items-center gap-2"><SourceLogo source={webLogo(job.origin)} name={job.plugin_id} />{job.plugin_id}</span></TableCell><TableCell><Status label={label} tone={tone} /></TableCell>
+                  <TableCell><div className="flex flex-wrap gap-2">
+                    <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
+                      try {
+                        const result = await change({ action: "get_job", job_id: Number(job.id) }, false)
+                        setDetail({ label: job.plugin_id, description: JSON.stringify(result, null, 2), website: job.origin ?? "" })
+                      } catch { /* El aviso permanece visible. */ }
+                    }}>Ver trabajo</Button>
+                    {(["running", "queued", "waiting_user", "interrupted", "blocked"].includes(job.state)) &&
+                      <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "cancel", job_id: Number(job.id) }).catch(() => {})}>Cancelar trabajo</Button>}
+                    {(["waiting_user", "interrupted", "blocked"].includes(job.state)) &&
+                      <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "resume", job_id: Number(job.id) }).catch(() => {})}>Continuar</Button>}
+                    {job.state === "waiting_user" && <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "connect", job_id: Number(job.id) }, false).catch(() => {})}>Abrir acceso web</Button>}
+                    <Button size="sm" variant="outline" disabled={pending} onClick={() =>
+                      operation("Revisar mensaje del constructor", "review_builder_message", { message_id: 0, resolution: "" }, { job_id: Number(job.id) })}>Revisar mensaje</Button>
+                    {job.state === "cancelled" && <Button size="sm" variant="outline" disabled={pending} onClick={() => void change({ action: "hide_cancelled_job", job_id: Number(job.id) }).catch(() => {})}>Ocultar</Button>}
+                  </div></TableCell></TableRow>
               })}</TableBody>
             </Table>}
         </TabsContent>
       </Tabs>}
     </Card>
     <Dialog open={!!detail} onOpenChange={open => { if (!open) setDetail(null) }}>
-      {detail && <DialogContent><DialogHeader><DialogTitle>{detail.label}</DialogTitle><DialogDescription className="whitespace-pre-wrap">{detail.description}</DialogDescription></DialogHeader></DialogContent>}
+      {detail && <DialogContent>
+        <DialogHeader className="flex-row items-start gap-4 pr-6 text-left">
+          {detail.website !== undefined && <SourceLogo source={webLogo(detail.website)} name={detail.label} size="size-18 rounded-xl text-2xl" />}
+          <div className="grid min-w-0 gap-2">
+            <DialogTitle>{detail.label}</DialogTitle>
+            <DialogDescription className="max-h-[65vh] overflow-auto break-words whitespace-pre-wrap">{detail.description}</DialogDescription>
+          </div>
+        </DialogHeader>
+      </DialogContent>}
+    </Dialog>
+    <Dialog open={!!pluginTools} onOpenChange={open => { if (!open) setPluginTools(null) }}>
+      {pluginTools && <DialogContent>
+        <DialogHeader className="flex-row items-start gap-4 pr-6 text-left">
+          <SourceLogo source={webLogo(pluginTools.origin)} name={pluginTools.label} size="size-18 rounded-xl text-2xl" />
+          <div className="grid min-w-0 gap-2">
+            <DialogTitle>{pluginTools.label}</DialogTitle>
+            <DialogDescription>Prueba funciones explícitamente o registra el resultado observado de un intento.</DialogDescription>
+          </div>
+        </DialogHeader>
+        <div className="flex flex-wrap gap-2">
+          {([["Preparar función", "prepare"], ["Verificar función", "verify"], ["Ejecutar función", "run"]] as const).map(([label, action]) =>
+            <Button key={action} size="sm" variant="outline" onClick={() => operation(label, action,
+              { function_name: pluginTools.functions[0] ?? "", arguments: {} },
+              { plugin_id: pluginTools.id, expected_revision: pluginTools.revision })}>{label}</Button>)}
+          <Button size="sm" variant="outline" onClick={() => operation("Resolver intento web", "web_reconcile",
+            { attempt_id: 0, expected_revision: 0, resolution: "" }, { plugin_id: pluginTools.id })}>Resolver intento</Button>
+          <Button size="sm" variant="outline" onClick={() => operation("Cerrar intento sin confirmación", "web_close_unconfirmed",
+            { attempt_id: 0, expected_revision: 0 }, { plugin_id: pluginTools.id })}>Cerrar intento sin confirmación</Button>
+        </div>
+      </DialogContent>}
+    </Dialog>
+    <Dialog open={!!mcp} onOpenChange={open => { if (!open) setMcp(null) }}>
+      {mcp && <DialogContent className="max-h-[85vh] overflow-auto">
+        <DialogHeader className="flex-row items-center gap-4 pr-6 text-left">
+          <span className="icon-tile size-14 shrink-0"><Network size={24} /></span>
+          <div className="grid min-w-0 gap-2">
+            <DialogTitle>{mcp.label || mcp.name || mcp.id}</DialogTitle>
+            <DialogDescription>Conexión y herramientas permitidas.</DialogDescription>
+          </div>
+        </DialogHeader>
+        <CheckboxField label="Activar fuente" checked={!!mcp.enabled} disabled={pending}
+          onCheckedChange={enabled => setMcp({ ...mcp, enabled })} />
+        <Label htmlFor="allowed-tools">Herramientas permitidas (una por línea)</Label>
+        <Textarea id="allowed-tools" value={(mcp.allowed_tools ?? []).join("\n")} onChange={event => setMcp({ ...mcp, allowed_tools: event.target.value.split("\n") })} />
+        {operationError && <p role="alert" className="text-destructive">{operationError}</p>}
+        <div className="flex flex-wrap gap-2">
+          <Button size="sm" variant="outline" disabled={pending} onClick={() => { editSource(mcp); setMcp(null) }}>Editar conexión</Button>
+          <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
+            try {
+              const result = await change({ action: "mcp_attempts", server_id: mcp.id, after: null }, false)
+              setMcp(null)
+              setDetail({ label: "Intentos MCP", description: JSON.stringify(result, null, 2) })
+            } catch { /* El diálogo muestra el error. */ }
+          }}>Ver intentos</Button>
+          <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
+            try { await change({ action: "mcp_connect", server_id: mcp.id, expected_revision: mcp.revision }); await openSource(mcp.id) } catch { /* El diálogo muestra el error. */ }
+          }}>Conectar</Button>
+          <Button size="sm" variant="outline" disabled={pending} onClick={async () => {
+            try { await change({ action: "mcp_disconnect", server_id: mcp.id }); await openSource(mcp.id) } catch { /* El diálogo muestra el error. */ }
+          }}>Desconectar</Button>
+          <Button size="sm" variant="outline" disabled={pending || !mcp.enabled} onClick={() =>
+            operation("Preparar llamada MCP", "mcp_prepare", { tool: mcp.allowed_tools?.[0] ?? "", arguments: {} },
+              { server_id: mcp.id, expected_revision: mcp.revision })}>Preparar llamada</Button>
+          <Button size="sm" variant="outline" disabled={pending || !mcp.enabled} onClick={() =>
+            operation("Ejecutar herramienta MCP", "mcp_run", { tool: mcp.allowed_tools?.[0] ?? "", arguments: {} },
+              { server_id: mcp.id, expected_revision: mcp.revision })}>Ejecutar herramienta</Button>
+          <Button size="sm" variant="outline" disabled={pending} onClick={() =>
+            operation("Resolver intento MCP", "mcp_reconcile", { attempt_id: 0, resolution: "" },
+              { server_id: mcp.id, expected_revision: mcp.revision })}>Resolver intento</Button>
+          <Button size="sm" disabled={pending} onClick={async () => {
+            try {
+              await change({ action: "mcp_permissions", server_id: mcp.id, expected_revision: mcp.revision,
+                allowed_tools: (mcp.allowed_tools ?? []).map(name => name.trim()).filter(Boolean), enabled: !!mcp.enabled })
+              setMcp(null)
+            } catch { /* El diálogo muestra el error. */ }
+          }}>Guardar permisos</Button>
+        </div>
+      </DialogContent>}
+    </Dialog>
+    <Dialog open={!!editor} onOpenChange={open => { if (!open && !pending) setEditor(null) }}>
+      {editor && <DialogContent className="max-h-[85vh] overflow-auto">
+        <DialogHeader><DialogTitle>{editor.title}</DialogTitle><DialogDescription>La configuración se valida al guardar.</DialogDescription></DialogHeader>
+        <form className="grid gap-3" onSubmit={async event => {
+          event.preventDefault()
+          try {
+            const data = JSON.parse(editor.text)
+            if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Escribe un objeto JSON.")
+            const result = await change(editor.save(data))
+            if (editor.showResult) setDetail({ label: editor.title, description: JSON.stringify(result, null, 2) })
+            setEditor(null)
+          } catch (error) { setOperationError((error as Error).message) }
+        }}>
+          <Label htmlFor="plugin-config">Configuración JSON</Label>
+          <Textarea id="plugin-config" rows={14} className="font-mono" value={editor.text} onChange={event => setEditor({ ...editor, text: event.target.value })} />
+          {operationError && <p role="alert" className="text-destructive">{operationError}</p>}
+          <Button size="sm" disabled={pending}>{editor.showResult ? editor.title : "Guardar"}</Button>
+        </form>
+      </DialogContent>}
     </Dialog>
   </div>
 }
 
-export function Employees() {
+const baseProfiles = ["gennie", "plugin_builder", "proactivity_guide"]
+
+const efforts = [
+  { value: "low", label: "Bajo" }, { value: "medium", label: "Medio" },
+  { value: "high", label: "Alto" }, { value: "xhigh", label: "Muy alto" },
+  { value: "max", label: "Máximo" }, { value: "ultra", label: "Ultra" },
+]
+
+export function Employees({ avatarRevision }: { avatarRevision: string | null }) {
   const { data, error, loading, reload } = useCatalogue<EmployeeCatalogue>("employees")
-  const [profile, setProfile] = useState<NonNullable<EmployeeCatalogue["profiles"]>[number] | null>(null)
+  const [draft, setDraft] = useState<Employee | null>(null)
+  const [creating, setCreating] = useState(false)
+  const [pending, setPending] = useState(false)
+  const [saveError, setSaveError] = useState("")
+  const [avatar, setAvatar] = useState<string | null>(null)
+  const [savedAvatar, setSavedAvatar] = useState<string | null>(null)
+  const [avatarError, setAvatarError] = useState("")
+  const [readingAvatar, setReadingAvatar] = useState(false)
+  const isAssistant = draft?.id === "gennie"
+  useEffect(() => {
+    setSavedAvatar(null)
+    if (!isAssistant || !avatarRevision) return
+    let current = true
+    request<string>({ action: "assistant_avatar", revision: avatarRevision }).then(
+      image => { if (current) setSavedAvatar(`data:image/png;base64,${image}`) },
+      error => { if (current) setAvatarError(error.message) },
+    )
+    return () => { current = false }
+  }, [isAssistant, avatarRevision])
+
+  function edit(profile?: Employee) {
+    setCreating(!profile)
+    setAvatar(null)
+    setAvatarError("")
+    setSaveError("")
+    setDraft(profile ?? {
+      id: "", name: "", role: "helper", revision: 1, enabled: true, provider: "codex_chatgpt",
+      model: "", effort: "medium", instructions: "", personality: "", read_files: false,
+      write_files: false, run_commands: false, local_actions: false,
+    })
+  }
+  async function save() {
+    if (!draft || readingAvatar) return
+    setPending(true)
+    setSaveError("")
+    try {
+      const profile = { ...draft, name: draft.name.trim(), model: draft.model.trim() }
+      const change = creating ? { action: "create", profile } : {
+        action: "save", profile, avatar: avatar === null ? null : (avatar.split(",")[1] ?? ""),
+      }
+      await request({ action: "employee_change", change })
+      setDraft(null)
+      reload()
+    } catch (error) {
+      setSaveError((error as Error).message)
+    } finally {
+      setPending(false)
+    }
+  }
   return <div className="grid gap-4">
     {error && <Alert variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
     <Card className="surface">
       <div className="surface-header"><h2 className="section-title"><Users size={15} className="subtle" /> Perfiles</h2>
-        <Button variant="ghost" size="icon-sm" disabled={loading} onClick={reload} aria-label="Actualizar empleados"><RefreshCw /></Button></div>
+        <div className="flex gap-2">
+          <Button variant="outline" size="sm" onClick={() => edit()}>Crear empleado</Button>
+          <Button variant="ghost" size="icon-sm" disabled={loading} onClick={reload} aria-label="Actualizar empleados"><RefreshCw /></Button>
+        </div>
+      </div>
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && (!data.profiles?.length
         ? <Empty icon={Users} title="Sin perfiles disponibles" />
         : <Table>
-          <TableHeader className="bg-[#fafafa]"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Estado</TableHead></TableRow></TableHeader>
+          <TableHeader className="bg-[#fafafa]"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead>Acciones</TableHead></TableRow></TableHeader>
           <TableBody>{data.profiles.map(item => <TableRow key={item.id}>
-            <TableCell className="pl-2"><Button variant="ghost" size="sm" onClick={() => setProfile(item)}>{item.name || item.id}</Button></TableCell>
-            <TableCell>{roles[item.role ?? ""] ?? item.role ?? "—"}</TableCell><TableCell className="mono-data">{item.model || "—"}</TableCell>
+            <TableCell className="pl-4">
+              <span className="font-medium">{item.name || item.id}</span>
+              {item.id === "gennie" && <span className="subtle block text-xs">Asistente principal</span>}
+            </TableCell>
+            <TableCell>{roles[item.role] ?? item.role}</TableCell><TableCell className="mono-data">{item.model || "—"}</TableCell>
+            <TableCell>{efforts.find(option => option.value === item.effort)?.label ?? item.effort ?? "—"}</TableCell>
             <TableCell><Status label={item.enabled ? "Activo" : "Desactivado"} tone={item.enabled ? "good" : "neutral"} /></TableCell>
+            <TableCell><div className="flex flex-wrap gap-2">
+              <Button variant="outline" size="sm" onClick={() => edit(item)} aria-label={`Editar ${item.name || item.id}`}>Editar</Button>
+              {!baseProfiles.includes(item.id) && <ConfirmAction label="Eliminar empleado" description={`Se retirará el perfil «${item.name || item.id}».`}
+                onConfirm={async () => {
+                  await request({ action: "employee_change", change: { action: "remove", id: item.id, revision: item.revision } })
+                  reload()
+                  return true
+                }} />}
+            </div></TableCell>
           </TableRow>)}</TableBody>
         </Table>)}
     </Card>
-    <Dialog open={!!profile} onOpenChange={open => { if (!open) setProfile(null) }}>
-      {profile && <DialogContent className="max-h-[85vh] overflow-auto">
-        <DialogHeader><DialogTitle>{profile.name || profile.id}</DialogTitle><DialogDescription>{roles[profile.role ?? ""] ?? profile.role}</DialogDescription></DialogHeader>
-        <dl className="divide-y rounded-md border">
-          <div className="flex justify-between px-3 py-2"><dt className="subtle">Modelo</dt><dd className="mono-data">{profile.model || "—"}</dd></div>
-          <div className="flex justify-between px-3 py-2"><dt className="subtle">Esfuerzo</dt><dd className="mono-data">{profile.effort || "—"}</dd></div>
-        </dl>
-        {!!profile.instructions && <section><h3 className="mb-2 font-medium">Instrucciones</h3><p className="whitespace-pre-wrap">{profile.instructions}</p></section>}
+    <Dialog open={!!draft} onOpenChange={open => { if (!open && !pending && !readingAvatar) setDraft(null) }}>
+      {draft && <DialogContent className="max-h-[85vh] overflow-auto">
+        <DialogHeader><DialogTitle>{creating ? "Crear empleado" : "Editar empleado"}</DialogTitle><DialogDescription>{creating ? "Configura el perfil del nuevo empleado." : isAssistant ? "El chat principal usa el modelo y el esfuerzo de este perfil." : draft.name}</DialogDescription></DialogHeader>
+        <form className="grid gap-3" onSubmit={event => { event.preventDefault(); void save() }}>
+          <div className="grid gap-2"><Label htmlFor="employee-name">Nombre</Label>
+            <Input id="employee-name" required maxLength={200} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></div>
+          {isAssistant && <div className="grid gap-2">
+            <Label htmlFor="employee-avatar">Imagen del asistente</Label>
+            {avatar !== "" && (avatar || savedAvatar) && <img className="size-16 rounded-full object-cover"
+              alt="Imagen del asistente" src={avatar ?? savedAvatar ?? undefined} />}
+            <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
+              <Input id="employee-avatar" type="file" accept="image/png,image/jpeg,image/webp"
+                disabled={pending || readingAvatar} onChange={event => {
+                  const file = event.target.files?.[0]
+                  if (!file) return
+                  setAvatarError("")
+                  if (file.size > 5 * 1024 * 1024) {
+                    setAvatarError("La imagen debe pesar como máximo 5 MB.")
+                    return
+                  }
+                  const reader = new FileReader()
+                  setReadingAvatar(true)
+                  reader.onload = () => { setAvatar(String(reader.result)); setReadingAvatar(false) }
+                  reader.onerror = () => { setAvatarError("No se pudo leer la imagen."); setReadingAvatar(false) }
+                  reader.readAsDataURL(file)
+                }} />
+              <Button type="button" size="sm" variant="outline" disabled={pending || readingAvatar}
+                onClick={() => { setAvatar(""); setAvatarError("") }}>Restaurar imagen</Button>
+            </div>
+            {avatarError && <p role="alert" className="text-destructive">{avatarError}</p>}
+          </div>}
+          {!baseProfiles.includes(draft.id) && <div className="grid gap-2"><Label htmlFor="employee-role">Rol</Label>
+            <Input id="employee-role" required value={draft.role} onChange={event => setDraft({ ...draft, role: event.target.value })} /></div>}
+          <div className="grid gap-2"><Label htmlFor="employee-model">Modelo</Label>
+            <Input id="employee-model" required maxLength={100} value={draft.model} onChange={event => setDraft({ ...draft, model: event.target.value })} /></div>
+          {draft.provider === "codex_chatgpt" && <div className="grid gap-2"><Label htmlFor="employee-effort">Esfuerzo</Label>
+            <Select id="employee-effort" value={draft.effort ?? ""} options={efforts} disabled={pending}
+              onValueChange={effort => setDraft({ ...draft, effort })} /></div>}
+          {!baseProfiles.includes(draft.id) && <div className="grid gap-2"><Label htmlFor="employee-provider">Proveedor</Label>
+            <Select id="employee-provider" value={draft.provider} disabled={pending}
+              options={[{ value: "codex_chatgpt", label: "Codex" }, { value: "openrouter_decisions", label: "OpenRouter" }]}
+              onValueChange={provider => {
+                if (provider === "openrouter_decisions") setDraft({ ...draft, provider: "openrouter_decisions", role: "guide",
+                  model: "typesafe/jev-1.14", effort: null, read_files: false, write_files: false, run_commands: false, local_actions: false })
+                else setDraft({ ...draft, provider: "codex_chatgpt", role: "helper", model: "", effort: "medium" })
+              }} /></div>}
+          <div className="grid gap-2"><Label htmlFor="employee-personality">Personalidad</Label>
+            <Textarea id="employee-personality" value={draft.personality} onChange={event => setDraft({ ...draft, personality: event.target.value })} /></div>
+          <div className="grid gap-2"><Label htmlFor="employee-instructions">Instrucciones</Label>
+            <Textarea id="employee-instructions" value={draft.instructions} onChange={event => setDraft({ ...draft, instructions: event.target.value })} /></div>
+          <fieldset className="grid gap-2"><legend className="mb-2 font-medium">Activación y permisos</legend>
+            {([
+              ["enabled", "Perfil activo"], ["read_files", "Leer archivos"], ["write_files", "Escribir archivos"],
+              ["run_commands", "Ejecutar comandos"], ["local_actions", "Control de aplicaciones"],
+            ] as const).map(([key, label]) => <CheckboxField key={key} label={label} checked={draft[key]}
+              disabled={pending || (key === "enabled" ? draft.id === "gennie" : draft.provider !== "codex_chatgpt")}
+              onCheckedChange={checked => setDraft({ ...draft, [key]: checked })} />)}
+          </fieldset>
+          {saveError && <p role="alert" className="text-destructive">{saveError}</p>}
+          <Button disabled={pending || readingAvatar || !draft.name.trim() || !draft.model.trim()}>{pending ? "Guardando…" : "Guardar empleado"}</Button>
+        </form>
       </DialogContent>}
     </Dialog>
   </div>

@@ -54,7 +54,6 @@
 
 .work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, .40fr); gap: 20px; align-items: start; }
 @media (max-width: 1040px) { .work-grid { grid-template-columns: minmax(0, 1fr); } }
-@media (max-width: 800px) { .desktop-label { display: none; } }
 
 .surface { @apply gap-0 overflow-hidden rounded-[9px] bg-white py-0 shadow-[0_1px_2px_#00000007]; }
 .tone-open { @apply border-transparent bg-[#eff5ff] text-[#235899]; }

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Abre el dashboard de Gennie o compila el binario de desarrollo.
+# Sirve el dashboard web de Gennie o compila el binario de desarrollo.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 if [[ $# -eq 0 ]]; then

@@ -46,10 +46,12 @@ rusqlite = { version = "=0.40.2", default-features = false, features = ["bundled
 sha2 = { version = "=0.11.0", default-features = false }
 dotenvy = "=0.15.7"
 
-tao = "=0.38.0"
-wry = "=0.58.2"
-signal-hook = "=0.3.18"
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "=1.53.2", features = ["macros", "rt", "net", "signal", "sync", "time"] }
 objc2 = { version = "=0.6.5", default-features = false, features = ["std"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false }
+objc2-foundation = { version = "=0.3.2", default-features = false }
+regex = "=1.13.1"
 
 # Evita dylibs de proc-macros con LINKEDIT desalineado en Rust 1.95/macOS 27.
 # Solo afecta herramientas de compilación, no cambia la optimización del producto.

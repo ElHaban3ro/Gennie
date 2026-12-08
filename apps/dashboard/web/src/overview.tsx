@@ -1,7 +1,7 @@
 import Markdown from "react-markdown"
 import {
   Activity, ArrowDownRight, ArrowRight, ArrowUpRight, AudioLines, CalendarClock, ChevronRight,
-  ClipboardList, Clock3, Database, Globe2, Inbox, MessageSquareText, Mic, Radio, SquareTerminal,
+  ClipboardList, Clock3, Globe2, Inbox, MessageSquareText, Mic, Radio, SquareTerminal,
   type LucideIcon,
 } from "lucide-react"
 import { Badge } from "@/components/ui/badge"
@@ -13,7 +13,10 @@ import {
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import type { Assignment, Conversation, Snapshot } from "./bridge"
 
+import { AssignmentIcon, assignmentLogo, SourceLogo } from "./source-logo"
+
 export type Tone = "open" | "good" | "warn" | "error" | "neutral"
+
 export const assignmentStates: Record<string, [string, Tone]> = {
   active: ["Activo", "open"],
   paused: ["Pausado", "warn"],
@@ -68,8 +71,8 @@ export function AssignmentTable({ items, zone, onOpen, empty }: {
         const [label, tone] = assignmentStates[item.status ?? ""] ?? ["Sin estado", "neutral"]
         return <TableRow key={item.id}>
           <TableCell className="max-w-0 py-1.5 pl-2">
-            <Button variant="ghost" size="sm" className="max-w-full justify-start px-2" onClick={() => onOpen(item)} title={item.title || undefined}>
-              <ClipboardList className="text-muted-foreground" /><span className="truncate">{item.title || "Encargo sin título"}</span>
+            <Button variant="ghost" size="sm" className="h-auto min-h-9 max-w-full justify-start gap-3 px-2 py-1" onClick={() => onOpen(item)} title={item.title || undefined}>
+              <AssignmentIcon item={item} /><span className="truncate">{item.title || "Encargo sin título"}</span>
             </Button>
           </TableCell>
           <TableCell><Status label={label} tone={tone} /></TableCell>
@@ -83,7 +86,8 @@ export function AssignmentTable({ items, zone, onOpen, empty }: {
   </Table>
 }
 
-export function AssignmentDetails({ item, zone, onClose }: { item: Assignment | null; zone: string; onClose: () => void }) {
+export function AssignmentDetails({ item, zone, onClose, children }: { item: Assignment | null; zone: string; onClose: () => void; children?: React.ReactNode }) {
+  const logo = item ? assignmentLogo(item) : null
   const fields = item ? [
     ["Estado", assignmentStates[item.status ?? ""]?.[0]],
     ["Prioridad", priorities[item.priority ?? ""]],
@@ -93,14 +97,18 @@ export function AssignmentDetails({ item, zone, onClose }: { item: Assignment | 
     ["Actualizado", date(item.updated_at, zone)],
   ].filter(([, value]) => value) : []
   return <Dialog open={!!item} onOpenChange={open => { if (!open) onClose() }}>
-    {item && <DialogContent>
-      <DialogHeader>
-        <DialogTitle>{item.title || "Encargo"}</DialogTitle>
-        <DialogDescription className="max-h-42 overflow-y-auto whitespace-pre-wrap">{item.description || "Detalle del encargo registrado."}</DialogDescription>
+    {item && <DialogContent className="max-h-[85vh] overflow-auto">
+      <DialogHeader className="flex-row items-start gap-3 pr-6 text-left">
+        {logo && <SourceLogo {...logo} size="size-16 rounded-xl text-xl" />}
+        <div className="grid min-w-0 gap-2">
+          <DialogTitle>{item.title || "Encargo"}</DialogTitle>
+          <DialogDescription className="max-h-42 overflow-y-auto whitespace-pre-wrap">{item.description || "Detalle del encargo registrado."}</DialogDescription>
+        </div>
       </DialogHeader>
       <dl className="divide-y rounded-md border">
         {fields.map(([label, value]) => <div key={label} className="grid grid-cols-[1fr_auto] gap-3 px-3 py-2"><dt className="subtle">{label}</dt><dd className="text-right">{value}</dd></div>)}
       </dl>
+      {children}
     </DialogContent>}
   </Dialog>
 }
@@ -116,13 +124,17 @@ const modelLabels: Record<string, [string, Tone]> = {
   unloaded: ["En espera", "neutral"], downloading: ["Descargando", "open"], loading: ["Cargando", "open"], failed: ["Error", "error"],
 }
 
-export function Services({ snapshot, onConnect, onSettings, busy }: {
-  snapshot: Snapshot; onConnect: () => void; onSettings?: () => void; busy: boolean
+export function modelStatus(status: string, fallback = status || "No disponible"): [string, Tone] {
+  return modelLabels[status.toLowerCase()] ?? [fallback, "neutral"]
+}
+
+export function Services({ snapshot, onConnect, onSettings, showConversationModel = true, busy }: {
+  snapshot: Snapshot; onConnect: () => void; onSettings?: () => void; showConversationModel?: boolean; busy: boolean
 }) {
   const model = (kind: string, enabled: boolean | null, fallback: string): [string, Tone] => {
     if (enabled === false) return modelLabels.disabled
     const local = snapshot.models.find(item => item.kind === kind)
-    return local ? modelLabels[local.state] ?? [fallback, "neutral"] : [fallback || "No disponible", "neutral"]
+    return local ? modelStatus(local.state, fallback || "No disponible") : modelStatus(fallback)
   }
   const integrations = snapshot.general?.integrations
   const hasConversation = integrations?.llm !== false
@@ -133,7 +145,7 @@ export function Services({ snapshot, onConnect, onSettings, busy }: {
     : telegram.startsWith("Conectando") ? ["Conectando…", "open"]
     : [telegram.length <= 23 ? telegram : "Revisar", connectionTone(telegram)]
   const rows: { title: string; detail: string; icon: LucideIcon; status: [string, Tone] }[] = [
-    { title: "Conversación", detail: snapshot.model || "Codex", icon: SquareTerminal, status: hasConversation ? [snapshot.connection, connectionTone(snapshot.connection)] : modelLabels.disabled },
+    { title: "Conversación", detail: showConversationModel ? snapshot.model || "Codex" : "Codex", icon: SquareTerminal, status: hasConversation ? [snapshot.connection, connectionTone(snapshot.connection)] : modelLabels.disabled },
     { title: "Dictado", detail: "Nemotron", icon: Mic, status: model("dictation", integrations?.transcription === false ? false : snapshot.dictation_enabled, snapshot.dictation_status) },
     { title: "Narración", detail: snapshot.voice_provider === "inworld" ? "Inworld" : "Kokoro", icon: AudioLines, status: model("voice", integrations?.tts === false ? false : snapshot.voice_enabled, snapshot.voice_status) },
     { title: "Telegram", detail: snapshot.telegram.username ? `@${snapshot.telegram.username}` : "Canal privado", icon: Radio,
@@ -192,7 +204,7 @@ export function Overview({ snapshot, onOpenAssignment, onOpenChat, onAssignments
   const upcoming = scheduled[0]
   const priority = [...snapshot.assignments].sort((a, b) =>
     Number(b.status === "active") - Number(a.status === "active") || b.updated_at.localeCompare(a.updated_at))
-  const browserEnabled = snapshot.general?.integrations.browser === true
+  const browserEnabled = snapshot.browser_available
 
   return <div className="grid gap-5">
     <Card className="surface grid grid-cols-3 divide-x" aria-label="Resumen del espacio">
@@ -225,7 +237,7 @@ export function Overview({ snapshot, onOpenAssignment, onOpenChat, onAssignments
           <div className="surface-header"><h2 className="section-title"><Clock3 size={15} className="subtle" /> Agenda</h2></div>
           {scheduled.length ? <div className="divide-y">{scheduled.slice(0, 3).map(item =>
             <Button key={item.id} variant="ghost" className="h-auto w-full justify-start gap-3 rounded-none px-4 py-2.5 text-left" onClick={() => onOpenAssignment(item)}>
-              <CalendarClock className="subtle" /><span className="min-w-0 flex-1"><span className="block truncate">{item.title || "Encargo"}</span>
+              <AssignmentIcon item={item} /><span className="min-w-0 flex-1"><span className="block truncate">{item.title || "Encargo"}</span>
                 <span className="mono-data subtle block">{item.next && date(item.next, snapshot.timezone)}</span></span><ArrowDownRight className="subtle" />
             </Button>)}</div>
             : <div className="subtle flex items-center gap-2.5 px-4 py-4 text-xs"><CalendarClock size={15} /> No hay ejecuciones programadas.</div>}
@@ -234,8 +246,4 @@ export function Overview({ snapshot, onOpenAssignment, onOpenChat, onAssignments
       </div>
     </div>
   </div>
-}
-
-export function LocalIndicator() {
-  return <div className="subtle flex items-center gap-2"><Database size={14} /><span className="desktop-label">Datos locales</span></div>
 }

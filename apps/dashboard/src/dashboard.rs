@@ -1,175 +1,218 @@
+mod access;
 mod bridge;
+mod logos;
 
-use std::{
-    borrow::Cow,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc::{self, TrySendError},
-    },
-    thread,
-    time::{Duration, Instant},
+use access::Access;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{DefaultBodyLimit, Request, State},
+    http::{StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
-use tao::{
-    dpi::LogicalSize,
-    event::{Event, WindowEvent},
-    event_loop::{ControlFlow, EventLoopBuilder},
-    platform::run_return::EventLoopExtRunReturn,
-    window::WindowBuilder,
+use gennie_backend::api;
+use serde_json::{Value, json};
+use std::{net::Ipv4Addr, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{mpsc, oneshot},
 };
-use wry::{NewWindowResponse, WebViewBuilder, http::Response};
 
-use bridge::{Reply, Request};
+const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const MAX_REQUEST_BYTES: usize = 7 * 1024 * 1024;
 
-#[cfg(windows)]
-const ORIGIN: &str = "http://gennie.localhost";
-#[cfg(not(windows))]
-const ORIGIN: &str = "gennie://localhost";
+struct Work {
+    command: bridge::Command,
+    reply: oneshot::Sender<Result<Value, String>>,
+}
 
-const POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'";
-const MAX_REQUEST_BYTES: usize = 128 * 1024;
+#[derive(Clone)]
+struct Server {
+    authority: String,
+    origin: String,
+    access: Access,
+    commands: mpsc::Sender<Option<Work>>,
+}
 
-pub(super) fn run() -> Result<(), String> {
-    let mut events = EventLoopBuilder::<Reply>::with_user_event().build();
-    let window = WindowBuilder::new()
-        .with_title("Gennie")
-        .with_inner_size(LogicalSize::new(1272, 850))
-        .with_min_inner_size(LogicalSize::new(700, 540))
-        .build(&events)
+pub(super) fn run(port: u16, require_token: bool) -> Result<(), String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
         .map_err(|error| error.to_string())?;
-    let (sender, receiver) = mpsc::sync_channel::<Request>(4);
-    let ipc_sender = sender.clone();
-    let rejected = events.create_proxy();
-    let webview = WebViewBuilder::new()
-        .with_url(format!("{ORIGIN}/"))
-        .with_devtools(false)
-        .with_custom_protocol("gennie".into(), |_, request| {
-            asset_response(request.uri().path())
-        })
-        .with_navigation_handler(|url| url == format!("{ORIGIN}/"))
-        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-        .with_ipc_handler(move |message| {
-            if message.body().len() > MAX_REQUEST_BYTES || !local_document(message.uri()) {
-                return;
-            }
-            if let Ok(request) = serde_json::from_str::<Request>(message.body())
-                && let Err(error) = ipc_sender.try_send(request)
-            {
-                let request = match error {
-                    TrySendError::Full(request) | TrySendError::Disconnected(request) => request,
-                };
-                let _ = rejected.send_event(Reply::new(
-                    request.id,
-                    Err("El dashboard está ocupado o se está cerrando".into()),
-                ));
-            }
-        });
+    runtime.block_on(serve(port, Access::new(require_token)?))
+}
 
-    #[cfg(target_os = "linux")]
-    let webview = {
-        use tao::platform::unix::WindowExtUnix;
-        use wry::WebViewBuilderExtUnix;
-        webview.build_gtk(
-            window
-                .default_vbox()
-                .ok_or("La ventana de Gennie no tiene un contenedor")?,
-        )
-    };
-    #[cfg(not(target_os = "linux"))]
-    let webview = webview.build(&window);
-    let webview = webview.map_err(|error| error.to_string())?;
-
+async fn serve(port: u16, access: Access) -> Result<(), String> {
     #[cfg(unix)]
-    let signal = Arc::new(AtomicBool::new(false));
-    #[cfg(unix)]
-    let signal_id = signal_hook::flag::register(signal_hook::consts::SIGINT, signal.clone())
-        .map_err(|error| error.to_string())?;
-
-    let updates = events.create_proxy();
-    let closing = Arc::new(AtomicBool::new(false));
-    let worker_closing = closing.clone();
-    let worker = thread::Builder::new()
-        .name("gennie-dashboard".into())
-        .spawn(move || bridge::serve(receiver, updates, worker_closing));
-    let worker = match worker {
-        Ok(worker) => worker,
-        Err(error) => {
-            #[cfg(unix)]
-            signal_hook::low_level::unregister(signal_id);
-            return Err(error.to_string());
+    let stop = {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(|error| error.to_string())?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(|error| error.to_string())?;
+        async move {
+            tokio::select! {
+                _ = interrupt.recv() => Ok(()),
+                _ = terminate.recv() => Ok(()),
+            }
         }
     };
-
-    let code = events.run_return(|event, _, control| {
-        *control = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(200));
-
-        #[cfg(unix)]
-        if signal.load(Ordering::Relaxed) {
-            *control = ControlFlow::Exit;
-            return;
-        }
-
-        match event {
-            Event::WindowEvent {
-                event: WindowEvent::CloseRequested,
-                ..
-            } => {
-                *control = ControlFlow::Exit;
+    #[cfg(not(unix))]
+    let stop = async {
+        tokio::signal::ctrl_c()
+            .await
+            .map_err(|error| error.to_string())
+    };
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+        .await
+        .map_err(|error| format!("No se pudo abrir el puerto web local {port}: {error}"))?;
+    let authority = listener
+        .local_addr()
+        .map_err(|error| error.to_string())?
+        .to_string();
+    let origin = format!("http://{authority}");
+    let (commands, mut queue) = mpsc::channel::<Option<Work>>(8);
+    let (ready, startup) = oneshot::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let start = bridge::initialize();
+        let started = start.is_ok();
+        let _ = ready.send(start);
+        if started {
+            while let Some(Some(work)) = queue.blocking_recv() {
+                let _ = work.reply.send(bridge::dispatch(work.command));
             }
-            Event::UserEvent(reply) => {
-                if let Ok(data) = serde_json::to_string(&reply)
-                    && let Ok(argument) = serde_json::to_string(&data)
-                    && webview
-                        .evaluate_script(&format!("window.gennieReceive?.(JSON.parse({argument}))"))
-                        .is_err()
-                {
-                    eprintln!(
-                        "event=dashboard_reply_failed module=dashboard version={}",
-                        env!("CARGO_PKG_VERSION")
-                    );
-                }
-            }
-            _ => {}
+            api::shutdown()?;
         }
+        Ok::<_, String>(())
     });
+    startup
+        .await
+        .map_err(|_| "El coordinador no pudo arrancar")??;
+    eprintln!("Abre Gennie en {}", access.location(&origin));
+    let state = Server {
+        authority,
+        origin,
+        access,
+        commands: commands.clone(),
+    };
+    let router = Router::new()
+        .route(
+            "/api/command",
+            post(command).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .fallback(get(asset_response))
+        .layer(middleware::from_fn_with_state(state.clone(), local_request))
+        .with_state(state);
+    // Al cerrar el listener se descartan conexiones inactivas y el worker termina sus operaciones.
+    let result = tokio::select! {
+        result = async { axum::serve(listener, router).await } => result.map_err(|error| error.to_string()),
+        result = stop => result,
+    };
+    let _ = commands.send(None).await;
+    worker
+        .await
+        .map_err(|_| "El worker web terminó inesperadamente")??;
+    result
+}
 
-    closing.store(true, Ordering::Relaxed);
-    drop(webview);
-    drop(window);
-    drop(sender);
-    let shutdown = worker
-        .join()
-        .map_err(|_| "El worker del dashboard terminó inesperadamente")?;
-    #[cfg(unix)]
-    signal_hook::low_level::unregister(signal_id);
-    shutdown?;
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(format!("La ventana de Gennie se cerró con código {code}"))
+async fn local_request(State(state): State<Server>, request: Request, next: Next) -> Response {
+    if request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        != Some(&state.authority)
+    {
+        return StatusCode::MISDIRECTED_REQUEST.into_response();
+    }
+    if request.uri().path() == "/api/command" {
+        let headers = request.headers();
+        let origin = headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok());
+        if origin != Some(state.origin.as_str()) {
+            return error(
+                StatusCode::FORBIDDEN,
+                "La petición debe provenir del dashboard local.",
+            );
+        }
+        if let Err(message) = state.access.authorize(headers) {
+            return error(StatusCode::FORBIDDEN, message);
+        }
+        if headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            != Some("application/json")
+        {
+            return error(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "La petición debe ser JSON.",
+            );
+        }
+    }
+    let mut response = next.run(request).await;
+    for (name, value) in [
+        ("content-security-policy", POLICY),
+        ("x-content-type-options", "nosniff"),
+        ("referrer-policy", "no-referrer"),
+        ("cache-control", "no-store"),
+    ] {
+        response
+            .headers_mut()
+            .insert(name, value.parse().expect("Cabecera fija"));
+    }
+    response
+}
+
+async fn command(State(state): State<Server>, body: Bytes) -> Response {
+    let Ok(command) = serde_json::from_slice(&body) else {
+        return error(StatusCode::BAD_REQUEST, "La operación web no es válida.");
+    };
+    if let bridge::Command::SourceLogo { source } = command {
+        return Json(json!({"data": logos::resolve(source).await})).into_response();
+    }
+    if matches!(command, bridge::Command::Snapshot) {
+        return match bridge::dispatch(command) {
+            Ok(data) => Json(json!({"data": data})).into_response(),
+            Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, &message),
+        };
+    }
+    let (reply, response) = oneshot::channel();
+    if state
+        .commands
+        .try_send(Some(Work { command, reply }))
+        .is_err()
+    {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Gennie está ocupado o se está cerrando.",
+        );
+    }
+    match tokio::time::timeout(Duration::from_secs(45), response).await {
+        Ok(Ok(Ok(data))) => Json(json!({"data": data})).into_response(),
+        Ok(Ok(Err(message))) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+        Ok(Err(_)) => error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "El coordinador de Gennie se cerró.",
+        ),
+        Err(_) => error(
+            StatusCode::GATEWAY_TIMEOUT,
+            "Verifica el resultado antes de repetir la operación.",
+        ),
     }
 }
 
-fn local_document(uri: &wry::http::Uri) -> bool {
-    uri.path() == "/"
-        && uri.query().is_none()
-        && uri.scheme_str() == ORIGIN.split_once("://").map(|(scheme, _)| scheme)
-        && uri.host() == ORIGIN.split_once("://").map(|(_, host)| host)
-        && uri.port().is_none()
+fn error(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"error": message}))).into_response()
 }
 
-fn asset_response(path: &str) -> Response<Cow<'static, [u8]>> {
-    let path = if path == "/" {
-        "index.html"
-    } else {
-        path.trim_start_matches('/')
+async fn asset_response(State(state): State<Server>, uri: Uri) -> Response {
+    let path = match uri.path() {
+        "/" => "index.html",
+        path => path.trim_start_matches('/'),
     };
     let asset: Option<&'static [u8]> = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
     let Some(asset) = asset else {
-        return Response::builder()
-            .status(404)
-            .body(Cow::Borrowed(&[][..]))
-            .expect("Respuesta fija");
+        return StatusCode::NOT_FOUND.into_response();
     };
     let content_type = match path.rsplit('.').next() {
         Some("html") => "text/html; charset=utf-8",
@@ -179,10 +222,10 @@ fn asset_response(path: &str) -> Response<Cow<'static, [u8]>> {
         Some("woff") => "font/woff",
         _ => "application/octet-stream",
     };
-    Response::builder()
-        .header("Content-Type", content_type)
-        .header("Content-Security-Policy", POLICY)
-        .header("X-Content-Type-Options", "nosniff")
-        .body(Cow::Borrowed(asset))
-        .expect("Cabeceras fijas")
+    let body = if path == "index.html" {
+        state.access.prepare_index(asset)
+    } else {
+        Body::from(asset)
+    };
+    ([(header::CONTENT_TYPE, content_type)], body).into_response()
 }
