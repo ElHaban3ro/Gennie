@@ -180,7 +180,7 @@ def execute(directory, mode, ack=None):
     env = os.environ.copy()
     env['GENNIE_TEST_EVALUATION_PLAN'] = str(invocation)
     with (directory/f'{mode}.log').open('x') as log:
-        process = subprocess.run(['cargo','test','-p','gennie','--locked','assignment_evaluation_run','--','--ignored','--nocapture'], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
+        process = subprocess.run(['cargo','test','-p','gennie-backend','--locked','assignment_evaluation_run','--','--ignored','--nocapture'], cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT, check=False)
     drift = plan['metadata']['source_sha256'] != fingerprint()
     raw=directory/({'offline':'baseline','protocol':'protocol','live':'live'}[mode]+'.jsonl')
     valid=result_artifacts_match(directory,plan)

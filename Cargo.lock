@@ -724,20 +724,14 @@ version = "0.1.0"
 dependencies = [
  "crossterm",
  "gennie-assignments",
+ "gennie-backend",
  "gennie-browser",
- "gennie-config",
  "gennie-core",
  "gennie-db",
- "gennie-decisions",
- "gennie-llm",
+ "gennie-employees",
  "gennie-mcp",
- "gennie-plugins",
- "gennie-presence",
- "gennie-proactivity",
- "gennie-reminders-plugin",
  "gennie-telegram",
  "gennie-transcription",
- "gennie-tts",
  "pulldown-cmark",
  "ratatui",
  "serde",
@@ -760,6 +754,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "gennie-backend"
+version = "0.1.0"
+dependencies = [
+ "gennie-assignments",
+ "gennie-browser",
+ "gennie-config",
+ "gennie-configs",
+ "gennie-core",
+ "gennie-db",
+ "gennie-employees",
+ "gennie-live",
+ "gennie-llm",
+ "gennie-mcp",
+ "gennie-plugins",
+ "gennie-presence",
+ "gennie-proactivity",
+ "gennie-telegram",
+ "gennie-transcription",
+ "gennie-tts",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "gennie-browser"
 version = "0.1.0"
 dependencies = [
@@ -774,6 +792,16 @@ name = "gennie-config"
 version = "0.1.0"
 dependencies = [
  "dotenvy",
+]
+
+[[package]]
+name = "gennie-configs"
+version = "0.1.0"
+dependencies = [
+ "gennie-core",
+ "gennie-db",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -793,13 +821,25 @@ dependencies = [
 ]
 
 [[package]]
-name = "gennie-decisions"
+name = "gennie-employees"
 version = "0.1.0"
 dependencies = [
- "gennie-config",
+ "gennie-configs",
  "gennie-core",
  "gennie-db",
+ "image",
  "serde",
+]
+
+[[package]]
+name = "gennie-live"
+version = "0.1.0"
+dependencies = [
+ "gennie-configs",
+ "gennie-core",
+ "gennie-llm",
+ "gennie-transcription",
+ "gennie-tts",
  "serde_json",
 ]
 
@@ -809,8 +849,10 @@ version = "0.1.0"
 dependencies = [
  "gennie-assignments",
  "gennie-config",
+ "gennie-configs",
  "gennie-core",
  "gennie-db",
+ "gennie-employees",
  "gennie-mcp",
  "serde",
  "serde_json",
@@ -833,6 +875,7 @@ dependencies = [
  "gennie-config",
  "gennie-core",
  "gennie-db",
+ "gennie-employees",
  "gennie-llm",
  "gennie-mcp",
  "jsonschema",
@@ -849,7 +892,6 @@ dependencies = [
  "gennie-db",
  "gennie-llm",
  "image",
- "pulldown-cmark",
  "serde_json",
 ]
 
@@ -864,16 +906,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gennie-reminders-plugin"
-version = "0.1.0"
-dependencies = [
- "gennie-config",
- "gennie-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "gennie-telegram"
 version = "0.1.0"
 dependencies = [
@@ -881,6 +913,7 @@ dependencies = [
  "gennie-config",
  "gennie-core",
  "gennie-db",
+ "gennie-employees",
  "gennie-llm",
  "gennie-mcp",
  "gennie-presence",
@@ -900,6 +933,7 @@ version = "0.1.0"
 dependencies = [
  "cpal",
  "gennie-config",
+ "gennie-configs",
  "gennie-core",
  "gennie-db",
  "handy-keys",
@@ -915,8 +949,10 @@ name = "gennie-tts"
 version = "0.1.0"
 dependencies = [
  "gennie-config",
+ "gennie-configs",
  "gennie-core",
  "gennie-db",
+ "pulldown-cmark",
  "serde",
  "serde_json",
 ]

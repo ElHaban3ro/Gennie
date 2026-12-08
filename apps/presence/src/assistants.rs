@@ -1,62 +1,9 @@
-//! Identidad del chat y lectura acotada entre sus sesiones. No cambia el contexto del proveedor.
+//! Paginación acotada de mensajes entre sesiones de un mismo ámbito.
 use gennie_core::Result;
 use gennie_db::{Database, params};
 
 pub const DEFAULT_ASSISTANT_ID: &str = "gennie";
 const MAX_PAGE_SESSIONS: usize = 3;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Assistant {
-    pub id: String,
-    pub name: String,
-    pub updated_at: String,
-    pub avatar_revision: Option<i64>,
-}
-
-pub fn load(db: &Database, id: &str) -> Result<Assistant> {
-    db.with_connection(|c| {
-        Ok(c.query_row(
-            "SELECT id,name,updated_at,CASE WHEN avatar_png IS NULL THEN NULL ELSE avatar_revision END FROM presence_assistants WHERE id=?1",
-            [id],
-            |row| {
-                Ok(Assistant {
-                    id: row.get(0)?,
-                    name: row.get(1)?,
-                    updated_at: row.get(2)?,
-                    avatar_revision: row.get(3)?,
-                })
-            },
-        )?)
-    })
-}
-
-/// Operación bloqueante; el coordinador/worker confirma al consumidor después del commit.
-pub fn rename(db: &Database, id: &str, name: &str) -> Result<Assistant> {
-    let name = validate_name(name)?;
-    db.with_connection(|c| {
-        let tx = c.transaction()?;
-        if tx.execute("UPDATE presence_assistants SET name=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1", params![id,name])? != 1 {
-            return Err("El asistente ya no está disponible".into());
-        }
-        let result = tx.query_row(
-            "SELECT id,name,updated_at,CASE WHEN avatar_png IS NULL THEN NULL ELSE avatar_revision END FROM presence_assistants WHERE id=?1",
-            [id], |r| Ok(Assistant {id:r.get(0)?, name:r.get(1)?, updated_at:r.get(2)?, avatar_revision:r.get(3)?}),
-        )?;
-        tx.commit()?;
-        Ok(result)
-    })
-}
-
-pub(crate) fn validate_name(name: &str) -> Result<&str> {
-    if name.contains(['\n', '\r']) {
-        return Err("El nombre del asistente debe ocupar una sola línea".into());
-    }
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 200 {
-        return Err("Escribe un nombre de entre 1 y 200 caracteres".into());
-    }
-    Ok(name)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
@@ -102,8 +49,13 @@ pub fn page(
         return Err("Límites de historial inválidos".into());
     }
     db.with_connection(|c| {
-        let exists: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM presence_assistants WHERE id=?1)", [assistant_id], |r| r.get(0))?;
-        if !exists {return Err("El asistente ya no está disponible".into());}
+        if assistant_id != DEFAULT_ASSISTANT_ID {
+            let exists: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM presence_assistant_conversations WHERE assistant_id=?1)",
+                [assistant_id], |r| r.get(0)
+            )?;
+            if !exists { return Err("El ámbito de historial ya no está disponible".into()); }
+        }
         if let Some(cursor) = before {
             let valid:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM presence_history h JOIN presence_assistant_conversations a ON a.conversation_id=h.conversation_id JOIN presence_conversations s ON s.id=h.conversation_id WHERE a.assistant_id=?1 AND s.deleted=0 AND h.id=?2 AND h.created_at=?3)",params![assistant_id,cursor.message_id,cursor.created_at],|r|r.get(0))?;
             if !valid {return Err("La referencia de historial ya no está disponible; recarga el chat".into());}

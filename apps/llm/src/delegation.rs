@@ -1,10 +1,11 @@
 //! Entrada durable al bot. Las observaciones del helper nunca son mensajes del usuario.
+use gennie_employees as employees;
 mod completion;
 pub(crate) use completion::CONTRACT as COMPLETION_CONTRACT;
 pub use completion::{CompletionFactory, CompletionTools};
 mod store;
 mod worker;
-use crate::{ConversationJournal, architects};
+use crate::ConversationJournal;
 use gennie_core::Result;
 use gennie_db::Database;
 use serde::{Deserialize, Serialize};
@@ -23,7 +24,7 @@ impl Origin {
     pub fn validate(&self) -> Result<()> {
         if self.conversation_id <= 0
             || self.epoch <= 0
-            || self.bot_id != architects::Role::Bot.id()
+            || self.bot_id != employees::Role::Bot.id()
             || self
                 .provider_thread
                 .as_ref()
@@ -131,7 +132,7 @@ impl Update {
         {
             return Err("Nombre de integración inválido".into());
         }
-        if self.source_id != architects::Role::Helper.id() || self.job_id <= 0 || self.sequence <= 0
+        if self.source_id != employees::Role::Helper.id() || self.job_id <= 0 || self.sequence <= 0
         {
             return Err("Emisor de delegación inválido".into());
         }

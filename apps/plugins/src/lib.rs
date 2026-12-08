@@ -12,7 +12,7 @@ mod tools;
 mod worker;
 use gennie_core::{AppModule, AppState, Migration, Result};
 use gennie_db::Database;
-use gennie_llm::{Settings, builder::BuilderControl};
+use gennie_llm::{Settings, codex::builder::BuilderControl};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -748,7 +748,7 @@ impl Controller {
             .map_err(|_| "Configuración del helper inválida")?;
         self.check()?;
         let settings = match (self.0.settings)() {
-            Err(error) if error.is::<gennie_llm::architects::HelperDisabled>() => return Ok(None),
+            Err(error) if error.is::<gennie_employees::HelperDisabled>() => return Ok(None),
             result => result?,
         };
         if !settings.run_commands || !settings.local_actions {
@@ -776,7 +776,7 @@ impl Controller {
                 .iter()
                 .any(|job| job.state == "running")
         {
-            return Err("El helper está construyendo. Espera a que termine o cancela el trabajo antes de cambiar los arquitectos".into());
+            return Err("El helper está construyendo. Espera a que termine o cancela el trabajo antes de cambiar los empleados".into());
         }
         save()
     }

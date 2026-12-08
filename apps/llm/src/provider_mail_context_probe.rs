@@ -55,7 +55,7 @@ fn real_mail_context_discovery() {
         let db = Database::memory()?;
         let module = crate::LlmModule::default();
         db.migrate(module.name(), module.migrations())?;
-        let mut settings = crate::architects::load(&db, crate::architects::Role::Bot)?.settings();
+        let mut settings = gennie_employees::load(&db, gennie_employees::Role::Bot)?.settings();
         settings.model = "gpt-6.1-terra".into();
         settings.effort = "low".into();
         let plan = Plan {

@@ -83,6 +83,9 @@ impl ScopedOutput {
     }
 }
 
+#[path = "codex_builder.rs"]
+pub mod builder;
+
 #[path = "mcp_client.rs"]
 pub mod mcp_client;
 
@@ -268,7 +271,7 @@ fn save_recorded_thread(
 }
 
 #[derive(Clone, Default)]
-pub struct ProcessHandle(Arc<Mutex<Option<Child>>>, Arc<AtomicBool>);
+pub(crate) struct ProcessHandle(Arc<Mutex<Option<Child>>>, Arc<AtomicBool>);
 impl ProcessHandle {
     pub fn cancel(&self) {
         self.1.store(true, Ordering::Release);
@@ -307,7 +310,7 @@ enum ConnectionMode {
     },
 }
 
-pub struct Session {
+pub(crate) struct Session {
     stdin: ChildStdin,
     lines: Receiver<String>,
     reader: Option<JoinHandle<()>>,
@@ -947,7 +950,7 @@ impl Session {
     pub(crate) fn build_turn_with_feedback(
         &mut self,
         text: &str,
-        feedback: &mut dyn FnMut(crate::builder::FeedbackEvent) -> Result<Option<String>>,
+        feedback: &mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>,
     ) -> Result<()> {
         let mut request =
             turn_start_request(&self.thread_id, &self.cwd, &self.model, &self.effort, text);
@@ -1306,7 +1309,7 @@ impl Session {
         timeout: Option<Duration>,
         idle_timeout: bool,
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
-        feedback: Option<&mut dyn FnMut(crate::builder::FeedbackEvent) -> Result<Option<String>>>,
+        feedback: Option<&mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>>,
     ) -> Result<()> {
         let inline_voice = request
             .as_object_mut()
@@ -1352,9 +1355,7 @@ impl Session {
         timeout: Option<Duration>,
         (idle_timeout, inline_voice): (bool, bool),
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
-        mut feedback: Option<
-            &mut dyn FnMut(crate::builder::FeedbackEvent) -> Result<Option<String>>,
-        >,
+        mut feedback: Option<&mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>>,
     ) -> Result<()> {
         let mut deadline = timeout.map(|duration| Instant::now() + duration);
         let mut active_tools = std::collections::HashMap::<String, Instant>::new();
@@ -1408,7 +1409,7 @@ impl Session {
             loop {
                 if !steering
                     && let Some(ref mut callback) = feedback
-                    && let Some(text) = callback(crate::builder::FeedbackEvent::Poll)?
+                    && let Some(text) = callback(builder::FeedbackEvent::Poll)?
                 {
                     steering = true;
                     self.send(json!({"jsonrpc":"2.0","id":33,"method":"turn/steer","params":{"threadId":thread_id,"expectedTurnId":turn_id,"input":[{"type":"text","text":text}]}}))?;
@@ -1440,9 +1441,9 @@ impl Session {
                     steering = false;
                     if let Some(ref mut callback) = feedback {
                         callback(if event.get("error").is_some() {
-                            crate::builder::FeedbackEvent::Rejected
+                            builder::FeedbackEvent::Rejected
                         } else {
-                            crate::builder::FeedbackEvent::Accepted
+                            builder::FeedbackEvent::Accepted
                         })?;
                     }
                     continue;
@@ -1545,7 +1546,7 @@ impl Session {
             }
         })();
         if steering && let Some(ref mut callback) = feedback {
-            callback(crate::builder::FeedbackEvent::Uncertain)?;
+            callback(builder::FeedbackEvent::Uncertain)?;
         }
         // Solo terminar un fragmento ya observado; nunca consumir eventos tardíos al cancelar.
         if result.is_err()
@@ -1924,7 +1925,7 @@ mod tests {
         let module = crate::LlmModule::default();
         use gennie_core::AppModule;
         db.migrate(module.name(), module.migrations()).unwrap();
-        let profile = crate::architects::load(&db, crate::architects::Role::Bot).unwrap();
+        let profile = gennie_employees::load(&db, gennie_employees::Role::Bot).unwrap();
         for names in inventories {
             let tools: Vec<String> = names.into_iter().map(str::to_owned).collect();
             for permissions in [false, true] {
@@ -2359,15 +2360,15 @@ printf '%s\n' '{"id":33,"result":{"turnId":"active-turn"}}' '{"method":"item/com
         let mut acknowledged = false;
         session
             .build_turn_with_feedback("Inicial", &mut |event| match event {
-                crate::builder::FeedbackEvent::Poll if !sent => {
+                builder::FeedbackEvent::Poll if !sent => {
                     sent = true;
                     Ok(Some("No iniciar sesión".into()))
                 }
-                crate::builder::FeedbackEvent::Accepted => {
+                builder::FeedbackEvent::Accepted => {
                     acknowledged = true;
                     Ok(None)
                 }
-                crate::builder::FeedbackEvent::Poll => Ok(None),
+                builder::FeedbackEvent::Poll => Ok(None),
                 _ => Err("El envío no fue aceptado".into()),
             })
             .unwrap();
@@ -2450,11 +2451,7 @@ case "$request" in *'"method":"turn/interrupt"'*) printf '%s\n' '{"id":12,"resul
             let error = session
                 .build_turn("Prueba sin acciones externas")
                 .unwrap_err();
-            assert_eq!(
-                crate::builder::is_retryable(error.as_ref()),
-                retryable,
-                "{info}"
-            );
+            assert_eq!(builder::is_retryable(error.as_ref()), retryable, "{info}");
             assert!(!error.to_string().contains("private-provider-detail"));
             assert_eq!(session.thread_id(), "fixture-thread");
         }

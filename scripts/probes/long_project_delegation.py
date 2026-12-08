@@ -6,7 +6,7 @@ import project_delegation_comparison as probe
 
 probe.FILES = [
     'apps/llm/src/codex.rs', 'apps/llm/src/turn.rs', 'apps/llm/src/lib.rs',
-    'apps/llm/src/builder.rs', 'apps/llm/src/context.rs', 'apps/llm/src/reply.rs',
+    'apps/llm/src/codex_builder.rs', 'apps/llm/src/context.rs', 'apps/llm/src/reply.rs',
     'apps/llm/src/delegation.rs', 'apps/llm/src/delegation/worker.rs',
     'apps/llm/src/delegation/store.rs', 'apps/llm/src/mcp_client.rs',
     'apps/llm/src/tool_use.rs', 'apps/llm/src/tool_evidence_transport_tests.rs',

@@ -197,11 +197,10 @@ fn real_background_completion_binds_and_schedules_without_executing_the_function
     journal.append("codex","origin","user","Quiero el informe de novedades todos los días a las 08:00, hora de Bogotá. Dejalo activo cuando esté listo el plugin. No ejecutes la consulta ahora.").unwrap();
     let llm = gennie_llm::LlmModule::with_journal(journal);
     f.db.migrate("llm", llm.migrations()).unwrap();
-    let mut profile =
-        gennie_llm::architects::load(&f.db, gennie_llm::architects::Role::Bot).unwrap();
+    let mut profile = gennie_employees::load(&f.db, gennie_employees::Role::Bot).unwrap();
     profile.model = "gpt-6.2-sol".into();
     profile.effort = Some("medium".into());
-    gennie_llm::architects::save(&f.db, &profile).unwrap();
+    gennie_employees::save(&f.db, &profile).unwrap();
     let helper = std::env::var_os("GENNIE_TEST_HELPER")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

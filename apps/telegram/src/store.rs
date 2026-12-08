@@ -139,6 +139,16 @@ impl Store {
         })
     }
 
+    pub fn profile_in_use(&self, id: &str) -> Result<bool> {
+        self.0.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM telegram_users WHERE profile_id=?1)",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn profile(&self, bot: i64, user: i64, profile_id: Option<&str>) -> Result<()> {
         self.0.with_connection(|db| {
             if db.execute("UPDATE telegram_users SET profile_id=? WHERE bot_id=? AND user_id=? AND access='approved'", params![profile_id,bot,user])? != 1 {

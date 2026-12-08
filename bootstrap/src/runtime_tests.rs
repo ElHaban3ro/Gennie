@@ -361,7 +361,7 @@ impl Fixture {
             "bootstrap",
             &[gennie_core::Migration {
                 version: 1,
-                sql: include_str!("../migrations/0001_modules.sql"),
+                sql: gennie_configs::MIGRATIONS[0].sql,
             }],
         )
         .unwrap();
@@ -369,12 +369,13 @@ impl Fixture {
             let tx = connection.transaction()?;
             for name in [
                 "presence",
+                "configs",
+                "employees",
+                "live",
                 "assignments",
                 "llm",
                 "transcription",
-                "decisions",
                 "tts",
-                "reminders_plugin",
                 "browser",
                 "plugins",
                 "proactivity",
@@ -583,7 +584,7 @@ fn coordinator_preserves_read_selection_mutations_and_shutdown_across_reopen() {
     backend.refresh().unwrap();
     assert_eq!(backend.snapshot.reduced_motion, motion);
     assert_eq!(
-        gennie_presence::reduced_motion(&backend.state.db).unwrap(),
+        gennie_configs::reduced_motion(&backend.state.db).unwrap(),
         motion
     );
     let clone = backend.state.db.clone();
@@ -704,7 +705,8 @@ fn dictation_settings_are_rejected_while_live_suspends_dictation_events() {
     let fixture = Fixture::new();
     fixture.seed_selection();
     let mut backend = fixture.open();
-    backend.live_active = true;
+    backend.live = gennie_live::Controller::new(true, gennie_configs::LiveMode::Codex);
+    backend.live.start(false, None, None, || Ok(())).unwrap();
 
     let error = backend
         .apply(Operation::Dictation(DictationSettings::default()))
@@ -723,17 +725,17 @@ fn telegram_default_uses_the_same_bot_profile_and_permissions() {
     fixture.seed_selection();
     let mut backend = fixture.open();
     let db = &backend.state.db;
-    let mut desktop = gennie_llm::architects::load(db, gennie_llm::architects::Role::Bot).unwrap();
+    let mut desktop = gennie_employees::load(db, gennie_employees::Role::Bot).unwrap();
     desktop.personality = "Personalidad privada".into();
     desktop.instructions = "Instrucciones privadas".into();
     desktop.read_files = true;
     desktop.run_commands = true;
-    gennie_llm::architects::save(db, &desktop).unwrap();
+    gennie_employees::save(db, &desktop).unwrap();
 
     let settings = telegram_settings(db, None).unwrap();
     assert_eq!(
         settings,
-        gennie_llm::architects::runtime_settings(db, gennie_llm::architects::Role::Bot).unwrap()
+        gennie_employees::runtime_settings(db, gennie_employees::Role::Bot).unwrap()
     );
     assert!(telegram_settings(db, Some(&desktop.id)).is_err());
     assert!(backend.snapshot.telegram.bot_id.is_none());
@@ -927,8 +929,8 @@ fn model_controls_report_unavailable_modules_and_reject_requests() {
     let fixture = Fixture::new();
     fixture.seed_selection();
     let mut backend = fixture.open();
-    assert_eq!(backend.snapshot.models.len(), 3);
-    for model in [LocalModel::Laya, LocalModel::Voice, LocalModel::Dictation] {
+    assert_eq!(backend.snapshot.models.len(), 2);
+    for model in [LocalModel::Voice, LocalModel::Dictation] {
         let info = backend
             .snapshot
             .models
@@ -948,7 +950,7 @@ fn memory_query_does_not_mutate_snapshot_or_create_processes() {
     fixture.seed_selection();
     let mut backend = fixture.open();
     backend.snapshot.confirmation = Some("Conservar aviso".into());
-    for model in [LocalModel::Laya, LocalModel::Voice, LocalModel::Dictation] {
+    for model in [LocalModel::Voice, LocalModel::Dictation] {
         assert_eq!(backend.model_memory(model), None);
     }
     assert_eq!(
@@ -1063,78 +1065,6 @@ fn plugin_origin_comes_from_the_emitting_turn_not_the_active_or_selected_chat() 
 }
 
 #[test]
-fn assignment_creation_delegates_after_commit_and_keeps_success_when_preparation_fails() {
-    use gennie_mcp::{Registry, Tool};
-    use serde_json::json;
-    let saved = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let observed = saved.clone();
-    let mut tool = Tool {
-        definition: json!({"name":"assignments_create"}),
-        call: Box::new(move |_| {
-            observed.store(true, std::sync::atomic::Ordering::SeqCst);
-            Ok(
-                json!({"assignment":{"id":9,"document":{"applications":[{"kind":"web","name":"Correo","url":"https://example.com"}]}},"execution_enabled":false}),
-            )
-        }),
-    };
-    let observed = saved.clone();
-    assignment_tool_with_preparation(&mut tool, move |assignment| {
-        assert!(observed.load(std::sync::atomic::Ordering::SeqCst));
-        assert_eq!(assignment["id"], 9);
-        Err("Constructor no disponible".into())
-    });
-    let mut registry = Registry::default();
-    registry.register([tool]).unwrap();
-    let result=registry.respond(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"assignments_create","arguments":{}}})).unwrap();
-    let data = &result["result"]["structuredContent"];
-    assert_eq!(result["result"]["isError"], false);
-    assert_eq!(data["assignment"]["id"], 9);
-    assert_eq!(data["plugin_preparation"]["status"], "not_started");
-    assert_eq!(
-        data["plugin_preparation"]["message"],
-        "Constructor no disponible"
-    );
-}
-
-#[test]
-fn assignment_update_reports_queued_preparation_and_does_not_trigger_after_failed_save() {
-    use gennie_mcp::{Registry, Tool};
-    use serde_json::json;
-    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let mut tool = Tool {
-        definition: json!({"name":"assignments_update"}),
-        call: Box::new(|args| {
-            if args["expected_revision"] != 3 {
-                return Err("Conflicto de revisión".into());
-            }
-            Ok(
-                json!({"assignment":{"id":9,"revision":4,"document":{"applications":[{"kind":"web","name":"Correo","url":"https://example.com"}]}},"execution_enabled":false}),
-            )
-        }),
-    };
-    let observed = count.clone();
-    assignment_tool_with_preparation(&mut tool, move |assignment| {
-        observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        assert_eq!(assignment["revision"], 4);
-        Ok(json!({"sources":[{"status":"started","job_id":8,"state":"queued"}]}))
-    });
-    let mut registry = Registry::default();
-    registry.register([tool]).unwrap();
-    let call = |revision| {
-        registry.respond(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"assignments_update","arguments":{"expected_revision":revision}}})).unwrap()
-    };
-    let failed = call(2);
-    assert_eq!(failed["result"]["isError"], true);
-    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    let success = call(3);
-    assert_eq!(success["result"]["isError"], false);
-    assert_eq!(
-        success["result"]["structuredContent"]["plugin_preparation"]["sources"][0]["state"],
-        "queued"
-    );
-    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
-#[test]
 fn plugin_startup_applies_saved_browser_permissions_before_the_first_request() {
     let browser = gennie_browser::BrowserModule::new(
         std::env::temp_dir().join("gennie-permissions-no-runtime"),
@@ -1176,7 +1106,7 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
     db.close().unwrap();
     let mut backend = fixture.open();
     let result: serde_json::Value =
-        serde_json::from_str(&backend.architect_request(r#"{"action":"list"}"#).unwrap()).unwrap();
+        serde_json::from_str(&backend.employee_request(r#"{"action":"list"}"#).unwrap()).unwrap();
     assert_eq!(result["profiles"].as_array().unwrap().len(), 3);
     let mut helper = result["profiles"][1].clone();
     let previous_revision = helper["revision"].as_i64().unwrap();
@@ -1184,23 +1114,20 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
     helper["model"] = serde_json::json!("helper-model");
     let request = serde_json::json!({"action":"save","profile":helper}).to_string();
     let saved: serde_json::Value =
-        serde_json::from_str(&backend.architect_request(&request).unwrap()).unwrap();
+        serde_json::from_str(&backend.employee_request(&request).unwrap()).unwrap();
     assert_eq!(saved["profile"]["revision"], previous_revision + 1);
-    assert!(backend.architect_request(&request).is_err());
+    assert!(backend.employee_request(&request).is_err());
     assert_eq!(backend.llm.as_ref().unwrap().settings().model, "gpt-6-luna");
     assert_eq!(
-        gennie_llm::architects::runtime_settings(
-            &backend.state.db,
-            gennie_llm::architects::Role::Helper
-        )
-        .unwrap()
-        .model,
+        gennie_employees::runtime_settings(&backend.state.db, gennie_employees::Role::Helper)
+            .unwrap()
+            .model,
         "helper-model"
     );
     let mut bot = result["profiles"][0].clone();
     bot["instructions"] = serde_json::json!("Responde con ejemplos.");
     backend
-        .architect_request(&serde_json::json!({"action":"save","profile":bot}).to_string())
+        .employee_request(&serde_json::json!({"action":"save","profile":bot}).to_string())
         .unwrap();
     assert_eq!(
         backend.llm.as_ref().unwrap().settings().instructions,
@@ -1244,7 +1171,7 @@ fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     let mut backend = fixture.open();
     assert!(backend.llm.is_none());
     let result: serde_json::Value =
-        serde_json::from_str(&backend.architect_request(r#"{"action":"list"}"#).unwrap()).unwrap();
+        serde_json::from_str(&backend.employee_request(r#"{"action":"list"}"#).unwrap()).unwrap();
     let bases = result["profiles"].clone();
     let mut draft = bases[1].clone();
     draft["name"] = serde_json::json!("Investigador reutilizable");
@@ -1252,7 +1179,7 @@ fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     draft["enabled"] = serde_json::json!(false);
     let created: serde_json::Value = serde_json::from_str(
         &backend
-            .architect_request(&serde_json::json!({"action":"create","profile":draft}).to_string())
+            .employee_request(&serde_json::json!({"action":"create","profile":draft}).to_string())
             .unwrap(),
     )
     .unwrap();
@@ -1261,7 +1188,7 @@ fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     profile["personality"] = serde_json::json!("Preciso");
     let saved: serde_json::Value = serde_json::from_str(
         &backend
-            .architect_request(&serde_json::json!({"action":"save","profile":profile}).to_string())
+            .employee_request(&serde_json::json!({"action":"save","profile":profile}).to_string())
             .unwrap(),
     )
     .unwrap();
@@ -1269,7 +1196,7 @@ fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     backend.close().unwrap();
     let mut backend = fixture.open();
     let result: serde_json::Value =
-        serde_json::from_str(&backend.architect_request(r#"{"action":"list"}"#).unwrap()).unwrap();
+        serde_json::from_str(&backend.employee_request(r#"{"action":"list"}"#).unwrap()).unwrap();
     assert_eq!(result["profiles"].as_array().unwrap().len(), 4);
     assert_eq!(
         &result["profiles"].as_array().unwrap()[..3],
@@ -1277,25 +1204,25 @@ fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     );
     let loaded: serde_json::Value = serde_json::from_str(
         &backend
-            .architect_request(&serde_json::json!({"action":"get","id":id}).to_string())
+            .employee_request(&serde_json::json!({"action":"get","id":id}).to_string())
             .unwrap(),
     )
     .unwrap();
     assert_eq!(loaded["profile"], saved["profile"]);
     assert!(
         backend
-            .architect_request(r#"{"action":"remove","id":"gennie","revision":1}"#)
+            .employee_request(r#"{"action":"remove","id":"gennie","revision":1}"#)
             .is_err()
     );
     assert!(
         backend
-            .architect_request(
+            .employee_request(
                 &serde_json::json!({"action":"remove","id":id,"revision":1}).to_string()
             )
             .is_err()
     );
     backend
-        .architect_request(&serde_json::json!({"action":"remove","id":id,"revision":2}).to_string())
+        .employee_request(&serde_json::json!({"action":"remove","id":id,"revision":2}).to_string())
         .unwrap();
     backend
         .state
@@ -1331,11 +1258,10 @@ fn manual_mcp_reads_saved_bot_permissions_without_starting_conversation() {
     db.close().unwrap();
     let mut backend = fixture.open();
     assert!(backend.llm.is_none());
-    let mut bot =
-        gennie_llm::architects::load(&backend.state.db, gennie_llm::architects::Role::Bot).unwrap();
+    let mut bot = gennie_employees::load(&backend.state.db, gennie_employees::Role::Bot).unwrap();
     bot.run_commands = false;
     bot.local_actions = false;
-    bot = gennie_llm::architects::save(&backend.state.db, &bot).unwrap();
+    bot = gennie_employees::save(&backend.state.db, &bot).unwrap();
     let saved = backend.plugins.request(serde_json::json!({"action":"mcp_save","expected_revision":0,"specification":{"id":"manual_fixture","name":"Prueba propia","connection":{"type":"http","url":"http://127.0.0.1:9/mcp"},"timeout_seconds":1}})).unwrap();
     let request = serde_json::json!({"action":"mcp_connect","server_id":"manual_fixture","expected_revision":saved["server"]["revision"]});
     let error = backend.plugins.request(request).unwrap_err().to_string();
@@ -1347,7 +1273,7 @@ fn manual_mcp_reads_saved_bot_permissions_without_starting_conversation() {
     bot.local_actions = true;
     bot.read_files = false;
     bot.write_files = false;
-    gennie_llm::architects::save(&backend.state.db, &bot).unwrap();
+    gennie_employees::save(&backend.state.db, &bot).unwrap();
     let saved = backend.plugins.request(serde_json::json!({"action":"mcp_save","expected_revision":0,"specification":{"id":"stdio_fixture","name":"Programa no enviado","connection":{"type":"stdio","command":"/usr/bin/false","args":[]},"timeout_seconds":1}})).unwrap();
     let error = backend.plugins.request(serde_json::json!({"action":"mcp_connect","server_id":"stdio_fixture","expected_revision":saved["server"]["revision"]})).unwrap_err().to_string();
     assert!(error.contains("requiere los cuatro permisos"), "{error}");
@@ -1773,4 +1699,133 @@ fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_with
     assert_eq!(status["notification"]["action"], "record");
     assert_eq!(status["state"], "succeeded");
     reopened.close().unwrap();
+}
+
+#[test]
+fn employee_migration_merges_profile_and_keeps_history_after_reopen() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    let presence = PresenceModule::default();
+    let llm = gennie_llm::LlmModule::default();
+    db.migrate("presence", presence.migrations()).unwrap();
+    db.migrate("llm", &llm.migrations()[..16]).unwrap();
+    db.with_connection(|c| {
+        c.execute_batch("UPDATE presence_assistants SET name='Mi empleado', avatar_png=X'010203', avatar_revision=7 WHERE id='gennie';
+            UPDATE llm_architects SET model='modelo-guardado',revision=8 WHERE id='gennie';
+            INSERT INTO presence_conversations(id,title) VALUES(22,'Sesión histórica');
+            INSERT INTO presence_history(id,conversation_id,speaker,text) VALUES(91,22,'user','Mensaje histórico');")?;
+        Ok(())
+    }).unwrap();
+    db.close().unwrap();
+
+    let mut backend = fixture.open();
+    let profile = gennie_employees::load(&backend.state.db, gennie_employees::Role::Bot).unwrap();
+    assert_eq!(
+        (
+            profile.name.as_str(),
+            profile.model.as_str(),
+            profile.revision
+        ),
+        ("Mi empleado", "modelo-guardado", 8)
+    );
+    assert_eq!(
+        gennie_employees::avatar::load(&backend.state.db, "gennie", 7).unwrap(),
+        [1, 2, 3]
+    );
+    let page = assistants::page(&backend.state.db, "gennie", None, 60, 24_000).unwrap();
+    assert_eq!(page.messages[0].id, 91);
+    backend
+        .state
+        .db
+        .with_connection(|c| {
+            assert!(
+                c.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none()
+            );
+            let columns: i64 = c.query_row(
+                "SELECT count(*) FROM pragma_table_info('presence_history_scopes')",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(columns, 1);
+            Ok(())
+        })
+        .unwrap();
+    backend.close().unwrap();
+    let mut reopened = fixture.open();
+    assert_eq!(
+        gennie_employees::load(&reopened.state.db, gennie_employees::Role::Bot).unwrap(),
+        profile
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
+fn saving_a_web_assignment_without_plugins_keeps_the_method_optional() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute("UPDATE modules SET active=1 WHERE name='assignments'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let mut backend = fixture.open();
+    let document = serde_json::json!({
+        "title":"Revisar estado","description":"Consultar novedades","kind":"goal",
+        "priority":"normal","status":"active","timezone":"America/Bogota",
+        "applications":[{"name":"Ejemplo","kind":"web","url":"https://example.invalid"}]
+    });
+    backend
+        .apply(Operation::SaveAssignment(
+            None,
+            None,
+            "web-sin-plugin".into(),
+            document.to_string(),
+        ))
+        .unwrap();
+    backend.refresh().unwrap();
+    assert_eq!(backend.snapshot.assignments.len(), 1);
+    let assignment = &backend.snapshot.assignments[0];
+    assert!(
+        serde_json::from_str::<serde_json::Value>(&assignment.document).unwrap()["method"]
+            .is_null()
+    );
+    backend
+        .state
+        .db
+        .with_connection(|c| {
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM plugin_build_jobs", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            Ok(())
+        })
+        .unwrap();
+    backend.close().unwrap();
+}
+
+#[test]
+fn general_settings_persist_modes_and_integration_activation_on_restart() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    let mut general = backend.snapshot.general.clone().unwrap();
+    general.modes.live = gennie_configs::LiveMode::Local;
+    general.integrations.insert("assignments".into(), true);
+    backend.apply(Operation::General(general)).unwrap();
+    assert!(!backend.snapshot.live_local);
+    assert!(!backend.snapshot.assignments_enabled);
+    backend.close().unwrap();
+
+    let mut backend = fixture.open();
+    assert!(backend.snapshot.live_local);
+    assert!(backend.snapshot.assignments_enabled);
+    assert!(!backend.snapshot.live_available);
+    backend.close().unwrap();
 }

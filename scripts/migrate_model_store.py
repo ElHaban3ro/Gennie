@@ -2,7 +2,6 @@
 """Copia los modelos locales a una caché de usuario compartida, sin borrar el origen."""
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -49,13 +48,6 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def source_hf_home(model: Path) -> Path:
-    for ancestor in model.parents:
-        if ancestor.name == "hub":
-            return ancestor.parent
-    raise RuntimeError("El checkpoint de Laya no está dentro de una caché Hugging Face")
-
-
 def main() -> None:
     old_gguf = GENNIE / "models" / NEMOTRON
     new_gguf = SHARED / "gguf" / NEMOTRON
@@ -74,29 +66,6 @@ def main() -> None:
     if tts_cache.is_dir():
         clone_missing(tts_cache, SHARED / "huggingface")
 
-    decisions = GENNIE / "decisions"
-    runtime = decisions / "runtime-v2.json"
-    if not runtime.is_file():
-        runtime = decisions / "runtime.json"
-    if runtime.is_file():
-        config = json.loads(runtime.read_text())
-        old_model = Path(config["model"])
-        old_cache = source_hf_home(old_model)
-        shared_cache = SHARED / "huggingface"
-        if old_cache != shared_cache:
-            clone_missing(old_cache, shared_cache)
-            new_model = shared_cache / old_model.relative_to(old_cache)
-            for name in ("rl_agent_config.json", "model.safetensors"):
-                if not (new_model / name).is_file():
-                    raise RuntimeError(f"Falta {name} en el checkpoint compartido")
-            config["model"] = str(new_model)
-            backup = runtime.with_name(runtime.name + ".before-shared-models")
-            if not backup.exists():
-                backup.write_bytes(runtime.read_bytes())
-            temporary = runtime.with_name(runtime.name + ".shared-models-tmp")
-            temporary.write_text(json.dumps(config, indent=2) + "\n")
-            os.replace(temporary, runtime)
-        print(f"Laya: {config['model']}")
     print(f"Caché Hugging Face compartida: {SHARED / 'huggingface'}")
 
 

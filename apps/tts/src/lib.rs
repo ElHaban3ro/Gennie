@@ -1,4 +1,6 @@
-mod settings;
+mod answer;
+pub mod narration;
+use gennie_configs::{VoiceMode, voice as settings};
 
 use gennie_core::{AppModule, AppState, Migration, Result};
 use serde::{Deserialize, Serialize};
@@ -193,7 +195,7 @@ impl AppModule for TtsModule {
         let stopping = Arc::new(AtomicBool::new(false));
         let startup_inworld = current
             .lock()
-            .is_ok_and(|s| s.enabled && s.provider == "inworld");
+            .is_ok_and(|s| s.enabled && s.mode().ok() == Some(VoiceMode::Inworld));
         let worker_sender = sender.clone();
         let worker_settings = current.clone();
         let worker_child = child.clone();
@@ -410,7 +412,10 @@ impl AppModule for TtsModule {
                                     );
                                     idle_since = None;
                                 }
-                                if next.enabled && next.provider == "inworld" && provider_changed {
+                                if next.enabled
+                                    && next.mode().ok() == Some(VoiceMode::Inworld)
+                                    && provider_changed
+                                {
                                     let _ = worker_sender.try_send(CommandMessage::Preload(
                                         worker_generation.load(Ordering::SeqCst),
                                     ));
@@ -479,7 +484,7 @@ fn receive_command(
     loop {
         if process.is_some() {
             let (timeout, remote) = match settings.lock() {
-                Ok(settings) if settings.provider == "inworld" => {
+                Ok(settings) if settings.mode().ok() == Some(VoiceMode::Inworld) => {
                     (Some(Duration::from_secs(480)), true)
                 }
                 Ok(settings) => (settings.unload_seconds.map(Duration::from_secs), false),
@@ -661,7 +666,7 @@ fn speak(
     inworld_api_key: Option<&str>,
 ) -> Result<()> {
     let (text, settings) = request;
-    if settings.provider == "inworld" && inworld_api_key.is_none() {
+    if settings.mode().ok() == Some(VoiceMode::Inworld) && inworld_api_key.is_none() {
         return Err("Falta INWORLD_API_KEY para usar Inworld".into());
     }
     ensure_process(
@@ -677,7 +682,7 @@ fn speak(
         &mut process.stdin,
         &SpeakRequest {
             text,
-            voice: if settings.provider == "inworld" {
+            voice: if settings.mode().ok() == Some(VoiceMode::Inworld) {
                 &settings.inworld_voice
             } else {
                 &settings.voice
@@ -709,7 +714,7 @@ fn preload(
     inworld_api_key: Option<&str>,
     settings: &Settings,
 ) -> Result<()> {
-    if settings.provider == "inworld" && inworld_api_key.is_none() {
+    if settings.mode().ok() == Some(VoiceMode::Inworld) && inworld_api_key.is_none() {
         return Err("Falta INWORLD_API_KEY para usar Inworld".into());
     }
     ensure_process(
@@ -721,7 +726,7 @@ fn preload(
         inworld_api_key,
     )?;
     let process = process.as_mut().ok_or("Proceso TTS no disponible")?;
-    let request = if settings.provider == "kokoro" {
+    let request = if settings.mode()? == VoiceMode::Kokoro {
         serde_json::json!({"command":"load"})
     } else {
         serde_json::json!({"command":"load", "provider":settings.provider,
@@ -859,6 +864,10 @@ fn close_process(
         let _ = child.wait();
     }
     model_status.store(ModelStatus::Unloaded.atomic(), Ordering::SeqCst);
+}
+
+pub fn speech_text(raw: &str) -> String {
+    answer::prepare(raw).text
 }
 
 #[cfg(test)]

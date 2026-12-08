@@ -47,7 +47,6 @@ fn migration_preserves_sessions_messages_deliveries_and_active_thread() {
     assert_eq!(before.conversations, after.conversations);
     assert_eq!(before.selected_messages, after.selected_messages);
     assert_eq!(after.active_id, Some(second));
-    assert_eq!(load(&db, DEFAULT_ASSISTANT_ID).unwrap().name, "Gennie");
     let all = page(&db, DEFAULT_ASSISTANT_ID, None, 200, 100_000).unwrap();
     assert_eq!(all.messages.len(), 3);
     for m in all.messages {
@@ -232,43 +231,6 @@ fn failed_migration_rolls_back_identity_and_can_retry() {
         page(&db, "gennie", None, 2, 100).unwrap().messages[0].text,
         "Preservar"
     );
-}
-
-#[test]
-fn identity_and_names_survive_reopen_without_changing_session_titles() {
-    let path = std::env::temp_dir().join(format!(
-        "gennie-assistant-{}-{}.sqlite3",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let db = Database::open(&path, 50).unwrap();
-    migrate(&db);
-    let id = activate(&db, "current");
-    crate::history::rename(&db, id, "Título histórico").unwrap();
-    let profile = rename(&db, "gennie", "  Mi asistente 🦀  ").unwrap();
-    for invalid in ["".into(), "a\nb".into(), "a".repeat(201)] {
-        assert!(rename(&db, "gennie", &invalid).is_err());
-    }
-    assert!(rename(&db, "missing", "Nombre").is_err());
-    db.close().unwrap();
-    let db = Database::open(&path, 50).unwrap();
-    migrate(&db);
-    assert_eq!(load(&db, "gennie").unwrap(), profile);
-    assert_eq!(
-        crate::history::load(&db, None).unwrap().conversations[0].title,
-        "Título histórico"
-    );
-    assert!(
-        page(&db, "gennie", None, 10, 100)
-            .unwrap()
-            .messages
-            .is_empty()
-    );
-    db.close().unwrap();
-    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

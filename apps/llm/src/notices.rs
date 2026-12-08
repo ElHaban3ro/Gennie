@@ -1,7 +1,8 @@
 //! Hechos de Encargos mediados por el bot; el ejecutor no es un arquitecto helper.
+use gennie_employees as employees;
 pub mod guidance;
 mod store;
-use crate::{ConversationJournal, Settings, architects, delegation};
+use crate::{ConversationJournal, Settings, delegation};
 use gennie_core::Result;
 use gennie_db::Database;
 use serde::{Deserialize, Serialize};
@@ -159,7 +160,7 @@ pub(crate) fn step_with_guide(
     if closing() {
         return Ok(false);
     }
-    let bot = architects::load(db, architects::Role::Bot)?;
+    let bot = employees::load(db, employees::Role::Bot)?;
     let store = Store(db.clone());
     let Some((update, ready)) = store.next()? else {
         return Ok(false);

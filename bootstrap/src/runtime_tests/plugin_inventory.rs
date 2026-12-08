@@ -108,3 +108,35 @@ fn bot_mcp_inventory_is_independent_of_browser_and_assignments() {
         assert!(!launch.socket.exists());
     }
 }
+
+#[test]
+fn web_plugin_creation_is_exposed_without_assignments() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute(
+            "UPDATE modules SET active=1 WHERE name IN ('llm','plugins','browser')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+
+    let mut backend = fixture.open();
+    let launch = backend.mcp.as_ref().unwrap().launch();
+    assert!(
+        launch
+            .tool_names
+            .iter()
+            .any(|name| name == "plugin_build_start")
+    );
+    assert!(
+        !launch
+            .tool_names
+            .iter()
+            .any(|name| name.starts_with("assignments_"))
+    );
+    backend.close().unwrap();
+}

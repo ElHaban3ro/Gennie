@@ -1,6 +1,6 @@
 //! Doble transporte MCP real; ninguna generación o cuenta del usuario.
 use super::*;
-use gennie_llm::mcp_client::{Client, Control, Transport};
+use gennie_llm::codex::mcp_client::{Client, Control, Transport};
 
 struct Journal;
 impl BuildJournal for Journal {

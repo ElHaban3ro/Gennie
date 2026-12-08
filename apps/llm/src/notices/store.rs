@@ -1,5 +1,6 @@
 use super::*;
 use gennie_db::params;
+use gennie_employees as employees;
 #[derive(Clone)]
 pub(crate) struct Store(pub Database);
 impl Store {
@@ -40,7 +41,7 @@ impl Store {
             tx.commit()?;Ok(result)
         })
     }
-    pub(crate) fn reserve(&self, update: &Update, bot: &architects::Profile) -> Result<()> {
+    pub(crate) fn reserve(&self, update: &Update, bot: &employees::Profile) -> Result<()> {
         let config=json!({"provider":bot.provider,"model":bot.model,"effort":bot.effort,"capabilities":[],"turn_timeout_seconds":delegation::TURN_TIMEOUT_SECONDS}).to_string();
         self.0.with_connection(|c| {
             if c.execute("UPDATE llm_execution_notices SET bot_revision=?2,render_config=?3,render_attempted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering' AND render_attempted_at IS NULL",params![update.event_key,bot.revision,config])?!=1 {return Err("No se pudo reservar la redacción del resultado".into());} Ok(())

@@ -1,5 +1,6 @@
 //! La guía aconseja; solo el bot decide si un resultado merece un mensaje.
 use super::*;
+use gennie_employees as employees;
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -160,7 +161,7 @@ pub(super) fn step(
     store: &Store,
     update: &Update,
     context: &[delegation::ContextMessage],
-    bot: &architects::Profile,
+    bot: &employees::Profile,
     guide: Option<&GuideFactory>,
     render: &impl Fn(&Settings, &str, &str, crate::codex::ScopedOutput) -> Result<String>,
     closing: &impl Fn() -> bool,

@@ -135,7 +135,7 @@ def main():
             assert connection.execute('SELECT max(version) FROM _soc_migrations_presence').fetchone()[0] == 11
             # Solo la copia se configura sin servicios antes de abrir el coordinador real.
             connection.execute('UPDATE modules SET active=0')
-            for name in ('presence','assignments','llm','transcription','decisions','tts','reminders_plugin','browser','plugins','proactivity'):
+            for name in ('presence','assignments','llm','transcription','tts','employees','configs','live','browser','plugins','proactivity'):
                 connection.execute('INSERT OR IGNORE INTO modules(name,active) VALUES(?,0)', (name,))
             connection.commit()
             baseline = inventory(connection)
@@ -146,7 +146,7 @@ def main():
         env['GENNIE_TEST_MIGRATION_COPY'] = str(working)
         with (output / 'cargo.log').open('x') as log:
             os.chmod(output / 'cargo.log', 0o600)
-            result = subprocess.run(['cargo','test','--locked','-p','gennie','historical_copy_migrates_reopens_and_pages_without_effectful_modules','--','--ignored','--nocapture'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,check=False,timeout=60)
+            result = subprocess.run(['cargo','test','--locked','-p','gennie-backend','historical_copy_migrates_reopens_and_pages_without_effectful_modules','--','--ignored','--nocapture'],cwd=ROOT,env=env,stdout=log,stderr=subprocess.STDOUT,check=False,timeout=60)
         if result.returncode:
             raise SystemExit('Falló el ensayo; log privado: ' + str(output / 'cargo.log'))
         with closing(sqlite3.connect(working)) as connection, read_only(frozen) as before:

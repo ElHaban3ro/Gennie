@@ -1,83 +1,7 @@
-//! Audio local y señalización Live; el proveedor conserva las credenciales.
+//! Adaptador de señalización del app-server para una sesión Live.
 use super::*;
-use std::io::Write;
+use crate::{RealtimePeer, RealtimeStatus};
 
-struct Audio {
-    child: Child,
-    input: ChildStdin,
-    events: Receiver<String>,
-    reader: Option<JoinHandle<()>>,
-}
-impl Drop for Audio {
-    fn drop(&mut self) {
-        let _ = self.input.write_all(b"{\"type\":\"stop\"}\n");
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(reader) = self.reader.take() {
-            let _ = reader.join();
-        }
-    }
-}
-impl Audio {
-    fn open(microphone: Option<&str>) -> Result<Self> {
-        let home = std::env::var_os("HOME").ok_or("HOME no disponible")?;
-        let python =
-            PathBuf::from(home).join("Library/Application Support/soc/live/.venv/bin/python");
-        if !python.is_file() {
-            return Err("Prepara GPT Live con scripts/setup_live.sh".into());
-        }
-        let mut command = Command::new(python);
-        command.args(["-u", "-c", include_str!("../python/live_audio.py")]);
-        command.env_remove("GENNIE_LIVE_MICROPHONE");
-        if let Some(name) = microphone {
-            command.env("GENNIE_LIVE_MICROPHONE", name);
-        }
-        Self::spawn(command)
-    }
-    fn spawn(mut command: Command) -> Result<Self> {
-        let mut child = command
-            .env_remove("OPENAI_API_KEY")
-            .env_remove("CODEX_API_KEY")
-            .env_remove("ACCESS_TOKEN")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let input = child.stdin.take().ok_or("Audio sin entrada")?;
-        let stdout = child.stdout.take().ok_or("Audio sin salida")?;
-        let (tx, events) = mpsc::sync_channel(8);
-        let reader = std::thread::spawn(move || {
-            let mut source = BufReader::new(stdout);
-            loop {
-                let mut line = Vec::new();
-                match std::io::Read::take(&mut source, 262145).read_until(b'\n', &mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) if line.len() > 262144 => break,
-                    _ => {
-                        if tx
-                            .try_send(String::from_utf8_lossy(&line).into_owned())
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        Ok(Self {
-            child,
-            input,
-            events,
-            reader: Some(reader),
-        })
-    }
-    fn send(&mut self, value: Value) -> Result<()> {
-        serde_json::to_writer(&mut self.input, &value)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
-        Ok(())
-    }
-}
 // El app-server puede delegar antes de publicar la transcripción final.
 #[derive(Default)]
 struct LiveTurns {
@@ -190,92 +114,13 @@ impl LiveTurns {
 }
 
 impl Session {
-    pub(crate) fn live(
-        &mut self,
-        microphone: Option<&str>,
-        stop: &AtomicBool,
-        status: &mut impl FnMut(&str),
-    ) -> Result<()> {
-        self.live_with_audio(Audio::open(microphone)?, stop, status)
-    }
-    fn live_with_audio(
-        &mut self,
-        mut audio: Audio,
-        stop: &AtomicBool,
-        status: &mut impl FnMut(&str),
-    ) -> Result<()> {
-        status("GPT Live: preparando micrófono…");
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-        let offer = loop {
-            if stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("El audio no inició a tiempo".into());
-            }
-            match audio.events.recv_timeout(Duration::from_millis(50)) {
-                Ok(line) => {
-                    let event: Value = serde_json::from_str(&line)?;
-                    if event["type"] == "offer" {
-                        break event["sdp"]
-                            .as_str()
-                            .ok_or("Oferta de audio inválida")?
-                            .to_owned();
-                    }
-                    if event["type"] == "error" {
-                        return Err("No se pudo abrir el audio de GPT Live. Revisa micrófono y dispositivo de salida".into());
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("El proceso de audio terminó".into());
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-            }
-        };
-        self.live_with_peer(
-            &offer,
-            stop,
-            false,
-            &mut |answer| {
-                if let Some(sdp) = answer {
-                    audio.send(json!({"type":"answer","sdp":sdp}))?;
-                }
-                let mut connected = false;
-                while let Ok(line) = audio.events.try_recv() {
-                    let event: Value = serde_json::from_str(&line)?;
-                    if event["type"] == "error"
-                        || matches!(
-                            event["state"].as_str(),
-                            Some("failed" | "closed" | "disconnected")
-                        )
-                    {
-                        return Err("Se interrumpió el audio de GPT Live".into());
-                    }
-                    connected |= event["state"] == "connected";
-                }
-                if audio
-                    .reader
-                    .as_ref()
-                    .is_some_and(|reader| reader.is_finished())
-                {
-                    return Err("Se cerró la señalización del audio".into());
-                }
-                if audio.child.try_wait()?.is_some() {
-                    return Err("El proceso de audio terminó".into());
-                }
-                Ok(connected)
-            },
-            status,
-        )
-    }
-
     pub(crate) fn live_with_peer(
         &mut self,
         offer: &str,
         stop: &AtomicBool,
         remote: bool,
-        peer: &mut impl FnMut(Option<&str>) -> Result<bool>,
-        status: &mut impl FnMut(&str),
+        peer: &mut RealtimePeer<'_>,
+        status: &mut RealtimeStatus<'_>,
     ) -> Result<()> {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -513,13 +358,17 @@ mod tests {
             ticket: None,
         }
     }
-    fn audio() -> Audio {
-        let mut command = Command::new("sh");
-        command.args(["-c", "printf '%s\\n' '{\"type\":\"offer\",\"sdp\":\"v=0\"}'; while IFS= read -r line; do :; done"]);
-        Audio::spawn(command).unwrap()
+    fn run(session: &mut Session) -> Result<()> {
+        session.live_with_peer(
+            "v=0",
+            &AtomicBool::new(false),
+            false,
+            &mut |_| Ok(true),
+            &mut |_| {},
+        )
     }
     #[test]
-    fn live_filters_foreign_history_deduplicates_and_reaps_processes() {
+    fn live_filters_foreign_history_deduplicates_and_reaps_provider() {
         let journal = Arc::new(Journal::default());
         let mut session = fixture(
             r#"
@@ -532,11 +381,7 @@ IFS= read -r stop
 "#,
             journal.clone(),
         );
-        let audio = audio();
-        let pid = audio.child.id();
-        session
-            .live_with_audio(audio, &AtomicBool::new(false), &mut |_| {})
-            .unwrap();
+        run(&mut session).unwrap();
         assert_eq!(
             *journal.0.lock().unwrap(),
             vec![
@@ -545,14 +390,6 @@ IFS= read -r stop
             ]
         );
         assert!(session.process.0.lock().unwrap().is_none());
-        assert!(
-            !Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .stderr(Stdio::null())
-                .status()
-                .unwrap()
-                .success()
-        );
     }
     #[test]
     fn remote_peer_exchanges_sdp_without_opening_desktop_audio() {
@@ -628,9 +465,7 @@ IFS= read -r stop
 "#,
             journal.clone(),
         );
-        session
-            .live_with_audio(audio(), &AtomicBool::new(false), &mut |_| {})
-            .unwrap();
+        run(&mut session).unwrap();
         assert_eq!(
             *journal.0.lock().unwrap(),
             vec![
@@ -645,21 +480,24 @@ IFS= read -r stop
             r#"IFS= read -r request; printf '%s\n' '{"method":"thread/realtime/error","params":{"threadId":"test","message":"SECRET"}}'; IFS= read -r stop"#,
             Arc::new(Journal::default()),
         );
-        let error = session
-            .live_with_audio(audio(), &AtomicBool::new(false), &mut |_| {})
-            .unwrap_err()
-            .to_string();
+        let error = run(&mut session).unwrap_err().to_string();
         assert!(!error.contains("SECRET"));
         assert!(session.process.0.lock().unwrap().is_none());
     }
     #[test]
-    fn stop_before_offer_reaps_audio_without_sending_provider_request() {
+    fn stop_prevents_opening_the_provider_session() {
         let mut session = fixture(
             "while IFS= read -r line; do :; done",
             Arc::new(Journal::default()),
         );
         session
-            .live_with_audio(audio(), &AtomicBool::new(true), &mut |_| {})
+            .live_with_peer(
+                "v=0",
+                &AtomicBool::new(true),
+                false,
+                &mut |_| unreachable!(),
+                &mut |_| {},
+            )
             .unwrap();
     }
 }

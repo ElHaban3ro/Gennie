@@ -145,7 +145,7 @@ fn case(plan: &Plan, key: &str, report: &mut Value) -> Result<()> {
             crate::LlmModule::default().name(),
             crate::LlmModule::default().migrations(),
         )?;
-        let mut settings = crate::architects::runtime_settings(&db, crate::architects::Role::Bot)?;
+        let mut settings = gennie_employees::runtime_settings(&db, gennie_employees::Role::Bot)?;
         settings.read_files = false;
         settings.write_files = false;
         settings.run_commands = false;

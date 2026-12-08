@@ -1671,16 +1671,15 @@ fn real_chat_sees_an_image_and_queues_the_requested_attachment() {
     db.migrate("llm", module.migrations()).unwrap();
     db.migrate("telegram", telegram_module.migrations())
         .unwrap();
-    let mut profile = gennie_llm::architects::load(&db, gennie_llm::architects::Role::Bot).unwrap();
+    let mut profile = gennie_employees::load(&db, gennie_employees::Role::Bot).unwrap();
     profile.model = "gpt-6.2-sol".into();
     profile.effort = Some("medium".into());
     profile.read_files = false;
     profile.write_files = false;
     profile.run_commands = false;
     profile.local_actions = false;
-    gennie_llm::architects::save(&db, &profile).unwrap();
-    let settings =
-        gennie_llm::architects::runtime_settings(&db, gennie_llm::architects::Role::Bot).unwrap();
+    gennie_employees::save(&db, &profile).unwrap();
+    let settings = gennie_employees::runtime_settings(&db, gennie_employees::Role::Bot).unwrap();
     let key = "telegram:fixture:1:1:0:0";
     let path = folder.0.join("foto.png");
     image::RgbImage::from_pixel(64, 64, image::Rgb([255, 0, 0]))

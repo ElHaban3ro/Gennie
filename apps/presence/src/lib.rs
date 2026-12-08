@@ -1,12 +1,9 @@
 pub mod channels;
 // Datos del escritorio. La presentación vive en frontend y no posee SQLite.
-mod answer;
 pub mod assistants;
-pub mod avatar;
 pub mod delegation;
 mod execution_notices;
 pub mod history;
-pub mod narration;
 mod provider_context;
 pub mod replies;
 pub mod tool_evidence;
@@ -33,9 +30,6 @@ impl PresenceModule {
 impl AppModule for PresenceModule {
     fn name(&self) -> &'static str {
         "presence"
-    }
-    fn optional_dependencies(&self) -> &'static [&'static str] {
-        &["transcription", "llm", "tts"]
     }
     fn migrations(&self) -> &'static [Migration] {
         &[
@@ -140,20 +134,4 @@ impl AppModule for PresenceModule {
     fn stop(&self, _: &AppState) -> Result<()> {
         Ok(())
     }
-}
-pub fn speech_text(raw: &str) -> String {
-    answer::prepare(raw).text
-}
-
-pub fn reduced_motion(db: &gennie_db::Database) -> Result<bool> {
-    db.with_connection(|c| {
-        Ok(c.query_row(
-            "SELECT reduced_motion FROM presence_preferences WHERE id=1",
-            [],
-            |r| r.get(0),
-        )?)
-    })
-}
-pub fn save_reduced_motion(db: &gennie_db::Database, value: bool) -> Result<()> {
-    db.with_connection(|c|{c.execute("UPDATE presence_preferences SET reduced_motion=?1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=1",[value])?;Ok(())})
 }

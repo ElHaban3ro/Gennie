@@ -1,7 +1,7 @@
 //! Configuración propia de Plugins; el cliente de protocolo no posee persistencia.
 use super::valid_id;
 use gennie_core::Result;
-use gennie_llm::mcp_client::Transport;
+use gennie_llm::codex::mcp_client::Transport;
 use serde::{Deserialize, Serialize};
 pub const MAX_TOOL_TIMEOUT_SECONDS: u64 = gennie_mcp::MAX_TOOL_EXECUTION_SECS - 180;
 

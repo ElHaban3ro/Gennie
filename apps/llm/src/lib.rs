@@ -1,9 +1,10 @@
-pub mod architects;
-pub mod builder;
+use gennie_employees as employees;
 mod channels;
-mod codex;
+pub mod codex;
 pub mod context;
 pub mod delegation;
+#[cfg(test)]
+mod employee_tests;
 pub mod notices;
 mod reply;
 mod settings;
@@ -11,7 +12,6 @@ mod spoken;
 mod title;
 mod tool_use;
 mod turn;
-pub use codex::mcp_client;
 pub use tool_use::{ToolOutcome, ToolUse};
 pub use turn::Progress as TurnProgress;
 
@@ -233,6 +233,7 @@ fn reuse_empty_chat(
 type TestConnector = Arc<dyn Fn(codex::ProcessHandle) -> Result<codex::Session> + Send + Sync>;
 pub type InvocationFinished = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 pub struct LlmModule {
+    mode: gennie_configs::ChatMode,
     invocation_gate: Arc<Mutex<()>>,
     channel_db: Mutex<Option<gennie_db::Database>>,
     invocation: Arc<Mutex<Option<String>>>,
@@ -267,15 +268,23 @@ pub struct Controller {
     settings: Arc<Mutex<Settings>>,
     turns: turn::Control,
 }
+pub type RealtimePeer<'a> = dyn FnMut(Option<&str>) -> Result<bool> + 'a;
+pub type RealtimeStatus<'a> = dyn FnMut(&str) + 'a;
+pub type RealtimeConnect<'a> =
+    dyn FnMut(&str, &mut RealtimePeer<'_>, &mut RealtimeStatus<'_>) -> Result<()> + 'a;
+pub type RealtimeTransport = Box<
+    dyn FnOnce(&AtomicBool, &mut RealtimeStatus<'_>, &mut RealtimeConnect<'_>) -> Result<()> + Send,
+>;
+
 enum Command {
     Connect,
-    Live(Option<String>),
+    Live(RealtimeTransport),
     Speak(String, Option<i64>, turn::Ticket, Option<bool>),
     NewChat,
     SaveSettings(Settings),
-    SaveArchitect(
-        architects::Profile,
-        mpsc::Sender<std::result::Result<architects::Profile, String>>,
+    SaveEmployee(
+        employees::Profile,
+        mpsc::Sender<std::result::Result<employees::Profile, String>>,
     ),
     Shutdown,
 }
@@ -331,6 +340,7 @@ pub enum SpeechEvent {
 impl Default for LlmModule {
     fn default() -> Self {
         Self {
+            mode: gennie_configs::ChatMode::Codex,
             invocation_gate: Arc::default(),
             channel_db: Mutex::new(None),
             invocation: Arc::default(),
@@ -402,6 +412,15 @@ impl LlmModule {
         Self {
             journal: Some(journal),
             ..Self::default()
+        }
+    }
+    pub fn with_mode(
+        mode: gennie_configs::ChatMode,
+        journal: Arc<dyn ConversationJournal>,
+    ) -> Self {
+        Self {
+            mode,
+            ..Self::with_journal(journal)
         }
     }
 }
@@ -480,9 +499,22 @@ impl AppModule for LlmModule {
                 version: 16,
                 sql: include_str!("../migrations/0016_background_delegation.sql"),
             },
+            employees::CATALOG_MIGRATION,
         ]
     }
     fn start(&self, state: &AppState) -> Result<()> {
+        match self.mode {
+            gennie_configs::ChatMode::Codex => self.start_codex(state),
+        }
+    }
+
+    fn stop(&self, state: &AppState) -> Result<()> {
+        self.stop_conversation(state)
+    }
+}
+
+impl LlmModule {
+    fn start_codex(&self, state: &AppState) -> Result<()> {
         let mut guard = self
             .worker
             .lock()
@@ -511,7 +543,7 @@ impl AppModule for LlmModule {
             .lock()
             .map_err(|_| "Configuración MCP inválida")?
             .clone();
-        architects::list(&db)?;
+        employees::list(&db)?;
         let settings = Arc::new(Mutex::new(settings::load(&db)?));
         *self
             .channel_db
@@ -582,9 +614,9 @@ impl AppModule for LlmModule {
                         worker_pending.store(false, Ordering::SeqCst);
                         continue;
                     }
-                    if let Command::SaveArchitect(profile, reply) = command {
-                        let bot = profile.id == architects::Role::Bot.id();
-                        let result = architects::save(&db, &profile);
+                    if let Command::SaveEmployee(profile, reply) = command {
+                        let bot = profile.id == employees::Role::Bot.id();
+                        let result = employees::save(&db, &profile);
                         if result.is_ok() && bot {
                             // La fila confirmada ya está validada; no volver a leer después del commit.
                             let next = profile.settings();
@@ -680,9 +712,14 @@ impl AppModule for LlmModule {
                             }
                         }
                         match command {
-                            Command::Live(microphone) => {
+                            Command::Live(transport) => {
                                 *invocation.lock().map_err(|_| "Contexto inválido")? = Some(session.as_ref().expect("sesión creada").thread_id().to_owned());
-                                let result = session.as_mut().expect("sesión creada").live(microphone.as_deref(), &worker_live_stop, &mut |text| { let _ = event_sender.send(Event::LiveStatus(text.into())); });
+                                let active = session.as_mut().expect("sesión creada");
+                                let result = transport(
+                                    &worker_live_stop,
+                                    &mut |text| { let _ = event_sender.send(Event::LiveStatus(text.into())); },
+                                    &mut |offer, peer, status| active.live_with_peer(offer, &worker_live_stop, false, peer, status),
+                                );
                                 session = None;
                                 worker_process.kill();
                                 let _ = event_sender.send(Event::LiveStatus("GPT Live cerrado".into()));
@@ -778,7 +815,7 @@ impl AppModule for LlmModule {
                             Command::Connect
                             | Command::Shutdown
                             | Command::SaveSettings(_)
-                            | Command::SaveArchitect(..) => Ok(None),
+                            | Command::SaveEmployee(..) => Ok(None),
                         }
                     })();
                     let finished_origin = invocation.lock().ok().and_then(|mut origin| origin.take());
@@ -853,7 +890,7 @@ impl AppModule for LlmModule {
         });
         Ok(())
     }
-    fn stop(&self, _state: &AppState) -> Result<()> {
+    fn stop_conversation(&self, _state: &AppState) -> Result<()> {
         let mut guard = self
             .worker
             .lock()
@@ -897,12 +934,12 @@ impl LlmModule {
     }
 }
 impl Controller {
-    pub fn start_live(&self, microphone: Option<String>) -> Result<()> {
+    pub fn start_live(&self, transport: RealtimeTransport) -> Result<()> {
         if self.is_pending() {
             return Err("Gennie está ocupado".into());
         }
         self.live_stop.store(false, Ordering::Release);
-        self.submit(Command::Live(microphone))
+        self.submit(Command::Live(transport))
     }
     pub fn stop_live(&self) {
         self.live_stop.store(true, Ordering::Release);
@@ -937,13 +974,13 @@ impl Controller {
         self.submit(Command::SaveSettings(next))
     }
     /// Commit corto en el worker serial; nunca espera red ni consume inferencia.
-    pub fn save_architect(&self, profile: architects::Profile) -> Result<architects::Profile> {
+    pub fn save_employee(&self, profile: employees::Profile) -> Result<employees::Profile> {
         profile.validate()?;
         let (reply, result) = mpsc::channel();
-        self.submit(Command::SaveArchitect(profile, reply))?;
+        self.submit(Command::SaveEmployee(profile, reply))?;
         result
             .recv()
-            .map_err(|_| "El worker terminó antes de confirmar el arquitecto")?
+            .map_err(|_| "El worker terminó antes de confirmar el empleado")?
             .map_err(Into::into)
     }
     pub fn speak(&self, text: &str) -> Result<()> {
@@ -1430,7 +1467,7 @@ mod tests {
 mod reply_input_tests {
     use super::*;
     #[test]
-    fn live_queue_preserves_the_saved_microphone_and_blocks_concurrent_speech() {
+    fn realtime_request_reserves_the_worker_and_blocks_concurrent_speech() {
         let (sender, commands) = mpsc::sync_channel(4);
         let (_, events) = mpsc::channel();
         let controller = Controller {
@@ -1442,10 +1479,15 @@ mod reply_input_tests {
             turns: turn::Control::new(Default::default()),
             settings: Arc::new(Mutex::new(Settings::default())),
         };
-        controller.start_live(Some("Micrófono USB".into())).unwrap();
+        controller.start_live(Box::new(|_, _, _| Ok(()))).unwrap();
         assert!(controller.speak("Hola").is_err());
         match commands.recv().unwrap() {
-            Command::Live(microphone) => assert_eq!(microphone.as_deref(), Some("Micrófono USB")),
+            Command::Live(transport) => transport(
+                &AtomicBool::new(false),
+                &mut |_| {},
+                &mut |_, _, _| unreachable!(),
+            )
+            .unwrap(),
             _ => panic!("Se esperaba Live"),
         }
         controller.stop_live();

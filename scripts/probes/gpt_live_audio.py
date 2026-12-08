@@ -13,7 +13,7 @@ import types
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location('live_audio', ROOT/'apps/llm/python/live_audio.py')
+spec = importlib.util.spec_from_file_location('live_audio', ROOT/'apps/live/python/live_audio.py')
 worker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(worker)
 

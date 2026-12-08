@@ -1185,7 +1185,7 @@ mod tests {
                 if state.load(std::sync::atomic::Ordering::Acquire) {
                     Err("fixture settings failure".into())
                 } else {
-                    Err(Box::new(gennie_llm::architects::HelperDisabled))
+                    Err(Box::new(gennie_employees::HelperDisabled))
                 }
             })),
             Default::default(),

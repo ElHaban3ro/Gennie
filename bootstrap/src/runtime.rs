@@ -24,13 +24,14 @@ pub(crate) enum Operation {
         Option<ChatCursor>,
         Sender<std::result::Result<ChatPage, String>>,
     ),
-    ArchitectRequest(String, Sender<std::result::Result<String, String>>),
+    EmployeeRequest(String, Sender<std::result::Result<String, String>>),
     ProposalRequest(String, Sender<std::result::Result<String, String>>),
     RenameAssistant(String),
     SaveAssistantProfile(String, Option<Vec<u8>>),
     ReadAssistantAvatar(String, Sender<std::result::Result<Vec<u8>, String>>),
     SaveAssignment(Option<String>, Option<u32>, String, String),
     DeleteAssignment(String, u32),
+    PrepareAssignmentPlugin(String, u32),
     Send(String),
     SendReply(String, String),
     NewChat,
@@ -39,6 +40,7 @@ pub(crate) enum Operation {
     Rename(String, String),
     Delete(String),
     Assistant(AssistantSettings),
+    General(GeneralSettings),
     Voice(VoiceSettings),
     Preview(VoiceSettings),
     Dictation(DictationSettings),
@@ -102,10 +104,13 @@ pub(crate) fn start(env: String, helper: String) -> std::result::Result<Snapshot
                     Ok((Operation::Memory(model, reply), _)) => {
                         let _ = reply.send(backend.model_memory(model));
                     }
-                    Ok((Operation::ArchitectRequest(request, reply), _)) => {
+                    Ok((Operation::EmployeeRequest(request, reply), _)) => {
                         let result = backend
-                            .architect_request(&request)
+                            .employee_request(&request)
                             .map_err(|e| e.to_string());
+                        if result.is_ok() {
+                            backend.publish();
+                        }
                         let _ = reply.send(result);
                     }
                     Ok((Operation::ProposalRequest(request, reply), _)) => {
@@ -123,7 +128,7 @@ pub(crate) fn start(env: String, helper: String) -> std::result::Result<Snapshot
                             .parse::<i64>()
                             .map_err(|_| "Revisión de imagen inválida".into())
                             .and_then(|revision| {
-                                gennie_presence::avatar::load(
+                                gennie_employees::avatar::load(
                                     &backend.state.db,
                                     assistants::DEFAULT_ASSISTANT_ID,
                                     revision,
@@ -328,9 +333,9 @@ pub(crate) fn proposal_request(request: String) -> std::result::Result<String, S
         .map_err(|_| "El backend dejó de responder".to_owned())?
 }
 
-pub(crate) fn architect_request(request: String) -> std::result::Result<String, String> {
+pub(crate) fn employee_request(request: String) -> std::result::Result<String, String> {
     if request.len() > 64 * 1024 {
-        return Err("Petición de arquitectos demasiado grande".into());
+        return Err("Petición de empleados demasiado grande".into());
     }
     let sender = HANDLE
         .lock()
@@ -342,7 +347,7 @@ pub(crate) fn architect_request(request: String) -> std::result::Result<String, 
     let (reply, result) = mpsc::channel();
     let (unused, _) = mpsc::channel();
     sender
-        .try_send((Operation::ArchitectRequest(request, reply), unused))
+        .try_send((Operation::EmployeeRequest(request, reply), unused))
         .map_err(|_| "El backend está ocupado o se está cerrando")?;
     result
         .recv()
@@ -408,7 +413,7 @@ pub(crate) fn execution_request(request: String) -> std::result::Result<String, 
         .lock()
         .map_err(|_| "Estado de ejecuciones inválido")?
         .clone()
-        .ok_or("El ejecutor necesita activar Encargos y Plugins")?;
+        .ok_or("El módulo de encargos está desactivado")?;
     let value = serde_json::from_str(&request).map_err(|_| "Petición JSON no válida")?;
     controller
         .request(value)
@@ -479,42 +484,6 @@ fn proposal_tools(
     )
 }
 
-fn assignment_tool_with_preparation(
-    tool: &mut gennie_mcp::Tool,
-    prepare: impl Fn(&serde_json::Value) -> Result<serde_json::Value> + Send + Sync + 'static,
-) {
-    let previous = std::mem::replace(
-        &mut tool.call,
-        Box::new(|_| Err("Herramienta en preparación".into())),
-    );
-    tool.call = Box::new(move |args| {
-        let mut response = previous(args)?;
-        if response["assignment"].is_object() {
-            response["plugin_preparation"] = match prepare(&response["assignment"]) {
-                Ok(value) => value,
-                Err(error) => {
-                    serde_json::json!({"status":"not_started","message":error.to_string()})
-                }
-            };
-            if matches!(
-                response["plugin_preparation"]["status"].as_str(),
-                Some("started" | "existing")
-            ) || response["plugin_preparation"]["sources"]
-                .as_array()
-                .is_some_and(|sources| {
-                    sources.iter().any(|source| {
-                        matches!(source["status"].as_str(), Some("started" | "existing_job"))
-                    })
-                })
-            {
-                response["plugin_preparation"]["chat_wait_required"] = serde_json::json!(false);
-                response["plugin_preparation"]["completion"] =
-                    serde_json::json!("bot_background_continuation");
-            }
-        }
-        Ok(response)
-    });
-}
 struct PluginJournal {
     db: Database,
     invocation: Arc<Mutex<Option<String>>>,
@@ -584,12 +553,11 @@ struct Backend {
     started: Vec<usize>,
     llm: Option<gennie_llm::Controller>,
     voice: Option<gennie_tts::Controller>,
-    decisions: Option<gennie_decisions::Controller>,
     dictation: Option<gennie_transcription::Controller>,
     telegram: gennie_telegram::Controller,
     telegram_observed: Option<u64>,
     snapshot: Snapshot,
-    narration: gennie_presence::narration::Narration,
+    narration: gennie_tts::narration::Narration,
     speech_queue: std::collections::VecDeque<(String, bool)>,
     voice_rewrite: bool,
     voice_suppressed: bool,
@@ -598,7 +566,7 @@ struct Backend {
     closed: bool,
     last_completed: Option<String>,
     failed_turn: bool,
-    live_active: bool,
+    live: gennie_live::Controller,
 }
 impl Backend {
     fn open(env: &str, helper: &str) -> Result<Self> {
@@ -633,15 +601,18 @@ impl Backend {
         let mut mcp = None;
         let presence = Arc::new(PresenceModule::default());
         let revision = presence.revision();
-        let transcription = Arc::new(gennie_transcription::TranscriptionModule::default());
-        let decisions = Arc::new(gennie_decisions::DecisionsModule::default());
-        let llm = Arc::new(gennie_llm::LlmModule::with_journal(
+        state.db.migrate("bootstrap", gennie_configs::MIGRATIONS)?;
+        let modes = gennie_configs::modes(&state.db)?;
+        let transcription = Arc::new(gennie_transcription::TranscriptionModule::with_mode(
+            modes.transcription,
+        ));
+        let llm = Arc::new(gennie_llm::LlmModule::with_mode(
+            modes.chat,
             presence.conversation_journal(state.db.clone()),
         ));
         let tts = Arc::new(gennie_tts::TtsModule::with_inworld_api_key(
             secrets.inworld_api_key,
         ));
-        let reminders = Arc::new(gennie_reminders_plugin::RemindersPluginModule::default());
         let browser_module =
             Arc::new(gennie_browser::BrowserModule::default().with_database(state.db.clone()));
         let browser = browser_module.controller();
@@ -661,9 +632,9 @@ impl Backend {
             gennie_plugins::AgentSettings {
                 user: Arc::new(move || {
                     // El transporte MCP manual no necesita conversación ni inferencia.
-                    let settings = gennie_llm::architects::runtime_settings(
+                    let settings = gennie_employees::runtime_settings(
                         &permissions_db,
-                        gennie_llm::architects::Role::Bot,
+                        gennie_employees::Role::Bot,
                     )?;
                     configure_browser_permissions(&provider_browser, Some(&settings));
                     Ok(settings)
@@ -671,10 +642,7 @@ impl Backend {
                 helper: Arc::new(move || {
                     // Un módulo LLM apagado tampoco puede iniciar constructores técnicos.
                     helper_llm.controller()?;
-                    gennie_llm::architects::runtime_settings(
-                        &helper_db,
-                        gennie_llm::architects::Role::Helper,
-                    )
+                    gennie_employees::runtime_settings(&helper_db, gennie_employees::Role::Helper)
                 }),
             },
             Path::new(helper).to_path_buf(),
@@ -705,10 +673,8 @@ impl Backend {
         let mut modules = registry::build(
             presence,
             transcription.clone(),
-            decisions.clone(),
             llm.clone(),
             tts.clone(),
-            reminders,
             browser_module,
         );
         modules.push(plugins_module);
@@ -716,8 +682,7 @@ impl Backend {
         let proactivity = Arc::new(gennie_proactivity::ProactivityModule::with_guide(
             secrets.openrouter_api_key,
             Arc::new(move || {
-                let profile =
-                    gennie_llm::architects::load(&guide_db, gennie_llm::architects::Role::Guide)?;
+                let profile = gennie_employees::load(&guide_db, gennie_employees::Role::Guide)?;
                 let model = match profile.model.as_str() {
                     "typesafe/jev-1.14" => gennie_proactivity::Model::Jev,
                     "openai/gpt-6-luna-decisions" => gennie_proactivity::Model::OpenaiDecisions,
@@ -747,6 +712,13 @@ impl Backend {
         let telegram_live_db = state.db.clone();
         let telegram_live_llm = llm.clone();
         let telegram_live_ready = conversation_ready.clone();
+        let remote_live = modes.live == gennie_configs::LiveMode::Codex
+            && gennie_configs::live_enabled(&state.db)?;
+        let (live_url, live_secret) = if remote_live {
+            (secrets.telegram_live_url, secrets.telegram_live_secret)
+        } else {
+            (None, None)
+        };
         let telegram = Arc::new(
             gennie_telegram::Telegram::new(secrets.telegram_bot_token, |_, _, _, _| {
                 Err("La integración conversacional de Telegram no está disponible".into())
@@ -787,24 +759,19 @@ impl Backend {
                 telegram_transcription.transcribe_audio(&telegram_audio_db, bytes, stop)
             })?
             .with_attachment_storage(state.config.database_path.with_extension("telegram-files"))?
-            .with_live(
-                secrets.telegram_live_url,
-                secrets.telegram_live_secret,
-                move |request, offer, stop, peer| {
-                    if !telegram_live_ready.load(std::sync::atomic::Ordering::Acquire) {
-                        return Err("La conversación de Gennie todavía no está disponible".into());
-                    }
-                    let settings =
-                        telegram_settings(&telegram_live_db, request.profile_id.as_deref())?;
-                    telegram_live_llm.live_in_channel(
-                        &request.channel_key,
-                        offer,
-                        &settings,
-                        stop,
-                        &mut |answer| peer(answer),
-                    )
-                },
-            )?,
+            .with_live(live_url, live_secret, move |request, offer, stop, peer| {
+                if !telegram_live_ready.load(std::sync::atomic::Ordering::Acquire) {
+                    return Err("La conversación de Gennie todavía no está disponible".into());
+                }
+                let settings = telegram_settings(&telegram_live_db, request.profile_id.as_deref())?;
+                telegram_live_llm.live_in_channel(
+                    &request.channel_key,
+                    offer,
+                    &settings,
+                    stop,
+                    &mut |answer| peer(answer),
+                )
+            })?,
         );
         let telegram_control = telegram.controller(state.db.clone());
         modules.push(telegram);
@@ -884,26 +851,6 @@ impl Backend {
                         }),
                         chat_origin,
                     ));
-                }
-                for tool in &mut assignment_tools {
-                    if matches!(
-                        tool.definition["name"].as_str(),
-                        Some("assignments_create" | "assignments_update")
-                    ) {
-                        let plugins = plugins.clone();
-                        let available = active.contains("plugins")
-                            && active.contains("browser")
-                            && active.contains("llm");
-                        assignment_tool_with_preparation(tool, move |assignment| {
-                            if available {
-                                plugins.prepare_assignment(assignment, None)
-                            } else {
-                                Ok(
-                                    serde_json::json!({"status":"not_started","message":"El constructor de plugins no está disponible"}),
-                                )
-                            }
-                        });
-                    }
                 }
                 tools.register(assignment_tools)?;
                 if active.contains("llm") {
@@ -1008,7 +955,6 @@ impl Backend {
             started,
             llm: None,
             voice: None,
-            decisions: None,
             dictation: None,
             telegram: telegram_control,
             telegram_observed: None,
@@ -1026,7 +972,7 @@ impl Backend {
             closed: false,
             last_completed: None,
             failed_turn: false,
-            live_active: false,
+            live: gennie_live::Controller::new(active.contains("live"), modes.live),
         };
         // Drop limpia los módulos ya iniciados si falla cualquiera de estos controladores.
         if active.contains("llm") {
@@ -1038,35 +984,13 @@ impl Backend {
         if active.contains("transcription") {
             backend.dictation = Some(transcription.controller(&backend.state)?);
         }
-        if active.contains("decisions") {
-            backend.decisions = Some(decisions.manual_controller()?);
-        }
+        backend.snapshot.general = Some(backend.general_settings()?);
+        backend.snapshot.live_available = active.contains("llm") && active.contains("live");
+        backend.snapshot.assignment_plugin_available = ["assignments", "plugins", "browser", "llm"]
+            .iter()
+            .all(|module| active.contains(*module));
+        backend.snapshot.live_local = modes.live == gennie_configs::LiveMode::Local;
         backend.refresh()?;
-        if active.contains("assignments")
-            && active.contains("plugins")
-            && active.contains("browser")
-            && active.contains("llm")
-        {
-            let assignments = backend.assignments.clone();
-            let db = backend.state.db.clone();
-            backend.plugins.reconcile_assignments(Arc::new(move || {
-                let mut records = Vec::new();
-                let mut offset = 0;
-                loop {
-                    let page = assignments.list_unresolved(offset, 100)?;
-                    let len = page.len();
-                    for record in page {
-                        records.push(serde_json::to_value(record)?);
-                    }
-                    if len < 100 {
-                        break;
-                    }
-                    offset += 100;
-                }
-                let chat = history::load_recent(&db, None)?.active_id;
-                Ok((records, chat))
-            }))?;
-        }
         if let Some(lock) = execution_lock {
             backend.executions = Some(gennie_assignments::execution::Runner::start_locked(
                 backend.assignments.clone(),
@@ -1101,9 +1025,19 @@ impl Backend {
         conversation_ready.store(true, std::sync::atomic::Ordering::Release);
         Ok(backend)
     }
+    fn general_settings(&self) -> Result<GeneralSettings> {
+        Ok(GeneralSettings {
+            modes: gennie_configs::modes(&self.state.db)?,
+            integrations: gennie_configs::integrations(
+                &self.state.db,
+                gennie_configs::INTEGRATIONS,
+            )?,
+        })
+    }
     fn refresh(&mut self) -> Result<()> {
         let revision = self.revision.load(std::sync::atomic::Ordering::Acquire);
-        let profile = assistants::load(&self.state.db, assistants::DEFAULT_ASSISTANT_ID)?;
+        let profile =
+            gennie_employees::appearance::load(&self.state.db, assistants::DEFAULT_ASSISTANT_ID)?;
         self.snapshot.assistant_profile = Some(AssistantProfile {
             id: profile.id,
             name: profile.name,
@@ -1180,37 +1114,20 @@ impl Backend {
             .collect::<Result<Vec<_>>>()?;
         self.assignments_observed = assignments_revision;
         self.refresh_controls();
-        self.snapshot.reduced_motion = gennie_presence::reduced_motion(&self.state.db)?;
+        self.snapshot.reduced_motion = gennie_configs::reduced_motion(&self.state.db)?;
         self.observed = revision;
         Ok(())
     }
     fn model_memory(&mut self, model: LocalModel) -> Option<u64> {
         match model {
-            LocalModel::Laya => self.decisions.as_ref()?.resident_bytes(),
             LocalModel::Voice => self.voice.as_ref()?.resident_bytes(),
             LocalModel::Dictation => self.dictation.as_mut()?.resident_bytes(),
         }
     }
     fn model_info(&self) -> Vec<ModelInfo> {
-        let laya = self.decisions.as_ref();
         let voice = self.voice.as_ref();
         let dictation = self.dictation.as_ref();
         vec![
-            ModelInfo {
-                model: LocalModel::Laya,
-                state: laya.map_or(ModelState::Unavailable, |c| match c.model_status() {
-                    gennie_decisions::ModelStatus::Unloaded => ModelState::Unloaded,
-                    gennie_decisions::ModelStatus::Loading => ModelState::Loading,
-                    gennie_decisions::ModelStatus::Ready => ModelState::Ready,
-                    gennie_decisions::ModelStatus::Failed(_) => ModelState::Failed,
-                }),
-                unload_minutes: laya
-                    .and_then(|c| c.settings().unload_seconds.map(|n| (n / 60) as u32)),
-                detail: laya.and_then(|c| match c.model_status() {
-                    gennie_decisions::ModelStatus::Failed(e) => Some(e),
-                    _ => None,
-                }),
-            },
             ModelInfo {
                 model: LocalModel::Voice,
                 state: voice.map_or(ModelState::Unavailable, |c| match c.model_status() {
@@ -1239,8 +1156,8 @@ impl Backend {
             },
         ]
     }
-    fn architect_request(&mut self, request: &str) -> Result<String> {
-        use gennie_llm::architects::{self, Profile};
+    fn employee_request(&mut self, request: &str) -> Result<String> {
+        use gennie_employees::{self as employees, Profile};
         #[derive(serde::Deserialize)]
         #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
         enum Request {
@@ -1251,28 +1168,39 @@ impl Backend {
             Save { profile: Box<Profile> },
         }
         let request: Request =
-            serde_json::from_str(request).map_err(|_| "Petición de arquitectos no válida")?;
+            serde_json::from_str(request).map_err(|_| "Petición de empleados no válida")?;
         let response = match request {
-            Request::List => serde_json::json!({"profiles":architects::list(&self.state.db)?}),
+            Request::List => serde_json::json!({"profiles":employees::list(&self.state.db)?}),
             Request::Get { id } => {
-                serde_json::json!({"profile":architects::load_by_id(&self.state.db, &id)?})
+                serde_json::json!({"profile":employees::load_by_id(&self.state.db, &id)?})
             }
             Request::Create { profile } => {
-                serde_json::json!({"profile":architects::create(&self.state.db, &profile)?})
+                serde_json::json!({"profile":employees::create(&self.state.db, &profile)?})
             }
             Request::Remove { id, revision } => {
-                architects::remove(&self.state.db, &id, revision)?;
+                if self.telegram.profile_in_use(&id)? {
+                    return Err(
+                        "Retira la asignación de Telegram antes de borrar el empleado".into(),
+                    );
+                }
+                employees::remove(&self.state.db, &id, revision)?;
                 serde_json::json!({"removed":id})
             }
-            Request::Save { profile } if !profile.is_base() => {
-                serde_json::json!({"profile":architects::save(&self.state.db, &profile)?})
-            }
             Request::Save { profile } => {
-                let llm = self.llm.as_ref().ok_or("Conversación desactivada")?;
-                let saved = self
-                    .plugins
-                    .while_builder_idle(|| llm.save_architect(*profile))?;
-                self.refresh_controls();
+                let saved = if profile.is_base() {
+                    self.plugins.while_builder_idle(|| {
+                        if profile.id == employees::Role::Bot.id()
+                            && let Some(llm) = &self.llm
+                        {
+                            llm.save_employee(*profile)
+                        } else {
+                            employees::save(&self.state.db, &profile)
+                        }
+                    })?
+                } else {
+                    employees::save(&self.state.db, &profile)?
+                };
+                self.refresh()?;
                 serde_json::json!({"profile":saved})
             }
         };
@@ -1525,25 +1453,31 @@ impl Backend {
             Operation::Live(enabled) => {
                 let c = self.llm.as_ref().ok_or("Conversación desactivada")?;
                 if enabled {
-                    if c.is_pending() || self.snapshot.turn.is_some() {
-                        return Err("Gennie está ocupado".into());
+                    let status = self.live.start(
+                        c.is_pending() || self.snapshot.turn.is_some(),
+                        self.dictation.as_mut(),
+                        self.voice.as_ref(),
+                        || {
+                            let microphone = gennie_transcription::load_settings(&self.state.db)?
+                                .microphone_name;
+                            c.start_live(gennie_live::audio::codex_transport(microphone))
+                        },
+                    )?;
+                    if self.live.owns_audio() {
+                        self.speech_queue.clear();
+                        self.narration.clear();
                     }
-                    if let Some(voice) = &self.voice {
-                        voice.interrupt()?;
-                    }
-                    if let Some(dictation) = &mut self.dictation {
-                        dictation.cancel();
-                    }
+                    self.snapshot.connection = status.into();
+                } else if let Some(status) =
+                    self.live
+                        .stop(self.dictation.as_mut(), self.voice.as_ref(), || {
+                            c.stop_live()
+                        })?
+                {
                     self.speech_queue.clear();
                     self.narration.clear();
-                    let microphone =
-                        gennie_transcription::load_settings(&self.state.db)?.microphone_name;
-                    c.start_live(microphone)?;
-                    self.live_active = true;
-                    self.snapshot.connection = "Preparando GPT Live…".into();
-                } else if self.live_active {
-                    c.stop_live();
-                    self.snapshot.connection = "Cerrando GPT Live…".into();
+                    self.voice_suppressed = true;
+                    self.snapshot.connection = status.into();
                 }
             }
             Operation::StopResponse(id) => {
@@ -1572,37 +1506,54 @@ impl Backend {
                     return Err("El módulo de encargos está desactivado".into());
                 }
                 let document = serde_json::from_str(&document)?;
-                let record = match (id, revision) {
+                match (id, revision) {
                     (None, None) => self.assignments.create(&key, document)?,
                     (Some(id), Some(revision)) => {
                         self.assignments.update(id.parse()?, revision, document)?
                     }
                     _ => return Err("Edición de encargo incompleta".into()),
                 };
-                let has_web = record
-                    .document
-                    .applications
+                self.snapshot.confirmation = Some("Encargo guardado".into());
+            }
+            Operation::PrepareAssignmentPlugin(id, revision) => {
+                if !self.snapshot.assignment_plugin_available {
+                    return Err("El constructor de plugins web no está disponible".into());
+                }
+                let record = self.assignments.get(id.parse()?)?;
+                if record.revision != revision {
+                    return Err(
+                        "El encargo cambió. Recarga su ficha antes de preparar el plugin".into(),
+                    );
+                }
+                let chat = self
+                    .snapshot
+                    .selected_id
+                    .as_deref()
+                    .ok_or("Selecciona un chat para recibir los avances del constructor")?
+                    .parse()?;
+                let result = self
+                    .plugins
+                    .prepare_assignment(&serde_json::to_value(record)?, Some(chat))?;
+                let sources = result["sources"]
+                    .as_array()
+                    .ok_or("Resultado del constructor inválido")?;
+                let status = if sources.iter().any(|source| source["status"] == "started") {
+                    "Preparación iniciada. Los avances llegarán al chat seleccionado"
+                } else if sources
                     .iter()
-                    .any(|a| a.kind == gennie_assignments::AppKind::Web);
-                let confirmation = if has_web {
-                    let chat = self
-                        .snapshot
-                        .selected_id
-                        .as_deref()
-                        .and_then(|s| s.parse::<i64>().ok());
-                    match chat {
-                        None => "Encargo guardado. Selecciona un chat para delegar la preparación del plugin.".to_owned(),
-                        Some(chat) => match self.plugins.prepare_assignment(&serde_json::to_value(record)?, Some(chat)) {
-                            Ok(result) if result["sources"].as_array().is_some_and(|s| !s.is_empty() && s.iter().all(|v| v["status"] == "ready")) => "Encargo guardado. Su método verificado sigue disponible; la ejecución requiere activar una política.".to_owned(),
-                            Ok(result) if result["sources"].as_array().is_some_and(|s| s.iter().all(|v| v["status"] == "started")) => "Encargo guardado. Delegué la preparación del plugin; sus avances llegarán al chat seleccionado.".to_owned(),
-                            Ok(_) => "Encargo guardado. La preparación del plugin necesita atención; revisa Plugins.".to_owned(),
-                            Err(e) => format!("Encargo guardado. No pude iniciar el plugin: {e}"),
-                        },
-                    }
+                    .any(|source| source["status"] == "existing_job")
+                {
+                    "Ya hay un trabajo para esa fuente. Consulta Plugins"
+                } else if !sources.is_empty()
+                    && sources.iter().all(|source| source["status"] == "ready")
+                {
+                    "El método verificado ya está disponible"
+                } else if sources.is_empty() {
+                    "El encargo no requiere preparación web"
                 } else {
-                    "Encargo guardado.".to_owned()
+                    "La preparación web requiere atención. Consulta las fuentes del encargo y los trabajos de Plugins"
                 };
-                self.snapshot.confirmation = Some(confirmation);
+                self.snapshot.confirmation = Some(status.into());
             }
             Operation::DeleteAssignment(id, revision) => {
                 if !self.assignments_enabled {
@@ -1637,11 +1588,16 @@ impl Backend {
                 .connect()?,
             Operation::OpenBrowser => self.browser.open()?,
             Operation::RenameAssistant(name) => {
-                assistants::rename(&self.state.db, assistants::DEFAULT_ASSISTANT_ID, &name)?;
+                gennie_employees::avatar::save_profile(
+                    &self.state.db,
+                    assistants::DEFAULT_ASSISTANT_ID,
+                    &name,
+                    None,
+                )?;
                 self.snapshot.confirmation = Some("Nombre del asistente guardado".into());
             }
             Operation::SaveAssistantProfile(name, avatar) => {
-                gennie_presence::avatar::save_profile(
+                gennie_employees::avatar::save_profile(
                     &self.state.db,
                     assistants::DEFAULT_ASSISTANT_ID,
                     &name,
@@ -1659,20 +1615,44 @@ impl Backend {
                     .fetch_add(1, std::sync::atomic::Ordering::Release);
                 self.snapshot.confirmation = Some("Chat eliminado de Gennie".into());
             }
+            Operation::General(settings) => {
+                let GeneralSettings {
+                    modes,
+                    integrations,
+                } = settings;
+                let mut active: std::collections::BTreeSet<String> = self
+                    .modules
+                    .iter()
+                    .filter(|module| !gennie_configs::INTEGRATIONS.contains(&module.name()))
+                    .map(|module| module.name().to_owned())
+                    .collect();
+                active.extend(
+                    integrations
+                        .iter()
+                        .filter(|(_, on)| **on)
+                        .map(|(name, _)| name.clone()),
+                );
+                if integrations.len() != gennie_configs::INTEGRATIONS.len() {
+                    return Err("Recarga la lista completa de integraciones".into());
+                }
+                registry::validate_active(&self.modules, &active)?;
+                gennie_configs::save_general(&self.state.db, modes, &integrations)?;
+                self.snapshot.general = Some(self.general_settings()?);
+                self.snapshot.confirmation =
+                    Some("Configuración general guardada para el próximo arranque".into());
+            }
             Operation::Assistant(s) => {
                 let llm = self.llm.as_ref().ok_or("Conversación desactivada")?;
                 self.plugins.while_builder_idle(|| {
-                    let mut bot = gennie_llm::architects::load(
-                        &self.state.db,
-                        gennie_llm::architects::Role::Bot,
-                    )?;
+                    let mut bot =
+                        gennie_employees::load(&self.state.db, gennie_employees::Role::Bot)?;
                     bot.model = s.model;
                     bot.effort = Some(s.effort);
                     bot.read_files = s.read_files;
                     bot.write_files = s.write_files;
                     bot.run_commands = s.run_commands;
                     bot.local_actions = s.local_actions;
-                    llm.save_architect(bot).map(|_| ())
+                    llm.save_employee(bot).map(|_| ())
                 })?;
             }
             Operation::Voice(s) => {
@@ -1692,7 +1672,7 @@ impl Backend {
                     .preview(voice_settings(s))?;
             }
             Operation::Dictation(s) => {
-                if self.live_active {
+                if self.live.owns_audio() {
                     return Err("Finaliza GPT Live antes de guardar los ajustes de dictado".into());
                 }
                 let c = self.dictation.as_mut().ok_or("Dictado desactivado")?;
@@ -1710,18 +1690,10 @@ impl Backend {
                 self.snapshot.dictation_save.pending = true;
             }
             Operation::Motion(value) => {
-                gennie_presence::save_reduced_motion(&self.state.db, value)?;
+                gennie_configs::save_reduced_motion(&self.state.db, value)?;
                 self.snapshot.confirmation = Some("Preferencia guardada".into());
             }
             Operation::Model(model, loaded) => match model {
-                LocalModel::Laya => {
-                    let c = self.decisions.as_ref().ok_or("Laya no disponible")?;
-                    if loaded {
-                        c.load_model()?;
-                    } else {
-                        c.unload_model();
-                    }
-                }
                 LocalModel::Voice => {
                     let c = self.voice.as_ref().ok_or("Voz no disponible")?;
                     if loaded {
@@ -1766,7 +1738,7 @@ impl Backend {
             | Operation::Memory(..)
             | Operation::ReadChatPage(..)
             | Operation::ProposalRequest(..)
-            | Operation::ArchitectRequest(..)
+            | Operation::EmployeeRequest(..)
             | Operation::ReadAssistantAvatar(..) => unreachable!(),
         }
         Ok(())
@@ -1989,7 +1961,7 @@ impl Backend {
             errors.push(("Hay una tarea web pendiente de cerrar; Gennie Web se restaurará cuando pueda liberarse.".into(), false));
             dirty = true;
         }
-        if !self.live_active
+        if !self.live.owns_audio()
             && let Some(c) = &mut self.dictation
         {
             let events = c.tick();
@@ -2045,8 +2017,7 @@ impl Backend {
                 }
                 dirty = true;
             }
-            if self.live_active && !pending {
-                self.live_active = false;
+            if self.live.reconcile(pending) {
                 refresh_history = true;
                 dirty = true;
             }
@@ -2054,7 +2025,7 @@ impl Backend {
                 dirty = true;
             }
         }
-        if self.live_active {
+        if self.live.owns_audio() {
             self.speech_queue.clear();
             self.narration.clear();
         }
@@ -2066,7 +2037,7 @@ impl Backend {
                 let speech = if *adapted {
                     text.clone()
                 } else {
-                    gennie_presence::speech_text(text)
+                    gennie_tts::speech_text(text)
                 };
                 match c.speak(&speech) {
                     Ok(_) => {
@@ -2121,7 +2092,7 @@ impl Backend {
         }
     }
     fn publish(&mut self) {
-        self.snapshot.live_active = self.live_active;
+        self.snapshot.live_active = self.live.active();
         if let Ok(mut current) = CURRENT.lock() {
             *current = Some(Arc::new(self.snapshot.clone()));
         }
@@ -2139,7 +2110,6 @@ impl Backend {
         }
         self.llm.take();
         self.voice.take();
-        self.decisions.take();
         let result = startup::stop_all(&self.modules, &self.started, &self.state);
         let mcp_result = self.mcp.take().map(|mut mcp| mcp.stop()).unwrap_or(Ok(()));
         let ingress = self
@@ -2171,13 +2141,13 @@ pub(crate) fn telegram_settings(
     profile: Option<&str>,
 ) -> Result<gennie_llm::Settings> {
     if let Some(id) = profile {
-        let selected = gennie_llm::architects::load_by_id(db, id)?;
+        let selected = gennie_employees::load_by_id(db, id)?;
         if selected.is_base() {
-            return Err("Selecciona un arquitecto dedicado a Telegram".into());
+            return Err("Selecciona un empleado dedicado a Telegram".into());
         }
-        gennie_llm::architects::runtime_settings_by_id(db, id)
+        gennie_employees::runtime_settings_by_id(db, id)
     } else {
-        gennie_llm::architects::runtime_settings(db, gennie_llm::architects::Role::Bot)
+        gennie_employees::runtime_settings(db, gennie_employees::Role::Bot)
     }
 }
 

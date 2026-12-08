@@ -8,19 +8,18 @@ use std::{
 pub fn build(
     presence: Arc<PresenceModule>,
     transcription: Arc<gennie_transcription::TranscriptionModule>,
-    decisions: Arc<gennie_decisions::DecisionsModule>,
     llm: Arc<gennie_llm::LlmModule>,
     tts: Arc<gennie_tts::TtsModule>,
-    reminders: Arc<gennie_reminders_plugin::RemindersPluginModule>,
     browser: Arc<gennie_browser::BrowserModule>,
 ) -> Vec<Arc<dyn AppModule>> {
     vec![
+        Arc::new(gennie_configs::ConfigsModule),
+        Arc::new(gennie_live::LiveModule),
         transcription,
-        decisions,
         llm,
         tts,
-        reminders,
         presence,
+        Arc::new(gennie_employees::EmployeesModule),
         Arc::new(gennie_assignments::AssignmentsModule),
         browser,
     ]

@@ -1,149 +1,8 @@
-use gennie_config::Config;
-use gennie_core::{AppModule, AppState, Migration, Result, Shutdown};
-use gennie_db::Database;
-use std::{collections::BTreeSet, path::Path, sync::Arc};
+use gennie_core::{AppModule, AppState, Result};
+use std::{collections::BTreeSet, sync::Arc};
 
-pub fn voice_review() -> Result<()> {
-    let (config, _) = Config::load(Path::new(".env"))?;
-    let db = Database::memory()?;
-    let state = AppState {
-        config: Arc::new(config),
-        db: db.clone(),
-        shutdown: Shutdown::default(),
-    };
-    let transcription = gennie_transcription::TranscriptionModule::default();
-    let decisions = gennie_decisions::DecisionsModule::default();
-    let result = (|| {
-        for module in [
-            &transcription as &dyn AppModule,
-            &decisions as &dyn AppModule,
-        ] {
-            db.migrate(module.name(), module.migrations())?;
-            module.start(&state)?;
-        }
-        let mut voice = transcription.review_controller(&state)?;
-        println!("{}", voice.settings_status);
-        let control = decisions.controller()?;
-        println!(
-            "Prueba sin acciones ni historial: Ctrl+Option+Shift+R. Mantén pulsado para hablar. Termina automáticamente en 3 minutos."
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-        let mut pending = false;
-        while std::time::Instant::now() < deadline {
-            for event in voice.tick() {
-                match event {
-                    gennie_transcription::Event::Listening => println!("Habla ahora"),
-                    gennie_transcription::Event::ModelLoaded => println!("Nemotron listo"),
-                    gennie_transcription::Event::Text {
-                        text,
-                        finalized: true,
-                    } if !pending => {
-                        control.submit(&text, false)?;
-                        pending = true;
-                    }
-                    gennie_transcription::Event::Text {
-                        finalized: true, ..
-                    } => println!("Espera al resultado anterior antes de otra frase"),
-                    gennie_transcription::Event::Error(message)
-                    | gennie_transcription::Event::NoSpeech(message) => println!("{message}"),
-                    _ => {}
-                }
-            }
-            for outcome in control.poll() {
-                println!("{}", serde_json::to_string(&outcome)?);
-                pending = false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-        voice.cancel();
-        control.cancel();
-        Ok(())
-    })();
-    let stop_voice = transcription.stop(&state);
-    let stop_decisions = decisions.stop(&state);
-    result.and(stop_voice).and(stop_decisions).and(db.close())
-}
+pub use gennie_configs::register;
 
-pub fn command(text: &str, execute: bool) -> Result<()> {
-    let (config, _) = Config::load(Path::new(".env"))?;
-    let db = if execute {
-        Database::open(&config.database_path, config.db_busy_timeout_ms)?
-    } else {
-        Database::memory()?
-    };
-    let state = AppState {
-        config: Arc::new(config),
-        db: db.clone(),
-        shutdown: Shutdown::default(),
-    };
-    let module = gennie_decisions::DecisionsModule::default();
-    let result = (|| {
-        db.migrate(module.name(), module.migrations())?;
-        module.start(&state)?;
-        let controller = module.controller()?;
-        controller.submit(text, execute)?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(130);
-        loop {
-            if let Some(outcome) = controller.poll().into_iter().next() {
-                println!("{}", serde_json::to_string(&outcome)?);
-                return if outcome.prediction.is_some() {
-                    Ok(())
-                } else {
-                    Err("Falló el proceso local".into())
-                };
-            }
-            if std::time::Instant::now() >= deadline {
-                return Err("Control local excedió el tiempo de espera".into());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
-    })();
-    let stop = module.stop(&state);
-    let close = db.close();
-    result.and(stop).and(close)
-}
-
-pub fn register(db: &Database, modules: &[Arc<dyn AppModule>]) -> Result<BTreeSet<String>> {
-    db.migrate(
-        "bootstrap",
-        &[Migration {
-            version: 1,
-            sql: include_str!("../migrations/0001_modules.sql"),
-        }],
-    )?;
-    db.with_connection(|connection| {
-        let tx = connection.transaction()?;
-        if modules.iter().any(|module| module.name() == "llm") {
-            // Conserva la elección del módulo anterior al renombrarlo.
-            tx.execute(
-                "INSERT INTO modules(name,active) SELECT 'llm',active FROM modules WHERE name='codex' ON CONFLICT(name) DO NOTHING",
-                [],
-            )?;
-        }
-        if modules.iter().any(|module| module.name() == "assignments") {
-            // Conserva la elección anterior y retira solo la identidad de módulo sustituida.
-            tx.execute("INSERT INTO modules(name,active) SELECT 'assignments',active FROM modules WHERE name='events' ON CONFLICT(name) DO NOTHING", [])?;
-            tx.execute("DELETE FROM modules WHERE name='events'", [])?;
-        }
-        let mut active = BTreeSet::new();
-        for module in modules {
-            tx.execute(
-                "INSERT INTO modules(name,active) VALUES(?1,?2) ON CONFLICT(name) DO NOTHING",
-                gennie_db::params![module.name(), module.active_by_default()],
-            )?;
-            let enabled: bool = tx.query_row(
-                "SELECT active FROM modules WHERE name=?1",
-                [module.name()],
-                |row| row.get(0),
-            )?;
-            if enabled {
-                active.insert(module.name().into());
-            }
-        }
-        tx.commit()?;
-        Ok(active)
-    })
-}
 pub fn stop_all(modules: &[Arc<dyn AppModule>], started: &[usize], state: &AppState) -> Result<()> {
     state.shutdown.request();
     let mut errors = Vec::new();
@@ -191,6 +50,9 @@ pub fn start_all(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gennie_config::Config;
+    use gennie_core::{Migration, Shutdown};
+    use gennie_db::Database;
     use gennie_presence::PresenceModule;
     use std::sync::Mutex;
     struct Fake {
@@ -287,10 +149,8 @@ mod tests {
         let modules = crate::registry::build(
             Arc::new(PresenceModule::default()),
             Arc::new(gennie_transcription::TranscriptionModule::default()),
-            Arc::new(gennie_decisions::DecisionsModule::default()),
             Arc::new(gennie_llm::LlmModule::default()),
             Arc::new(gennie_tts::TtsModule::default()),
-            Arc::new(gennie_reminders_plugin::RemindersPluginModule::default()),
             Arc::new(gennie_browser::BrowserModule::default()),
         );
         assert!(register(&state.db, &modules).unwrap().contains("presence"));
@@ -314,7 +174,7 @@ mod tests {
                 "bootstrap",
                 &[Migration {
                     version: 1,
-                    sql: include_str!("../migrations/0001_modules.sql"),
+                    sql: gennie_configs::MIGRATIONS[0].sql,
                 }],
             )
             .unwrap();
@@ -328,10 +188,8 @@ mod tests {
         let modules = crate::registry::build(
             Arc::new(PresenceModule::default()),
             Arc::new(gennie_transcription::TranscriptionModule::default()),
-            Arc::new(gennie_decisions::DecisionsModule::default()),
             Arc::new(gennie_llm::LlmModule::default()),
             Arc::new(gennie_tts::TtsModule::default()),
-            Arc::new(gennie_reminders_plugin::RemindersPluginModule::default()),
             Arc::new(gennie_browser::BrowserModule::default()),
         );
         assert!(!register(&state.db, &modules).unwrap().contains("llm"));

@@ -92,7 +92,7 @@ sys.stdout.write(base64.b64encode(buffer.getvalue()).decode())
             .unwrap_or_else(|_| Settings::default().effort),
         ..Default::default()
     };
-    let control = gennie_llm::builder::BuilderControl::default();
+    let control = gennie_llm::codex::builder::BuilderControl::default();
     let watchdog_control = control.clone();
     let (finished, finish) = std::sync::mpsc::channel();
     let watchdog = std::thread::spawn(move || {
@@ -102,7 +102,7 @@ sys.stdout.write(base64.b64encode(buffer.getvalue()).decode())
     });
     let result = (|| -> Result<()> {
         let instructions = "Eres un verificador visual de una fixture. Usa solo las herramientas MCP de la prueba. Consulta browser_screenshot y examina la imagen real; si orquestas con exec, emite los bloques content de type=image con image(bloque), no imprimas base64 como texto. Luego llama probe_result con el código de seis caracteres que ves. No hay información textual alternativa ni hace falta investigar APIs, archivos o sitios web. Termina con una frase breve.";
-        let mut session = gennie_llm::builder::BuilderSession::connect(
+        let mut session = gennie_llm::codex::builder::BuilderSession::connect(
             root,
             &settings,
             server.launch(),
@@ -808,8 +808,7 @@ document.querySelector('[role=status]').textContent='Enviado';
     let llm = gennie_llm::LlmModule::default();
     db.migrate(llm.name(), llm.migrations()).unwrap();
     let mut settings =
-        gennie_llm::architects::runtime_settings(&db, gennie_llm::architects::Role::Helper)
-            .unwrap();
+        gennie_employees::runtime_settings(&db, gennie_employees::Role::Helper).unwrap();
     settings.model = std::env::var("GENNIE_PUBLIC_TEST_MODEL").unwrap_or(settings.model);
     settings.effort = std::env::var("GENNIE_PUBLIC_TEST_EFFORT").unwrap_or(settings.effort);
     let state = AppState {
@@ -1073,8 +1072,7 @@ fn run_read_recovery_case(repair_saved_candidate: bool) {
     let llm = gennie_llm::LlmModule::default();
     db.migrate(llm.name(), llm.migrations()).unwrap();
     let mut settings =
-        gennie_llm::architects::runtime_settings(&db, gennie_llm::architects::Role::Helper)
-            .unwrap();
+        gennie_employees::runtime_settings(&db, gennie_employees::Role::Helper).unwrap();
     settings.model = std::env::var("GENNIE_PUBLIC_TEST_MODEL").unwrap_or(settings.model);
     settings.effort = std::env::var("GENNIE_PUBLIC_TEST_EFFORT").unwrap_or(settings.effort);
     let state = AppState {

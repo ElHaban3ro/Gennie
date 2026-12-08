@@ -1,5 +1,6 @@
 use super::*;
 use gennie_db::params;
+use gennie_employees as employees;
 #[derive(Clone)]
 pub(super) struct Store(pub Database);
 impl Store {
@@ -51,7 +52,7 @@ impl Store {
             c.execute("UPDATE llm_delegation_updates SET render_config=?2 WHERE event_key=?1",params![update.event_key,config.to_string()])?;Ok(())
         })
     }
-    pub fn reserve_render(&self, update: &Update, bot: &architects::Profile) -> Result<()> {
+    pub fn reserve_render(&self, update: &Update, bot: &employees::Profile) -> Result<()> {
         let config=serde_json::json!({"provider":bot.provider,"model":bot.model,"effort":bot.effort,"capabilities":[],"turn_timeout_seconds":TURN_TIMEOUT_SECONDS}).to_string();
         self.0.with_connection(|c| {
             if c.execute("UPDATE llm_delegation_updates SET bot_revision=?2,render_config=?3,render_attempted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering' AND render_attempted_at IS NULL",params![update.event_key,bot.revision,config])?!=1 {return Err("No se pudo reservar la redacción del bot".into());}

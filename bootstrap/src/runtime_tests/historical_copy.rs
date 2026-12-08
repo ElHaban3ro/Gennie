@@ -103,7 +103,7 @@ fn historical_copy_migrates_reopens_and_pages_without_effectful_modules() {
         seen == expected,
         "La paginación no cubre exactamente los mensajes visibles"
     );
-    let profile = assistants::load(&backend.state.db, "gennie").unwrap();
+    let profile = gennie_employees::appearance::load(&backend.state.db, "gennie").unwrap();
     assert_eq!(profile.name, "Gennie");
     let mut repeats = Vec::new();
     for _ in 0..5 {

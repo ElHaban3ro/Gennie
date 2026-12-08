@@ -315,6 +315,10 @@ impl Controller {
         })
     }
 
+    pub fn profile_in_use(&self, id: &str) -> Result<bool> {
+        self.store.profile_in_use(id)
+    }
+
     pub fn set_profile(&self, bot_id: i64, user_id: i64, profile_id: Option<&str>) -> Result<()> {
         let bot = self
             .shared

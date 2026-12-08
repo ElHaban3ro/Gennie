@@ -9,6 +9,7 @@ publish.workspace = true
 gennie-core.workspace = true
 gennie-db.workspace = true
 gennie-llm.workspace = true
-pulldown-cmark.workspace = true
-image.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+image.workspace = true

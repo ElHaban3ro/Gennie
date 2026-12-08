@@ -1,6 +1,6 @@
 //! Sonda optativa del recorrido real; protocolo sin clave antes de cualquier modelo.
 use super::*;
-use gennie_llm::architects::{self, Role};
+use gennie_employees::{self, Role};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{io::Write, os::unix::fs::OpenOptionsExt, time::Instant};
@@ -102,18 +102,18 @@ fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
     {
         return Err("El fixture no conserva consentimiento válido".into());
     }
-    let mut bot = architects::load(&backend.state.db, Role::Bot)?;
+    let mut bot = gennie_employees::load(&backend.state.db, Role::Bot)?;
     bot.model = "gpt-6-luna".into();
     bot.effort = Some("low".into());
     bot.read_files = false;
     bot.write_files = false;
     bot.run_commands = false;
     bot.local_actions = false;
-    architects::save(&backend.state.db, &bot)?;
-    let mut guide = architects::load(&backend.state.db, Role::Guide)?;
+    gennie_employees::save(&backend.state.db, &bot)?;
+    let mut guide = gennie_employees::load(&backend.state.db, Role::Guide)?;
     guide.enabled = true;
     guide.model = "openai/gpt-6-luna-decisions".into();
-    architects::save(&backend.state.db, &guide)?;
+    gennie_employees::save(&backend.state.db, &guide)?;
     Ok((
         origin_id,
         active,

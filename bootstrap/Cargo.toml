@@ -1,12 +1,14 @@
 [package]
-name = "gennie"
+name = "gennie-backend"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-default-run = "gennie"
 
 [dependencies]
+gennie-live.workspace = true
+gennie-configs.workspace = true
+gennie-employees.workspace = true
 gennie-telegram.workspace = true
 gennie-proactivity.workspace = true
 gennie-browser.workspace = true
@@ -18,18 +20,10 @@ gennie-db.workspace = true
 gennie-core.workspace = true
 gennie-presence.workspace = true
 gennie-transcription.workspace = true
-gennie-decisions.workspace = true
 gennie-llm.workspace = true
 gennie-tts.workspace = true
-gennie-reminders-plugin.workspace = true
 serde_json.workspace = true
 serde.workspace = true
-
-ratatui.workspace = true
-crossterm.workspace = true
-unicode-width.workspace = true
-unicode-segmentation.workspace = true
-pulldown-cmark.workspace = true
 
 [lib]
 name = "gennie_backend"

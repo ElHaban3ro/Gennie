@@ -7,7 +7,7 @@ use super::{
     mcp_store::{Source, Store},
 };
 use gennie_core::Result;
-use gennie_llm::mcp_client::{Client, Control};
+use gennie_llm::codex::mcp_client::{Client, Control};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},

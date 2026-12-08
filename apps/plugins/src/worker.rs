@@ -1,5 +1,5 @@
 use super::*;
-use gennie_llm::builder::BuilderSession;
+use gennie_llm::codex::builder::BuilderSession;
 use gennie_mcp::{Registry, Server};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
@@ -420,7 +420,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
                         current.objective
                     );
                     if let Err(error) = connected.set_goal(&goal) {
-                        if gennie_llm::builder::is_retryable(error.as_ref()) {
+                        if gennie_llm::codex::builder::is_retryable(error.as_ref()) {
                             controller.0.store.schedule_provider_retry(job.id)?;
                             controller.notify();
                             break;
@@ -430,7 +430,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
                     session = Some(connected);
                 }
                 Err(error) => {
-                    if gennie_llm::builder::is_retryable(error.as_ref()) {
+                    if gennie_llm::codex::builder::is_retryable(error.as_ref()) {
                         controller.0.store.schedule_provider_retry(job.id)?;
                         controller.notify();
                         break;
@@ -457,7 +457,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
         let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. La ejecución periódica futura es independiente y su ausencia no bloquea por sí sola el plugin; no declares verificadas funciones que aún falten.","publication_feedback":publication_feedback.take(),"instruction":instruction,"stop_review":review}).to_string();
         let mut steering_disabled = !messages.is_empty();
         let mut feedback = |event| -> Result<Option<String>> {
-            use gennie_llm::builder::FeedbackEvent;
+            use gennie_llm::codex::builder::FeedbackEvent;
             match event {
                 FeedbackEvent::Poll if !steering_disabled => {
                     if !controller.0.store.has_pending_messages(job.id)? {
@@ -543,7 +543,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
             break;
         }
         if let Err(error) = turn {
-            if gennie_llm::builder::is_retryable(error.as_ref()) {
+            if gennie_llm::codex::builder::is_retryable(error.as_ref()) {
                 controller.0.store.schedule_provider_retry(job.id)?;
                 controller.notify();
                 break;
@@ -2262,8 +2262,10 @@ mod retry_tests {
         );
         let controller = module.controller();
         controller.0.enabled.store(true, Ordering::Release);
-        *controller.0.active.lock().unwrap() =
-            Some((job.id, gennie_llm::builder::BuilderControl::default()));
+        *controller.0.active.lock().unwrap() = Some((
+            job.id,
+            gennie_llm::codex::builder::BuilderControl::default(),
+        ));
         let in_flight = controller.0.builder_tool_calls.lock().unwrap();
         controller
             .cancel_owned_builder_when_idle(&job.plugin_id)
@@ -2312,8 +2314,10 @@ mod retry_tests {
         let controller = module.controller();
         controller.0.mcp.start().unwrap();
         controller.0.enabled.store(true, Ordering::Release);
-        *controller.0.active.lock().unwrap() =
-            Some((other.id, gennie_llm::builder::BuilderControl::default()));
+        *controller.0.active.lock().unwrap() = Some((
+            other.id,
+            gennie_llm::codex::builder::BuilderControl::default(),
+        ));
         let request = json!({"plugin_id":job.plugin_id});
         controller
             .cancel_owned_builder_when_idle(&job.plugin_id)

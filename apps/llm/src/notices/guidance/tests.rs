@@ -1,5 +1,6 @@
 use super::*;
 use crate::notices::{decision_details, step_with_guide};
+use gennie_employees as employees;
 use std::sync::atomic::{AtomicUsize, Ordering};
 fn fixture() -> (Database, Arc<crate::notices::tests::Journal>, Update) {
     let (db, journal, mut update) = crate::notices::tests::fixture();
@@ -306,7 +307,7 @@ fn previous_context_is_bounded_to_consented_same_policy_revision_and_origin() {
         }
         store.accept(&update).unwrap();
         store.next().unwrap();
-        let bot = architects::load(&db, architects::Role::Bot).unwrap();
+        let bot = employees::load(&db, employees::Role::Bot).unwrap();
         store
             .decide(
                 &update,
@@ -499,7 +500,7 @@ fn prepared_messages_revalidate_policy_without_preparing_a_model_even_after_reco
         let store = Store(db.clone());
         store.accept(&update).unwrap();
         store.next().unwrap();
-        let bot = architects::load(&db, architects::Role::Bot).unwrap();
+        let bot = employees::load(&db, employees::Role::Bot).unwrap();
         store
             .decide(
                 &update,
@@ -556,7 +557,7 @@ fn permission_read_failure_keeps_prepared_text_for_a_later_check_without_inferen
     let store = Store(db.clone());
     store.accept(&update).unwrap();
     store.next().unwrap();
-    let bot = architects::load(&db, architects::Role::Bot).unwrap();
+    let bot = employees::load(&db, employees::Role::Bot).unwrap();
     store
         .decide(
             &update,

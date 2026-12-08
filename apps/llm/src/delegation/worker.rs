@@ -1,5 +1,6 @@
 use super::*;
 use crate::{Event, Settings, codex};
+use gennie_employees as employees;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -143,7 +144,7 @@ fn step(
         receiver.0.store.discard(&update)?;
         return Ok(true);
     };
-    let bot = architects::load(&receiver.0.store.0, architects::Role::Bot)?;
+    let bot = employees::load(&receiver.0.store.0, employees::Role::Bot)?;
     let mut duration_ms = None;
     let (text, failure) = if update.needs_model() {
         match prompt(&update, &context)

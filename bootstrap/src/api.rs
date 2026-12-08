@@ -131,7 +131,6 @@ pub struct Message {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalModel {
-    Laya,
     Voice,
     Dictation,
 }
@@ -182,8 +181,18 @@ impl SettingsReceipt {
     }
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GeneralSettings {
+    pub modes: gennie_configs::Modes,
+    pub integrations: std::collections::BTreeMap<String, bool>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Snapshot {
+    pub general: Option<GeneralSettings>,
+    pub live_available: bool,
+    pub live_local: bool,
     pub turn: Option<TurnProgress>,
     pub live_active: bool,
     pub reply_interruption: Option<MessageInterruption>,
@@ -191,6 +200,7 @@ pub struct Snapshot {
     pub assignments: Vec<AssignmentRecord>,
     pub timezone: String,
     pub assignments_enabled: bool,
+    pub assignment_plugin_available: bool,
     pub models: Vec<ModelInfo>,
     pub assistant_profile: Option<AssistantProfile>,
     pub history_revision: String,
@@ -250,7 +260,7 @@ pub fn load_assistant_avatar(revision: String) -> Result<Vec<u8>, String> {
 }
 /// Prepara una previsualización local sin modificar datos ni abrir archivos.
 pub fn prepare_assistant_avatar(image: Vec<u8>) -> Result<Vec<u8>, String> {
-    gennie_presence::avatar::normalize(&image).map_err(|e| e.to_string())
+    gennie_employees::avatar::normalize(&image).map_err(|e| e.to_string())
 }
 pub fn send_message(text: String) -> Result<Snapshot, String> {
     runtime::request(Operation::Send(text))
@@ -352,6 +362,10 @@ pub fn save_assignment(
 }
 
 /// Elimina el encargo únicamente si su revisión sigue vigente.
+pub fn prepare_assignment_plugin(id: String, revision: u32) -> Result<Snapshot, String> {
+    runtime::request(runtime::Operation::PrepareAssignmentPlugin(id, revision))
+}
+
 pub fn delete_assignment(id: String, expected_revision: u32) -> Result<Snapshot, String> {
     runtime::request(Operation::DeleteAssignment(id, expected_revision))
 }
@@ -372,11 +386,15 @@ pub fn plugin_request(request: String) -> Result<String, String> {
 }
 
 /// Configuración de instancias por rol; no inicia modelos ni trabajos.
-pub fn architect_request(request: String) -> Result<String, String> {
-    runtime::architect_request(request)
+pub fn employee_request(request: String) -> Result<String, String> {
+    runtime::employee_request(request)
 }
 
 /// Inicia o cierra la conversación Live con audio enviado a OpenAI.
+pub fn save_general(settings: GeneralSettings) -> Result<Snapshot, String> {
+    runtime::request(runtime::Operation::General(settings))
+}
+
 pub fn set_live(enabled: bool) -> Result<Snapshot, String> {
     runtime::request(Operation::Live(enabled))
 }

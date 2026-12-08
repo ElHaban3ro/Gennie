@@ -1,6 +1,6 @@
 [workspace]
-members = ["apps/proactivity", "apps/telegram", "kernel/config", "kernel/db", "kernel/core", "kernel/mcp", "apps/browser", "apps/plugins", "apps/assignments", "apps/presence", "apps/transcription", "apps/decisions", "apps/llm", "apps/tts", "apps/reminders-plugin", "bootstrap"]
-default-members = ["bootstrap"]
+members = ["apps/proactivity", "apps/telegram", "kernel/config", "kernel/db", "kernel/core", "kernel/mcp", "apps/browser", "apps/plugins", "apps/assignments", "apps/presence", "apps/transcription", "apps/llm", "apps/tts", "bootstrap", "apps/tui", "apps/employees", "apps/configs", "apps/live"]
+default-members = ["apps/tui"]
 resolver = "3"
 
 [workspace.package]
@@ -10,6 +10,10 @@ rust-version = "1.92"
 publish = false
 
 [workspace.dependencies]
+gennie-backend = { path = "bootstrap" }
+gennie-live = { path = "apps/live" }
+gennie-configs = { path = "apps/configs" }
+gennie-employees = { path = "apps/employees" }
 gennie-telegram = { path = "apps/telegram" }
 gennie-proactivity = { path = "apps/proactivity" }
 gennie-plugins = { path = "apps/plugins" }
@@ -21,10 +25,8 @@ gennie-db = { path = "kernel/db" }
 gennie-core = { path = "kernel/core" }
 gennie-presence = { path = "apps/presence" }
 gennie-transcription = { path = "apps/transcription" }
-gennie-decisions = { path = "apps/decisions" }
 gennie-llm = { path = "apps/llm" }
 gennie-tts = { path = "apps/tts" }
-gennie-reminders-plugin = { path = "apps/reminders-plugin" }
 cpal = { version = "=0.16.0", default-features = false }
 handy-keys = "=0.3.4"
 transcribe-cpp = { version = "=0.3.1", default-features = false }

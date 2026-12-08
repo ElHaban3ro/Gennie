@@ -20,6 +20,7 @@ gennie-mcp.workspace = true
 jsonschema.workspace = true
 
 [dev-dependencies]
+gennie-employees.workspace = true
 gennie-llm.workspace = true
 gennie-presence.workspace = true
 gennie-config.workspace = true

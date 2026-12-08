@@ -27,6 +27,7 @@ pub use worker::emit as worker_emit;
 pub use worker::{Event, run_worker};
 
 pub struct TranscriptionModule {
+    mode: gennie_configs::TranscriptionMode,
     worker: Mutex<Option<PreferenceWorker>>,
 }
 struct PreferenceWorker {
@@ -37,6 +38,7 @@ struct PreferenceWorker {
 impl Default for TranscriptionModule {
     fn default() -> Self {
         Self {
+            mode: gennie_configs::TranscriptionMode::Nemotron,
             worker: Mutex::new(None),
         }
     }
@@ -99,6 +101,13 @@ impl AppModule for TranscriptionModule {
     }
 }
 impl TranscriptionModule {
+    pub fn with_mode(mode: gennie_configs::TranscriptionMode) -> Self {
+        Self {
+            mode,
+            ..Self::default()
+        }
+    }
+
     pub fn transcribe_audio(
         &self,
         db: &gennie_db::Database,
@@ -108,24 +117,17 @@ impl TranscriptionModule {
         if self.worker.lock().map_err(|_| "Worker inválido")?.is_none() {
             return Err("El módulo de transcripción local está desactivado".into());
         }
-        files::transcribe(db, bytes, stop)
+        match self.mode {
+            gennie_configs::TranscriptionMode::Nemotron => files::transcribe(db, bytes, stop),
+        }
     }
     pub fn controller(&self, state: &AppState) -> Result<Controller> {
-        self.create_controller(state, None)
-    }
-    pub fn review_controller(&self, state: &AppState) -> Result<Controller> {
-        self.create_controller(state, Some("Ctrl+Option+Shift+R"))
-    }
-    fn create_controller(
-        &self,
-        state: &AppState,
-        review_shortcut: Option<&str>,
-    ) -> Result<Controller> {
-        let mut s = settings::load(&state.db)?;
-        if let Some(shortcut) = review_shortcut {
-            s.enabled = true;
-            s.shortcut = shortcut.into();
+        match self.mode {
+            gennie_configs::TranscriptionMode::Nemotron => self.nemotron_controller(state),
         }
+    }
+    fn nemotron_controller(&self, state: &AppState) -> Result<Controller> {
+        let s = settings::load(&state.db)?;
         let mut guard = self.worker.lock().map_err(|_| "Worker inválido")?;
         let w = guard.as_mut().ok_or("Transcripción no iniciada")?;
         Controller::new(

@@ -1,0 +1,26 @@
+[package]
+name = "gennie"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gennie-employees.workspace = true
+gennie-backend.workspace = true
+gennie-core.workspace = true
+gennie-mcp.workspace = true
+gennie-transcription.workspace = true
+gennie-telegram.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+unicode-width.workspace = true
+unicode-segmentation.workspace = true
+pulldown-cmark.workspace = true
+
+[dev-dependencies]
+gennie-assignments.workspace = true
+gennie-browser.workspace = true
+gennie-db.workspace = true

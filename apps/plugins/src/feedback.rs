@@ -322,7 +322,7 @@ mod tests {
     #[test]
     #[ignore = "Prueba real aislada con Codex y MCP; consume inferencia"]
     fn real_builder_receives_bot_correction_in_active_turn() {
-        use gennie_llm::builder::{BuilderControl, BuilderSession, FeedbackEvent};
+        use gennie_llm::codex::builder::{BuilderControl, BuilderSession, FeedbackEvent};
         use std::time::{Duration, Instant};
         let (module, job) = fixture(7);
         let c = module.controller();

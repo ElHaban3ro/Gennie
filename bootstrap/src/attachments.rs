@@ -193,11 +193,10 @@ mod tests {
         db.migrate("presence", presence.migrations()).unwrap();
         db.migrate("llm", llm.migrations()).unwrap();
         db.migrate("telegram", telegram.migrations()).unwrap();
-        let mut profile =
-            gennie_llm::architects::load(&db, gennie_llm::architects::Role::Bot).unwrap();
+        let mut profile = gennie_employees::load(&db, gennie_employees::Role::Bot).unwrap();
         profile.read_files = false;
         profile.write_files = false;
-        gennie_llm::architects::save(&db, &profile).unwrap();
+        gennie_employees::save(&db, &profile).unwrap();
         let journal = presence.conversation_journal(db.clone());
         db.with_connection(|c|{
             for (user,key,thread) in [(1,"channel-a","thread-a"),(2,"channel-b","thread-b")] {

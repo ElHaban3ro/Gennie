@@ -4,7 +4,7 @@ use super::*;
 #[test]
 #[ignore = "Consume dos respuestas ChatGPT (máximo 60 s), solo datos y herramientas locales ficticios"]
 fn real_model_starts_local_review_only_after_explicit_request() {
-    use gennie_llm::builder::{BuilderControl, BuilderSession};
+    use gennie_llm::codex::builder::{BuilderControl, BuilderSession};
     let fixture = Fixture::new();
     fixture.seed_selection();
     let db = Database::open(&fixture.config.database_path, 500).unwrap();
