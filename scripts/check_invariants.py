@@ -28,8 +28,9 @@ routes = {
 for task, rules in routes.items():
     for name in rules:
         assert (ROOT/f'docs/rules/{name}.md').is_file(), f'Regla ausente para {task}: {name}'
-# La TUI se compila como Rust desde la entrada normal del workspace.
-assert workspace['workspace']['default-members'] == ['apps/tui']
+# El dashboard se compila como Rust desde la entrada normal del workspace.
+assert workspace['workspace']['default-members'] == ['apps/dashboard']
+assert 'apps/tui' not in workspace['workspace']['members']
 assert 'flutter_rust_bridge' not in workspace['workspace']['dependencies']
 assert not any((ROOT / path).exists() for path in ('frontend', 'flutter_rust_bridge.yaml', 'bootstrap/src/frb_generated.rs'))
 print('OK: prompt íntegro, dependencias centrales, kernel independiente y enlaces/enrutamiento documental')

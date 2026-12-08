@@ -1,0 +1,64 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-sans: "Geist Variable", system-ui, sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, monospace;
+  --color-background: #fafafa;
+  --color-foreground: #171717;
+  --color-card: #fff;
+  --color-card-foreground: #171717;
+  --color-popover: #fff;
+  --color-popover-foreground: #171717;
+  --color-primary: #171717;
+  --color-primary-foreground: #fff;
+  --color-secondary: #f2f2f2;
+  --color-secondary-foreground: #242424;
+  --color-muted: #f5f5f5;
+  --color-muted-foreground: #626262;
+  --color-accent: #ececec;
+  --color-accent-foreground: #171717;
+  --color-destructive: #a42824;
+  --color-border: #e5e5e5;
+  --color-input: #dedede;
+  --color-ring: #9f9f9f;
+}
+
+@layer base {
+  * { @apply border-border; }
+  body { @apply bg-background font-sans text-foreground antialiased; font-size: 13px; }
+  button:not(:disabled) { cursor: pointer; }
+  ::selection { background: #dce9ff; }
+  html[data-reduced-motion="true"] *, html[data-reduced-motion="true"] *::before,
+  html[data-reduced-motion="true"] *::after { animation: none !important; transition: none !important; }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation: none !important; transition: none !important; }
+  }
+}
+
+@layer components {
+  .surface-header { @apply flex min-h-12 items-center justify-between gap-3 border-b px-4; }
+  .section-title { @apply flex items-center gap-2 text-[13px] leading-5 font-semibold; }
+  .mono-data { @apply font-mono text-[11px] font-normal tabular-nums; }
+  .subtle { @apply text-muted-foreground; }
+  .status-dot { @apply size-1.5 shrink-0 rounded-full bg-current; }
+  .icon-tile { @apply grid size-8 shrink-0 place-items-center rounded-md border bg-[#fafafa] text-[#525252]; }
+  .message-content p + p { @apply mt-3; }
+  .message-content :is(ul,ol) { @apply my-2 pl-5; }
+  .message-content ul { @apply list-disc; }
+  .message-content ol { @apply list-decimal; }
+  .message-content pre { @apply my-2 overflow-x-auto rounded-md border bg-white p-3; }
+  .message-content code { @apply font-mono text-xs; }
+  .message-content :is(h1,h2,h3,h4) { @apply mt-3 mb-1 font-semibold; }
+  .message-content blockquote { @apply my-2 border-l-2 pl-3 text-muted-foreground; }
+}
+
+.work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, .40fr); gap: 20px; align-items: start; }
+@media (max-width: 1040px) { .work-grid { grid-template-columns: minmax(0, 1fr); } }
+@media (max-width: 800px) { .desktop-label { display: none; } }
+
+.surface { @apply gap-0 overflow-hidden rounded-[9px] bg-white py-0 shadow-[0_1px_2px_#00000007]; }
+.tone-open { @apply border-transparent bg-[#eff5ff] text-[#235899]; }
+.tone-good { @apply border-transparent bg-[#ebf6ee] text-[#286342]; }
+.tone-warn { @apply border-transparent bg-[#fff4df] text-[#85580e]; }
+.tone-error { @apply border-transparent bg-[#fdf0ef] text-[#9f322d]; }
+.tone-neutral { @apply border-transparent bg-[#f2f2f2] text-[#555]; }
