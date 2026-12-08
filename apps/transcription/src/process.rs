@@ -25,6 +25,17 @@ impl Process {
     }
 
     pub fn spawn(flag: &str, path: &Path, microphone: Option<&str>) -> Result<Self> {
+        Self::spawn_input(flag, path, microphone, None)
+    }
+    pub fn spawn_file(model: &Path, pcm: &Path) -> Result<Self> {
+        Self::spawn_input("--transcribe-audio", model, None, Some(pcm))
+    }
+    fn spawn_input(
+        flag: &str,
+        path: &Path,
+        microphone: Option<&str>,
+        pcm: Option<&Path>,
+    ) -> Result<Self> {
         let mut command = Command::new(
             crate::HELPER_EXECUTABLE
                 .get()
@@ -35,6 +46,9 @@ impl Process {
         command.arg(flag).arg(path);
         if let Some(name) = microphone {
             command.arg("--microphone").arg(name);
+        }
+        if let Some(pcm) = pcm {
+            command.arg("--audio-pcm").arg(pcm);
         }
         let mut child = command
             .stdin(Stdio::piped())
@@ -51,9 +65,9 @@ impl Process {
                 let mut output = BufReader::new(output);
                 loop {
                     let mut bytes = Vec::new();
-                    // El worker solo envía estados y un máximo de 360 caracteres.
+                    // Estados y texto final acotado; los adjuntos conservan hasta 16 KiB.
                     let read = Read::by_ref(&mut output)
-                        .take(8192)
+                        .take(65_536)
                         .read_until(b'\n', &mut bytes);
                     if !matches!(read,Ok(n) if n>0) {
                         break;

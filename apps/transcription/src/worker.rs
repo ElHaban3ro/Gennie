@@ -80,6 +80,21 @@ fn final_event(text: &str, audio: &AudioSummary, microphone: Option<&str>) -> Ev
     Event::NoSpeech(message)
 }
 
+pub(crate) fn recognition_options() -> (RunOptions, StreamOptions) {
+    let run = RunOptions {
+        language: Some("es-ES".into()),
+        timestamps: TimestampKind::None,
+        ..Default::default()
+    };
+    let options = StreamOptions {
+        family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions {
+            att_context_right: Some(3),
+        })),
+        ..Default::default()
+    };
+    (run, options)
+}
+
 // Solo el proceso hijo toca el micrófono y el motor nativo.
 pub fn run_worker(path: &Path, microphone: Option<&str>) -> Result<()> {
     transcribe_cpp::disable_logging();
@@ -136,17 +151,7 @@ pub fn run_worker(path: &Path, microphone: Option<&str>) -> Result<()> {
                 n_threads: 2,
                 ..Default::default()
             })?;
-            let run = RunOptions {
-                language: Some("es-ES".into()),
-                timestamps: TimestampKind::None,
-                ..Default::default()
-            };
-            let options = StreamOptions {
-                family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions {
-                    att_context_right: Some(3),
-                })),
-                ..Default::default()
-            };
+            let (run, options) = recognition_options();
             let mut stream = session.stream(&run, &options)?;
             let mut audio = AudioSummary::default();
             let mut listening = false;

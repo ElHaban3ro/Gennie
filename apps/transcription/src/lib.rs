@@ -1,5 +1,7 @@
 mod audio;
+mod files;
 pub use audio::input_devices;
+pub use files::run_file_worker;
 mod controller;
 pub mod model;
 #[cfg(target_os = "macos")]
@@ -97,6 +99,17 @@ impl AppModule for TranscriptionModule {
     }
 }
 impl TranscriptionModule {
+    pub fn transcribe_audio(
+        &self,
+        db: &gennie_db::Database,
+        bytes: &[u8],
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<String> {
+        if self.worker.lock().map_err(|_| "Worker inválido")?.is_none() {
+            return Err("El módulo de transcripción local está desactivado".into());
+        }
+        files::transcribe(db, bytes, stop)
+    }
     pub fn controller(&self, state: &AppState) -> Result<Controller> {
         self.create_controller(state, None)
     }
