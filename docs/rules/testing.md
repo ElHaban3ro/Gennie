@@ -2,14 +2,18 @@
 
 ## Verificación del dashboard
 
+La sonda web arranca con Transcripción y Live activos y un micrófono ficticio guardado. Comprueba que el dashboard no expone captura local y rechaza sus operaciones HTTP anteriores, conservando la configuración de Telegram y la narración.
+
 - Formato: `cargo fmt --all -- --check`. Pruebas: `cargo test --workspace --locked`. Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
 - Arrancar con base y puerto temporales. Comprobar recursos, rechazo de orígenes ajenos, acceso directo en loopback, acceso opcional con token, respuestas JSON y cierre con Ctrl+C.
 - En navegador, verificar navegación, edición de empleados, creación, edición y eliminación de encargos, eliminación de plugins y confirmación del borrado de conversaciones.
-- Confirmar que los fallos conservan formularios y que los cambios de voz y dictado muestran recibo del backend. Separar la inspección de controles de las sondas reales de micrófono, modelos y proveedor.
+- Confirmar que los fallos conservan formularios y que los cambios de narración muestran recibo del backend. Separar la inspección de controles de las sondas reales de micrófono, modelos y proveedor.
 
 La sonda `node scripts/probes/dashboard_web.mjs` usa el binario de desarrollo compilado, Chromium de prueba, SQLite temporal y un puerto efímero. Verifica formularios y persistencia de empleados, encargos, fuentes MCP, configuración general y borrado de chats. La eliminación de plugins web y el control Live se comprueban en el navegador con respuestas controladas. Las pruebas Rust de Browser y Live cubren sus contratos por separado. Para elegir el Chromium de prueba usa `GENNIE_DASHBOARD_TEST_CHROMIUM` y para elegir su instalación de Patchright usa `GENNIE_DASHBOARD_TEST_BROWSER`.
 
 La sonda web también verifica la miniatura y el logo grande de un plugin con una imagen controlada. En macOS comprueba el icono real de Notas con datos temporales y sin abrir la app. Las pruebas del resolver cubren la normalización del origen y la selección del icono anunciado.
+
+Para Gennie Web, la sonda comprueba la visibilidad según la disponibilidad del navegador, el tooltip del equipo de apertura, la altura del botón en varios anchos y las respuestas de error y éxito mediante el comando simulado. Comprueba cierre manual y automático del aviso, que el sondeo no vuelva a mostrar el mensaje persistido y que otro intento fallido sí lo muestre.
 
 Las referencias al escritorio anterior conservan evidencia histórica. Sus lanzadores, widgets y sondas visuales se retiraron con la migración.
 
@@ -59,6 +63,8 @@ Narración progresiva: enviar una frase dividida en varios `delta`, confirmar qu
 
 
 ## Historial por conversación
+
+La regresión `deleting_chats_removes_completed_turn_outputs` verifica borrado individual y masivo con turnos completos, conservación del otro chat hasta borrarlo y reapertura desde el canal original de Telegram solo al guardar una entrada nueva.
 
 Nuevo chat: verificar que solicitudes repetidas reutilizan el hilo activo vacío sin conectar con el proveedor, también sin sesión en memoria. El diario debe distinguir chat vacío visible de uno con mensajes de cualquier emisor, eliminado, ausente o de otro proveedor; consultar otro chat y renombrar el vacío no alteran esta condición. Los errores de consulta deben propagarse.
 

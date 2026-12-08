@@ -75,6 +75,9 @@ try {
   sqlite(`
 import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
+db.execute("UPDATE modules SET active=1 WHERE name IN ('transcription', 'live')")
+db.execute("UPDATE transcription_preferences SET enabled=1,microphone_name='Entrada ficticia desconectada'")
+db.execute("UPDATE system_modes SET live='local'")
 for title in ("Conversación de prueba A", "Conversación de prueba B"):
     cur = db.execute("INSERT INTO presence_conversations(title) VALUES(?)", (title,))
     db.execute("INSERT INTO presence_history(conversation_id,speaker,text) VALUES(?, 'user', 'Mensaje ficticio')", (cur.lastrowid,))
@@ -116,9 +119,84 @@ db.commit()
   await page.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
   assert.equal(new URL(page.url()).hash, "");
   const nav = page.getByRole("navigation", { name: "Navegación principal" });
+  const header = page.getByRole("banner");
+  const openBrowser = header.getByRole("button", { name: "Abrir Gennie Web", exact: true });
+  const newChat = header.getByRole("button", { name: "Nuevo chat", exact: true });
+  assert.equal(await openBrowser.count(), 0);
+  const browserSnapshot = { ...(await command({ action: "snapshot" })).result.data, browser_available: true };
+  const openError = "No se pudo abrir Gennie Web en el equipo de prueba.";
+  const startupWarning = "Gennie Web está abierto, pero no se pudo cargar su página de inicio. Puedes recargarla.";
+  let openRequests = 0;
+  const browserFixture = async request => {
+    const body = request.request().postDataJSON();
+    if (body.action === "snapshot") return request.fulfill({ json: { data: browserSnapshot } });
+    if (body.action !== "open_browser") return request.continue();
+    assert.deepEqual(body, { action: "open_browser" });
+    openRequests += 1;
+    if (openRequests <= 2) {
+      browserSnapshot.error = openError;
+      return request.fulfill({ status: 422, json: { error: openError } });
+    }
+    browserSnapshot.error = startupWarning;
+    return request.fulfill({ json: { data: browserSnapshot } });
+  };
+  const route = "**/api/command";
+  await page.route(route, browserFixture);
+  await nav.getByRole("button", { name: "Ajustes" }).click();
+  await openBrowser.waitFor();
+  const tooltip = page.getByRole("tooltip").filter({ hasText: "Se abre en el equipo donde corre Gennie." });
+  assert.equal(await tooltip.count(), 0);
+  await openBrowser.hover();
+  await tooltip.waitFor({ state: "attached" });
+  await page.keyboard.press("Escape");
+  await tooltip.waitFor({ state: "detached" });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1280, 375, 320]) {
+    await page.setViewportSize({ width, height: 800 });
+    const button = await openBrowser.boundingBox();
+    const chatButton = await newChat.boundingBox();
+    const bar = await header.boundingBox();
+    assert.ok(button && chatButton && bar && button.x >= bar.x && chatButton.x + chatButton.width <= width,
+      `Los botones deben caber en la barra a ${width}px: ${JSON.stringify({ button, chatButton, bar })}`);
+    assert.equal(button.height, chatButton.height);
+    assert.equal(button.y, chatButton.y);
+  }
+  await page.emulateMedia({ reducedMotion: null });
+  await openBrowser.click();
+  const openAlert = page.getByRole("alert").filter({ hasText: openError });
+  await openAlert.waitFor();
+  await openAlert.getByRole("button", { name: "Cerrar aviso" }).click();
+  await openAlert.waitFor({ state: "hidden" });
+  await page.waitForResponse(response => response.request().postDataJSON()?.action === "snapshot");
+  assert.equal(await openAlert.count(), 0);
+  await openBrowser.click();
+  await openAlert.waitFor();
+  const opened = page.waitForResponse(response =>
+    response.url() === endpoint.href && response.request().postDataJSON()?.action === "open_browser");
+  await openBrowser.click();
+  assert.equal((await opened).status(), 200);
+  assert.equal(openRequests, 3);
+  const warning = page.getByRole("alert").filter({ hasText: startupWarning });
+  await warning.waitFor();
+  const warningBox = await warning.boundingBox();
+  assert.ok(warningBox && warningBox.x >= 0 && warningBox.x + warningBox.width <= 320);
+  assert.equal(await warning.evaluate(element => getComputedStyle(element).position), "fixed");
+  await warning.waitFor({ state: "hidden", timeout: 10_000 });
+  await page.waitForResponse(response => response.request().postDataJSON()?.action === "snapshot");
+  assert.equal(await warning.count(), 0);
+  await page.unroute(route, browserFixture);
+  await openBrowser.waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 1280, height: 800 });
   const dialog = page.getByRole("dialog");
-  const confirm = async label => {
-    await page.getByRole("button", { name: label, exact: true }).click();
+  const actionsButton = label => page.getByRole("button", { name: `Acciones de ${label}`, exact: true });
+  const menu = page.getByRole("menu");
+  const menuItem = label => menu.getByRole("menuitem", { name: label, exact: true });
+  const pick = async (row, label) => {
+    await actionsButton(row).click();
+    await menuItem(label).click();
+  };
+  const confirmDeletion = async () => {
     await dialog.getByRole("button", { name: "Eliminar", exact: true }).click();
     await dialog.waitFor({ state: "hidden" });
   };
@@ -128,15 +206,26 @@ db.commit()
   await dialog.getByRole("textbox", { name: "Nombre" }).fill("Empleado temporal");
   await dialog.getByRole("textbox", { name: "Modelo" }).fill("gpt-6-luna");
   await dialog.getByRole("button", { name: "Guardar empleado" }).click();
-  await page.getByRole("button", { name: "Editar Empleado temporal" }).click();
+  await page.getByRole("row").filter({ has: actionsButton("Empleado temporal") }).getByText("gpt-6-luna").click();
   await dialog.getByRole("textbox", { name: "Nombre" }).fill("Empleado actualizado");
   await dialog.getByRole("textbox", { name: "Instrucciones" }).fill("Configuración ficticia");
   await dialog.getByRole("button", { name: "Guardar empleado" }).click();
-  await page.getByRole("button", { name: "Editar Empleado actualizado" }).waitFor();
-  await confirm("Eliminar empleado");
+  await pick("Empleado actualizado", "Eliminar empleado");
+  await confirmDeletion();
 
   await nav.getByRole("button", { name: "Encargos" }).click();
-  await page.getByRole("button", { name: "Crear encargo" }).click();
+  const createAssignment = page.getByRole("button", { name: "Crear encargo" });
+  const assignmentSearch = page.getByRole("textbox", { name: "Filtrar encargos" });
+  await createAssignment.waitFor();
+  for (const width of [1280, 390]) {
+    await page.setViewportSize({ width, height: 800 });
+    const button = await createAssignment.boundingBox();
+    const input = await assignmentSearch.boundingBox();
+    assert.ok(button && input && input.x + input.width <= button.x && button.x + button.width <= width);
+    assert.ok(Math.abs(button.y - input.y) < 2);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await createAssignment.click();
   await dialog.getByRole("textbox", { name: "Título" }).fill("Encargo de prueba");
   await dialog.getByRole("textbox", { name: "Descripción" }).fill("Comprobar cambios del dashboard");
   await dialog.getByRole("button", { name: "Editar datos del plan" }).click();
@@ -146,25 +235,52 @@ db.commit()
   await document.fill(JSON.stringify(plan));
   await dialog.getByRole("button", { name: "Guardar encargo" }).click();
   const assignment = page.getByRole("button", { name: "Encargo de prueba", exact: true });
+  const assignmentRow = page.getByRole("row").filter({ has: assignment });
+  const executionCell = assignmentRow.getByRole("cell").nth(2);
   if (process.platform === "darwin") await assignment.locator('[data-slot="source-logo"] img').waitFor();
   await assignment.click();
   if (process.platform === "darwin") await dialog.locator('[data-slot="source-logo"] img').waitFor();
-  await dialog.getByRole("button", { name: "Editar encargo" }).click();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await executionCell.click();
+  await dialog.getByRole("heading", { name: "Encargo de prueba" }).waitFor();
+  await dialog.getByRole("button", { name: "Políticas y propuestas", exact: true }).click();
+  await menuItem("Gestionar políticas y propuestas").click();
+  await dialog.getByText("Operación", { exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "Más acciones", exact: true }).click();
+  await menuItem("Eliminar encargo").click();
+  await page.getByRole("dialog", { name: "Eliminar encargo" }).getByRole("button", { name: "Cancelar" }).click();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await executionCell.click({ button: "right" });
+  await menuItem("Ver detalles").waitFor();
+  await dialog.waitFor({ state: "hidden" });
+  await page.keyboard.press("Escape");
+  await pick("Encargo de prueba", "Editar encargo");
   await dialog.getByRole("textbox", { name: "Título" }).fill("Encargo editado");
   await dialog.getByRole("button", { name: "Guardar encargo" }).click();
-  await page.getByRole("button", { name: "Encargo editado", exact: true }).click();
-  await dialog.getByRole("button", { name: "Eliminar encargo" }).click();
+  await page.getByRole("button", { name: "Encargo editado", exact: true }).click({ button: "right" });
+  await menuItem("Eliminar encargo").click();
   await page.getByRole("dialog", { name: "Eliminar encargo" }).getByRole("button", { name: "Eliminar", exact: true }).click();
   await page.getByRole("button", { name: "Encargo editado", exact: true }).waitFor({ state: "hidden" });
 
   await nav.getByRole("button", { name: "Plugins" }).click();
   await page.getByRole("tab", { name: "Fuentes MCP" }).click();
-  await page.getByText("Fuente de prueba", { exact: true }).waitFor();
-  await page.getByRole("button", { name: "Gestionar", exact: true }).click();
+  await page.getByRole("button", { name: /^Fuente de prueba/ }).click();
+  await dialog.getByRole("heading", { name: "Fuente de prueba" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByText("Fuente de prueba", { exact: true }).click({ button: "right" });
+  await menuItem("Gestionar").click();
+  await dialog.getByRole("heading", { name: "Fuente de prueba" }).waitFor();
+  await dialog.getByRole("button", { name: "Conexión" }).click();
+  await menuItem("Editar conexión").waitFor();
+  await page.keyboard.press("Escape");
   await dialog.getByRole("heading", { name: "Fuente de prueba" }).waitFor();
   await dialog.getByRole("button", { name: "Guardar permisos" }).click();
   await dialog.waitFor({ state: "hidden" });
-  await confirm("Eliminar fuente");
+  await pick("Fuente de prueba", "Eliminar fuente");
+  await confirmDeletion();
   await page.getByText("Fuente de prueba", { exact: true }).waitFor({ state: "hidden" });
 
   // Comprueba la fila y su revisión sin tocar el perfil ni el catálogo web personal.
@@ -174,7 +290,6 @@ db.commit()
   let logoRequests = 0;
   let webPlugin = { revision: 7, manifest: { id: "fixture_web", name: "Plugin web ficticio", origin: `${logoOrigin}/private?fixture=1` } };
   let stale = true;
-  const route = "**/api/command";
   const synthetic = async request => {
     const body = request.request().postDataJSON();
     if (body.action === "source_logo") {
@@ -183,8 +298,19 @@ db.commit()
       return request.fulfill({ json: { data: fakeLogo } });
     }
     if (body.action === "plugins") return request.fulfill({ json: {
-      data: { catalogue_status: "ready", plugins: webPlugin ? [webPlugin] : [], jobs: [], mcp_sources: [] },
+      data: { catalogue_status: "ready", plugins: webPlugin ? [webPlugin] : [], jobs: [
+        { id: "11", plugin_id: "Construcción en espera", state: "waiting_user" },
+        { id: "12", plugin_id: "Construcción cancelada", state: "cancelled" },
+      ], mcp_sources: [] },
     } });
+    if (body.action === "plugin_change" && body.change.action === "get_job") {
+      assert.deepEqual(body.change, { action: "get_job", job_id: 11 });
+      return request.fulfill({ json: { data: { state: "waiting_user" } } });
+    }
+    if (body.action === "plugin_change" && body.change.action === "web_attempts") {
+      assert.deepEqual(body.change, { action: "web_attempts", plugin_id: "fixture_web", after: null });
+      return request.fulfill({ json: { data: { attempts: [] } } });
+    }
     if (body.action === "plugin_change" && body.change.action === "delete") {
       assert.deepEqual(body.change, { action: "delete", plugin_id: "fixture_web", expected_revision: 7 });
       if (stale) {
@@ -199,7 +325,7 @@ db.commit()
   await page.route(route, synthetic);
   await page.getByRole("button", { name: "Actualizar plugins" }).click();
   await page.getByRole("tab", { name: "Web", exact: true }).click();
-  const webRow = page.getByRole("button", { name: /Plugin web ficticio/ });
+  const webRow = page.getByRole("button", { name: "Plugin web ficticio Publicado", exact: true });
   const thumbnail = webRow.locator('[data-slot="source-logo"] img');
   await thumbnail.waitFor();
   const small = await thumbnail.boundingBox();
@@ -211,18 +337,72 @@ db.commit()
   assert.equal(logoRequests, 1);
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "hidden" });
-  await page.getByRole("button", { name: "Eliminar plugin", exact: true }).click();
+  const webActions = ["Funciones", "Ver intentos", "Editar", "Eliminar plugin"];
+  const webMenuButton = actionsButton("Plugin web ficticio");
+  await webMenuButton.press("Enter");
+  await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), webActions);
+  await page.keyboard.press("Escape");
+  await menu.waitFor({ state: "hidden" });
+
+  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Acciones de Plugin web ficticio");
+
+  await pick("Plugin web ficticio", "Ver intentos");
+  await dialog.getByRole("heading", { name: "Intentos web" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await pick("Plugin web ficticio", "Editar");
+  await dialog.getByRole("heading", { name: "Editar manifiesto" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+
+  await webRow.press("Shift+F10");
+  await menuItem("Funciones").press("Enter");
+  await dialog.getByRole("button", { name: "Probar función" }).click();
+  await menuItem("Preparar función").click();
+  await dialog.getByRole("heading", { name: "Preparar función" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+
+  await page.setViewportSize({ width: 390, height: 700 });
+  await webRow.click({ button: "right" });
+  await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), webActions);
+  const menuBox = await menu.boundingBox();
+  assert.ok(menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= 390);
+  await dialog.waitFor({ state: "hidden" });
+  await menuItem("Eliminar plugin").click();
+  await dialog.getByRole("button", { name: "Cancelar" }).click();
+  await dialog.waitFor({ state: "hidden" });
+  await webRow.waitFor();
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await pick("Plugin web ficticio", "Eliminar plugin");
   await dialog.getByRole("button", { name: "Eliminar", exact: true }).click();
   await dialog.getByRole("alert").filter({ hasText: "El plugin cambió" }).waitFor();
   await dialog.getByRole("button", { name: "Eliminar", exact: true }).click();
   await page.getByText("Sin plugins web publicados", { exact: true }).waitFor();
+  await page.getByRole("tab", { name: "Construcciones" }).click();
+  const queuedBuild = page.getByRole("row").filter({ has: actionsButton("Construcción en espera") });
+  await queuedBuild.getByText("Espera intervención").click();
+  await dialog.getByRole("heading", { name: "Construcción en espera" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  await queuedBuild.getByText("Espera intervención").click({ button: "right" });
+  await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(),
+    ["Ver trabajo", "Cancelar trabajo", "Continuar", "Abrir acceso web", "Revisar mensaje"]);
+  await page.keyboard.press("Escape");
+  await actionsButton("Construcción cancelada").click();
+  await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), ["Ver trabajo", "Revisar mensaje", "Ocultar"]);
+  await page.keyboard.press("Escape");
   await page.unroute(route, synthetic);
 
   await nav.getByRole("button", { name: "Empleados" }).click();
   const beforeProfiles = (await command({ action: "employees" })).result.data.profiles;
   const assistantBefore = beforeProfiles.find(profile => profile.id === "gennie");
   const builderBefore = beforeProfiles.find(profile => profile.id === "plugin_builder");
-  await page.getByRole("button", { name: `Editar ${assistantBefore.name}`, exact: true }).click();
+  await pick(assistantBefore.name, "Editar");
   await dialog.getByLabel("Nombre", { exact: true }).fill("Asistente ficticio");
   await dialog.getByLabel("Modelo", { exact: true }).fill("modelo-chat-prueba");
   await dialog.getByRole("combobox", { name: "Esfuerzo" }).click();
@@ -247,35 +427,42 @@ db.commit()
   await page.getByText("Zona horaria de Gennie").waitFor();
   assert.equal(await page.getByText("modelo-chat-prueba", { exact: true }).count(), 0);
   await page.getByRole("button", { name: "Editar integraciones" }).click();
-  await dialog.getByRole("combobox", { name: "Modo de voz en vivo" }).click();
-  await page.getByRole("option", { name: "Dictado y narración local" }).click();
-  const telegramToggle = dialog.getByRole("checkbox", { name: "Telegram" });
+  assert.equal(await dialog.getByRole("combobox", { name: "Modo de voz en vivo" }).count(), 0);
+  const telegramToggle = dialog.getByRole("checkbox", { name: "Telegram", exact: true });
   const previousTelegram = await telegramToggle.getAttribute("aria-checked");
   await telegramToggle.press("Space");
   assert.notEqual(await telegramToggle.getAttribute("aria-checked"), previousTelegram);
   await telegramToggle.press("Space");
   assert.equal(await telegramToggle.getAttribute("aria-checked"), previousTelegram);
+  const telegramLiveToggle = dialog.getByRole("checkbox", { name: "Voz de Telegram", exact: true });
+  assert.equal(await telegramLiveToggle.getAttribute("aria-checked"), "false");
+  await telegramLiveToggle.press("Space");
+  assert.equal(await telegramLiveToggle.getAttribute("aria-checked"), "true");
   await dialog.getByRole("button", { name: "Guardar integraciones" }).click();
   await dialog.waitFor({ state: "hidden" });
-  assert.equal((await command({ action: "snapshot" })).result.data.general.modes.live, "local");
+  assert.equal((await command({ action: "snapshot" })).result.data.general.modes.live, "codex");
 
-  // Comprueba los formularios de escritorio y móvil con audio simulado.
+  // Comprueba la narración y las integraciones en tamaños de escritorio y móvil.
   const settingsSnapshot = (await command({ action: "snapshot" })).result.data;
   const audioFixture = async request => {
     const message = request.request().postDataJSON();
-    if (message.action === "microphones") return request.fulfill({ json: { data: ["Micrófono de prueba"] } });
     if (message.action !== "snapshot") return request.continue();
     return request.fulfill({ json: { data: {
       ...settingsSnapshot,
+      telegram: { ...settingsSnapshot.telegram, id: "bot-ficticio", accounts: [
+        { id: "pendiente", name: "Usuario pendiente", access: "pending", profile: null },
+        { id: "aprobado", name: "Usuario aprobado", access: "approved", profile: null },
+      ] },
+      models: [{ kind: "voice", state: "disabled", detail: null }],
       voice_status: "Disabled",
       voice_settings: { provider: "kokoro", enabled: false, voice: "ef_dora", speed_percent: 100, unload_minutes: null,
         inworld_voice: "Ruben", inworld_language: "es", inworld_model: "inworld-tts-2-flash",
         inworld_delivery: "BALANCED", inworld_normalization: "AUTO" },
-      dictation_settings: { enabled: true, shortcut: "Ctrl+Option+Space", hold: false, unload_minutes: 10, microphone: null },
     } } });
   };
   await page.route(route, audioFixture);
-  assert.equal(await settingsTabs.getByRole("tab").count(), 5);
+  assert.equal(await settingsTabs.getByRole("tab").count(), 4);
+  assert.equal(await settingsTabs.getByRole("tab", { name: "Dictado", exact: true }).count(), 0);
   assert.equal(await settingsTabs.getByRole("tab", { name: "Asistente", exact: true }).count(), 0);
   await settingsTabs.getByRole("tab", { name: "Narración" }).click();
   const narration = page.getByRole("tabpanel", { name: "Narración" });
@@ -285,47 +472,72 @@ db.commit()
   const narrationToggle = narration.getByRole("checkbox", { name: "Habilitar narración" });
   await narrationToggle.press("Space");
   assert.equal(await narrationToggle.getAttribute("aria-checked"), "true");
-  await settingsTabs.getByRole("tab", { name: "Dictado" }).click();
+  await settingsTabs.getByRole("tab", { name: "Integraciones" }).click();
   await narration.waitFor({ state: "hidden" });
   await page.setViewportSize({ width: 390, height: 700 });
-  const microphone = page.getByRole("combobox", { name: "Micrófono" });
-  await microphone.click();
-  await page.getByRole("option", { name: "Micrófono de prueba" }).click();
-  await microphone.click();
-  await page.getByRole("option", { name: "Predeterminado del equipo" }).click();
-  assert.equal(await microphone.textContent(), "Predeterminado del equipo");
+  assert.equal(await page.getByRole("combobox", { name: "Micrófono" }).count(), 0);
   await settingsTabs.getByRole("tab", { name: "Narración" }).click();
   assert.equal(await provider.textContent(), "Inworld remoto");
   assert.equal(await narrationToggle.getAttribute("aria-checked"), "true");
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   await page.setViewportSize({ width: 1280, height: 800 });
+  await settingsTabs.getByRole("tab", { name: "Telegram" }).click();
+  await actionsButton("Usuario pendiente").click();
+  await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), ["Aprobar", "Bloquear"]);
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Bloquear", exact: true }).waitFor();
+  await page.getByText("Usuario aprobado", { exact: true }).click({ button: "right" });
+  await menu.waitFor();
+  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), ["Bloquear"]);
+  await page.keyboard.press("Escape");
+  await settingsTabs.getByRole("tab", { name: "Modelos y apariencia" }).click();
+  await page.getByRole("button", { name: "Cargar modelo", exact: true }).waitFor();
+  await page.getByText("Kokoro", { exact: true }).click({ button: "right" });
+  assert.equal(await menuItem("Cargar modelo").getAttribute("aria-disabled"), "true");
+  await page.keyboard.press("Escape");
   await page.unroute(route, audioFixture);
 
   await nav.getByRole("button", { name: "Chats" }).click();
   await page.getByText("Conversación de prueba A", { exact: true }).waitFor();
-  await confirm("Eliminar todos los chats");
+  const chatA = page.getByText("Conversación de prueba A", { exact: true });
+  const selectedBeforeMenu = (await command({ action: "snapshot" })).result.data.selected_id;
+  await chatA.click({ button: "right" });
+  await menuItem("Renombrar").click();
+  await dialog.getByRole("textbox", { name: "Nombre", exact: true }).fill("Conversación actualizada");
+  await dialog.getByRole("button", { name: "Guardar", exact: true }).click();
+  await page.getByText("Conversación actualizada", { exact: true }).waitFor();
+  assert.equal((await command({ action: "snapshot" })).result.data.selected_id, selectedBeforeMenu);
+  await pick("Conversación actualizada", "Eliminar chat");
+  await confirmDeletion();
+  await actionsButton("Conversación de prueba B").waitFor();
+  await page.getByRole("button", { name: "Acciones del historial", exact: true }).click();
+  await menuItem("Eliminar todos los chats").click();
+  await confirmDeletion();
   await page.getByText("El historial está vacío.", { exact: true }).waitFor();
   await page.reload();
   await nav.getByRole("button", { name: "Chats" }).click();
   await page.getByText("El historial está vacío.", { exact: true }).waitFor();
-  // El modo real queda apagado en esta base. Se verifica el recorrido web sin abrir audio.
-  assert.equal((await command({ action: "set_live", enabled: true })).status, 422);
-  const chatSnapshot = (await command({ action: "snapshot" })).result.data;
-  let live = false;
-  const liveFixture = async request => {
-    const message = request.request().postDataJSON();
-    if (message.action !== "snapshot" && message.action !== "set_live") return request.continue();
-    if (message.action === "set_live") live = message.enabled;
-    return request.fulfill({ json: { data: { ...chatSnapshot, chat_available: true, live_available: true, live_local: false, live_active: live } } });
-  };
-  await page.route(route, liveFixture);
-  await page.getByRole("button", { name: "Iniciar modo en vivo" }).click();
-  await dialog.getByRole("heading", { name: "Iniciar Codex Live" }).waitFor();
-  await dialog.getByRole("button", { name: "Iniciar voz" }).click();
-  await page.getByRole("button", { name: "Finalizar modo en vivo" }).click();
-  await page.getByRole("button", { name: "Iniciar modo en vivo" }).waitFor();
-  assert.equal(live, false);
-  await page.unroute(route, liveFixture);
+  assert.equal(await page.getByRole("button", { name: "Iniciar modo en vivo" }).count(), 0);
+  for (const legacy of [
+    { action: "set_live", enabled: true },
+    { action: "microphones" },
+    { action: "authorize_shortcut" },
+    { action: "set_model", model: "dictation", loaded: true },
+  ]) {
+    assert.equal((await command(legacy)).status, 400);
+  }
+  const audioSnapshot = (await command({ action: "snapshot" })).result.data;
+  assert.equal(audioSnapshot.general.integrations.transcription, true);
+  assert.equal(audioSnapshot.general.integrations.live, true);
+  assert.equal(audioSnapshot.error, null);
+  assert.ok(audioSnapshot.models.every(model => model.kind === "voice"));
+  assert.equal(sqlite(`
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("SELECT enabled,microphone_name FROM transcription_preferences").fetchone() == (1, "Entrada ficticia desconectada")
+print("OK")
+`).trim(), "OK");
 
   await page.setViewportSize({ width: 390, height: 844 });
   await nav.getByRole("button", { name: "Resumen" }).click();
@@ -360,7 +572,7 @@ db.commit()
   await protectedPage.reload();
   await settingsButton.click();
   await protectedPage.getByRole("tablist", { name: "Secciones de ajustes" }).waitFor();
-  console.log("OK: acceso local directo, token opcional, empleados, encargos, fuentes MCP, ajustes y chats. Eliminación web y Live con datos simulados.");
+  console.log("OK: acceso local directo, token opcional y menús por fila con botón, clic derecho y teclado. Empleados, encargos, fuentes MCP, ajustes y chats verificados. Catálogo web, modelos, Telegram y Live con datos simulados.");
 } finally {
   try { await browser?.close(); }
   finally {
