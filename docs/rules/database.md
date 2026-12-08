@@ -42,7 +42,7 @@ La migración 0007 de presence añade `floating_visible` booleano NOT NULL con D
 
 ## Catálogo de conversaciones
 
-El borrado de todo el catálogo usa una sola transacción de Presence para eliminar los mensajes y marcar las conversaciones con una nueva época de entrega. Las respuestas tardías conservan el límite del borrado individual. El proveedor mantiene sus propios datos.
+El borrado individual y el de todo el catálogo usan una transacción de Presence para marcar las conversaciones con una nueva época de entrega, eliminar sus referencias a turnos completados en `presence_turn_outputs` y luego borrar los mensajes. El vínculo con Telegram se conserva para que una nueva entrada del canal original pueda reabrir su chat local vacío. Las respuestas tardías no reactivan chats eliminados. El proveedor mantiene sus propios datos.
 
 La migración 0008 de presence crea `presence_conversations` (ID local, proveedor/hilo opcionales, título, fechas y estado del título automático) y `presence_current_conversation` (chat activo). Reconstruye `presence_history` conservando ID, emisor, texto y fecha y añade `conversation_id` obligatorio con FK e índice por conversación/orden. Todas las filas previas pertenecen a «Historial anterior», sin vínculo inventado con Codex; una instalación vacía no crea esa entrada. Las migraciones 0001..0007 siguen inmutables.
 

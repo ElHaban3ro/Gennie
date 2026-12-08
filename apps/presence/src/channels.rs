@@ -11,14 +11,23 @@ fn validate(key: &str) -> Result<()> {
 pub(crate) fn thread(db: &Database, key: &str) -> Result<Option<String>> {
     validate(key)?;
     db.with_connection(|c| {
-        let mut q=c.prepare("SELECT c.provider_thread_id FROM presence_channel_conversations r JOIN presence_conversations c ON c.id=r.conversation_id WHERE r.channel_key=?1 AND c.deleted=0")?;
+        let mut q=c.prepare("SELECT c.provider_thread_id FROM presence_channel_conversations r JOIN presence_conversations c ON c.id=r.conversation_id WHERE r.channel_key=?1")?;
         Ok(q.query_map([key],|r|r.get(0))?.next().transpose()?)
     })
 }
 pub(crate) fn activate(c: &SqliteConnection, key: &str, thread: &str) -> Result<()> {
     validate(key)?;
     c.execute("INSERT INTO presence_conversations(provider,provider_thread_id,title) VALUES('codex',?1,'Chat externo') ON CONFLICT(provider,provider_thread_id) DO NOTHING",[thread])?;
-    let id: i64=c.query_row("SELECT id FROM presence_conversations WHERE provider='codex' AND provider_thread_id=?1 AND deleted=0",[thread],|r|r.get(0))?;
+    // Una sesión eliminada solo puede reanudarse desde su canal original.
+    let id: i64 = c.query_row(
+        "SELECT c.id FROM presence_conversations c WHERE c.provider='codex'
+         AND c.provider_thread_id=?1 AND (c.deleted=0 OR EXISTS(
+             SELECT 1 FROM presence_channel_conversations r
+             WHERE r.conversation_id=c.id AND r.channel_key=?2
+         ))",
+        params![thread, key],
+        |r| r.get(0),
+    )?;
     c.execute("INSERT INTO presence_channel_conversations(channel_key,conversation_id) VALUES(?1,?2) ON CONFLICT(channel_key) DO NOTHING",params![key,id])?;
     let bound: i64 = c.query_row(
         "SELECT conversation_id FROM presence_channel_conversations WHERE channel_key=?1",

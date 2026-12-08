@@ -426,6 +426,11 @@ fn delete_conversations(db: &Database, id: Option<i64>) -> Result<usize> {
         }
         if deleted > 0 {
             tx.execute(
+                "DELETE FROM presence_turn_outputs WHERE conversation_id IN
+                 (SELECT id FROM presence_conversations WHERE (?1 IS NULL OR id=?1) AND deleted=1)",
+                [id],
+            )?;
+            tx.execute(
                 "DELETE FROM presence_history WHERE conversation_id IN
                  (SELECT id FROM presence_conversations WHERE (?1 IS NULL OR id=?1) AND deleted=1)",
                 [id],
@@ -1236,6 +1241,78 @@ mod tests {
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn deleting_chats_removes_completed_turn_outputs() {
+        let db = Database::memory().unwrap();
+        migrate(&db);
+        let journal = journal(&db);
+        activate(&journal, "first");
+        let channel = "telegram:test";
+        db.with_connection(|c| journal.activate_channel(c, channel, "second"))
+            .unwrap();
+        for thread in ["first", "second"] {
+            journal
+                .prepare_user("codex", thread, "Consulta", None)
+                .unwrap();
+            journal.begin_turn("codex", thread, "turn").unwrap();
+            journal
+                .append_response("codex", thread, "turn", Some("final"), "Respuesta")
+                .unwrap();
+            journal
+                .finish_turn_with_result("codex", thread, "turn", true)
+                .unwrap();
+        }
+        let output_count = || {
+            db.with_connection(|c| {
+                Ok(
+                    c.query_row("SELECT count(*) FROM presence_turn_outputs", [], |r| {
+                        r.get::<_, i64>(0)
+                    })?,
+                )
+            })
+            .unwrap()
+        };
+        assert_eq!(output_count(), 2);
+
+        let first = conversation_for_thread(&db, "first").unwrap();
+        let second = conversation_for_thread(&db, "second").unwrap();
+        delete(&db, first).unwrap();
+        assert_eq!(output_count(), 1);
+        let remaining = load(&db, Some(second)).unwrap();
+        assert_eq!(remaining.conversations.len(), 1);
+        assert_eq!(remaining.selected_messages.len(), 2);
+
+        assert_eq!(delete_all(&db).unwrap(), 1);
+        assert_eq!(output_count(), 0);
+        let history = load(&db, None).unwrap();
+        assert!(history.conversations.is_empty());
+        assert!(history.messages.is_empty());
+        assert_eq!(delete_all(&db).unwrap(), 0);
+
+        assert_eq!(
+            journal.channel_thread(channel).unwrap().as_deref(),
+            Some("second")
+        );
+        assert!(
+            db.with_connection(|c| journal.activate_channel(c, "telegram:other", "second"))
+                .is_err()
+        );
+        db.with_connection(|c| journal.activate_channel(c, channel, "second"))
+            .unwrap();
+        assert!(!conversation_exists(&db, second).unwrap());
+        assert!(
+            crate::channels::notices(&db, channel, 0)
+                .unwrap()
+                .is_empty()
+        );
+        journal
+            .prepare_user("codex", "second", "Entrada nueva", None)
+            .unwrap();
+        let reopened = load(&db, Some(second)).unwrap();
+        assert_eq!(reopened.selected_messages.len(), 1);
+        assert_eq!(reopened.selected_messages[0].text, "Entrada nueva");
+    }
+
     #[test]
     fn failed_delete_rolls_back_the_catalogue_and_retains_messages() {
         let db = Database::memory().unwrap();
