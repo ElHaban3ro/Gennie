@@ -1,9 +1,9 @@
 # Arquitectura vigente
 
-Gennie ejecuta la interfaz de terminal y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. El producto no abre HTTP entrante. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
+Gennie ejecuta un dashboard de escritorio y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. El producto no abre HTTP entrante. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
 
 ```text
-apps/tui → API Rust (bootstrap/src/api.rs) → runtime.rs
+apps/dashboard → API Rust (bootstrap/src/api.rs) → runtime.rs
 bootstrap → assignments, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, tools, transcription, tts
 browser → core, db, mcp
 plugins → browser, core, db, employees, llm, mcp
@@ -11,22 +11,20 @@ proactivity → core
 telegram → core, db, mcp
 tools → core, mcp
 assignments → core, db, mcp
-llm → configs, core, db, employees, mcp
-live → configs, core, llm, transcription, tts
+llm → mcp
 mcp → core
-presence → core, db, llm
-employees / transcription / tts → configs, core, db
-configs → core, db
+presence → llm, core, db
+transcription / llm / tts → core, db
 core → config, db
 ```
 
-La interfaz posee el bucle del terminal. El coordinador Rust serializa operaciones, publica el estado y consulta controladores fuera de ese bucle. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
+La app de escritorio posee el bucle de la ventana y su puente IPC local. Un worker llama a la API Rust de bootstrap fuera del hilo visual. El coordinador serializa operaciones, publica el estado y consulta los controladores. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
 
-`apps/presence` conserva el historial. Bootstrap inyecta su diario al worker LLM mediante `ConversationJournal`. La activación local y la del proveedor comparten transacción. Los mensajes finalizados se guardan antes de confirmarse y la lectura de otro chat conserva el hilo activo. TTS prepara y narra las respuestas. [D-024](../decisions/chat-history.md).
+`apps/presence` conserva historial, preparación de respuestas y narración. Su diario se inyecta al worker LLM mediante `ConversationJournal`; activación local y de proveedor comparten transacción. Mensajes finalizados se guardan antes de confirmarse. Leer otro chat no cambia el activo. [D-024](../decisions/chat-history.md).
 
-La TUI presenta el chat continuo de Gennie y permite editar su perfil. Presence vincula sus sesiones y pagina por fecha/ID, caracteres, mensajes y hasta tres sesiones distintas; no carga todo el historial ni lo convierte en contexto del modelo. Nueva conversación cambia el hilo del proveedor y conserva las anteriores para lectura. Las citas explícitas y los avisos atribuidos de la misma sesión tienen sus canales delimitados; ver [plan vigente](../plans/gennie-chats-agentes.md), [D-053](../decisions/quote-navigation-focus.md) y [D-054](../decisions/chat-session-budget.md).
+El dashboard presenta el chat continuo de Gennie y permite editar su perfil. Presence vincula sus sesiones y pagina por fecha/ID, caracteres, mensajes y hasta tres sesiones distintas; no carga todo el historial ni lo convierte en contexto del modelo. Nueva conversación cambia el hilo del proveedor y conserva las anteriores para lectura. Las citas explícitas y los avisos atribuidos de la misma sesión tienen sus canales delimitados; ver [plan vigente](../plans/gennie-chats-agentes.md), [D-053](../decisions/quote-navigation-focus.md) y [D-054](../decisions/chat-session-budget.md).
 
-[Telegram](../decisions/telegram.md) añade un receptor HTTPS saliente opcional. Su diario aísla entradas, permisos y destinos por bot, usuario, chat privado y tema. Bootstrap lo conecta al mismo servicio conversacional, perfil completo, herramientas MCP y ejecutor que la TUI. Presence conserva el hilo por origen sin cambiar el chat local activo; Telegram entrega allí las respuestas y los avisos de construcción/ejecución mediante su diario. Las notas de voz y adjuntos de audio pasan por la API pública de Transcripción inyectada por bootstrap: mismo Nemotron local verificado y transcripción completa como entrada del hilo, sin importar otro módulo desde Telegram ni guardar audio en SQLite.
+[Telegram](../decisions/telegram.md) añade un receptor HTTPS saliente opcional. Su diario aísla entradas, permisos y destinos por bot, usuario, chat privado y tema. Bootstrap lo conecta al mismo servicio conversacional, perfil completo, herramientas MCP y ejecutor que el dashboard. Presence conserva el hilo por origen sin cambiar el chat local activo; Telegram entrega allí las respuestas y los avisos de construcción/ejecución mediante su diario. Las notas de voz y adjuntos de audio pasan por la API pública de Transcripción inyectada por bootstrap: mismo Nemotron local verificado y transcripción completa como entrada del hilo, sin importar otro módulo desde Telegram ni guardar audio en SQLite.
 
 El ejecutable contiene la interfaz y las entradas de helpers de transcripción y MCP. Codex conserva su autenticación ChatGPT. TTS ofrece Kokoro local o Inworld según la configuración.
 

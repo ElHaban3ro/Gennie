@@ -128,3 +128,8 @@ Fuentes: [image](https://docs.rs/image/0.25.10/image/), [sha2](https://docs.rs/s
 ## Firma de apertura de la Mini App — 8 de diciembre de 2026
 
 Telegram pasa a depender explícitamente de `ring` 0.17.14 para volver a verificar Ed25519 en el Mac. Ya era una dependencia transitiva de rustls y el lockfile conserva la versión. El crate declara MSRV 1.66 y licencia Apache-2.0 AND ISC. Los avisos de RustSec consultados afectan versiones anteriores a esta. [Metadatos de ring](https://docs.rs/crate/ring/0.17.14/source/Cargo.toml.orig) · [RustSec](https://rustsec.org/packages/ring.html).
+
+## Dashboard de escritorio (2026-12-08)
+
+- [Tao 0.38.0](https://crates.io/crates/tao/0.38.0) aloja la ventana (Apache-2.0, Rust 1.92). [Wry 0.58.2](https://crates.io/crates/wry/0.58.2) usa la vista web del sistema (Apache-2.0 o MIT, Rust 1.92). Se conservan sus features de plataforma para AppKit/WKWebView en macOS, GTK/WebKitGTK en Linux y WebView2 en Windows. El dashboard configura el esquema de recursos y el IPC local de Wry. Se revisaron las [publicaciones del mantenedor](https://tauri.app/release/) al seleccionar las versiones.
+- El frontend usa las fuentes Geist de Fontsource, componentes del [registro ShadCN para Vite](https://ui.shadcn.com/docs/installation/vite), React, Tailwind, Lucide y el renderizador Markdown. Los manifiestos y lockfiles fijan las versiones. Vite y Node se usan durante la compilación. El binario distribuye sus recursos estáticos.

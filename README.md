@@ -1,32 +1,32 @@
 # Gennie
 
-Gennie es un asistente personal que corre en tu terminal. Puedes conversar por texto o voz, convertir una petición en un encargo que quede registrado y delegar la preparación de herramientas para volver a usarlas. Las conversaciones y los ajustes se guardan en una base SQLite local.
+Gennie es un asistente personal que abre un dashboard en tu equipo. Puedes conversar por texto o voz, convertir una petición en un encargo que quede registrado y delegar la preparación de herramientas para volver a usarlas. Las conversaciones y los ajustes se guardan en una base SQLite local.
 
 ## Qué puedes hacer
 
 - **Conversar.** Escribe o dicta, busca conversaciones anteriores y cita un mensaje para retomarlo. El chat usa tu sesión de Codex.
 - **Registrar encargos.** Define qué quieres resolver, qué fuente consultar y cuándo hacer el seguimiento. Puedes guardar el encargo con el método pendiente y decidir después cómo se ejecutará.
-- **Preparar plugins.** Desde el chat puedes pedir un plugin web independiente. Si ya tienes un encargo, la acción **Preparar plugin web** inicia ese trabajo desde su ficha. En **Plugins** también puedes gestionar fuentes MCP y sus permisos.
-- **Configurar empleados.** En **Empleados** puedes gestionar perfiles con su propio modelo, instrucciones y permisos. Telegram permite asignar un perfil a cada usuario aprobado.
+- **Preparar plugins.** Desde el chat puedes pedir un plugin web independiente. En **Plugins** puedes consultar el catálogo web, las fuentes MCP configuradas y las construcciones.
+- **Configurar empleados.** En **Empleados** puedes consultar los perfiles, sus modelos e instrucciones.
 
 ## Primer arranque
 
-Necesitas Rust 1.92 o posterior y un terminal interactivo. Para usar el chat, instala Codex CLI e inicia sesión con `codex login`.
+Necesitas Rust 1.92 o posterior y npm con Node.js 20.19 o 22.12 en adelante para compilar. Cargo compila y empaqueta la interfaz. El ejecutable abre el dashboard en una ventana local y deja los logs en la consola. Para usar el chat, instala Codex CLI e inicia sesión con `codex login`.
 
 ```sh
 cargo run --locked
 ```
 
-En **Chats**, pulsa **Intro** para enviar y **Ctrl+J** para añadir una línea. **Ctrl+K** abre la navegación y las opciones. **Ctrl+Q** cierra Gennie y sus procesos auxiliares. [Guía de la terminal](UI.md).
+En **Resumen** ves encargos, agenda, conversaciones recientes y servicios. En **Chats**, pulsa **Intro** para enviar y **Mayús+Intro** para añadir una línea. **⌘K** en macOS o **Ctrl+K** abre el buscador. Cierra la ventana para detener el backend y sus helpers. [Guía del dashboard](UI.md).
 
-En **Ajustes** puedes cambiar el modelo de conversación, el micrófono y la voz. Los cambios de **Modos e integraciones** se aplican al volver a abrir Gennie.
+En **Ajustes** puedes editar el nombre del asistente, consultar los servicios e integraciones y administrar el acceso de Telegram.
 
 ## Voz, navegador y Telegram
 
 - **Dictado y narración.** Nemotron transcribe localmente. Kokoro sintetiza voz en el equipo. Si eliges Inworld, Gennie envía a ese proveedor el texto que se va a narrar. En macOS, el terminal puede necesitar permiso de micrófono y Accesibilidad para el atajo global.
-- **Voz en vivo.** El modo local combina el atajo de dictado con la voz seleccionada y usa el proveedor habitual del chat. GPT Live envía el audio a OpenAI y requiere acceso Live en la cuenta de Codex. Para habilitar su entorno, ejecuta `./scripts/setup_live.sh` y abre **Iniciar GPT Live** desde las opciones de Chats. [Preparación y límites de GPT Live](docs/verification/gpt-live.md).
+- **Voz en vivo.** El modo local combina el atajo de dictado con la voz seleccionada y usa el proveedor habitual del chat. GPT Live envía el audio a OpenAI y requiere acceso Live en la cuenta de Codex. El backend conserva ambos modos de voz en vivo. [Preparación y límites de GPT Live](docs/verification/gpt-live.md).
 - **Gennie Web.** Usa un perfil de Chromium propio para navegar y trabajar con plugins web. Prepara el navegador con `./scripts/setup_browser.sh`. [Configuración del navegador](docs/decisions/browser.md).
-- **Telegram.** Configura `GENNIE_TELEGRAM_BOT_TOKEN` en `.env`. Cada usuario envía `/start` en privado y se aprueba desde **Ajustes → Telegram → Gestionar usuarios**. El canal admite texto, notas de voz y adjuntos. [Operación de Telegram](docs/decisions/telegram.md).
+- **Telegram.** Configura `GENNIE_TELEGRAM_BOT_TOKEN` en `.env`. Cada usuario envía `/start` en privado y se aprueba desde **Ajustes → Acceso a Telegram**. El canal admite texto, notas de voz y adjuntos. [Operación de Telegram](docs/decisions/telegram.md).
 
 ## Datos y compilación
 
@@ -36,4 +36,4 @@ Gennie lee `.env` si existe en el directorio de ejecución. `GENNIE_ENV` permite
 cargo build --release --locked
 ```
 
-El ejecutable queda en `target/release/gennie` o bajo el directorio indicado por `CARGO_TARGET_DIR`. macOS es la plataforma comprobada. La compilación y ejecución siguen pendientes de verificar en Linux y Windows. Para compilar el audio en Linux se requieren las cabeceras de ALSA. [Mapa de módulos](docs/architecture/modules.md) · [Verificación](docs/rules/testing.md).
+El ejecutable queda en `target/release/gennie` o bajo el directorio indicado por `CARGO_TARGET_DIR`. macOS es la plataforma comprobada. La compilación y ejecución siguen pendientes de verificar en Linux y Windows. La compilación en Linux requiere las cabeceras de ALSA y las dependencias de WebKitGTK 4.1/GTK 3 que pide Wry. [Mapa de módulos](docs/architecture/modules.md) · [Verificación](docs/rules/testing.md).

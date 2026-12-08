@@ -1,13 +1,11 @@
 # Verificación proporcional
 
-## Verificación de la interfaz de terminal
+## Verificación del dashboard
 
 - Formato: `cargo fmt --all -- --check`. Pruebas: `cargo test --workspace --locked`. Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
-- Usar una base temporal. Probar la entrada normal de `cargo run`, navegación por teclado, redimensionado, guardado y reapertura, errores recuperables y restauración del terminal.
-- Desde Ajustes, verificar apertura directa, guardado de perfil, voz y dictado, error del worker y conservación del borrador con una base temporal. La comprobación de persistencia no requiere activar captura o reproducción.
-- Constructor de plugins en Ajustes: comprobar acceso directo al formulario y carga del modelo/esfuerzo vigentes; al guardar, preservar identidad, revisión, instrucciones y permisos del perfil. Usar la API de empleados existente, sin construir plugins ni consumir modelos para esta verificación.
-- Renderizar la categoría seleccionada sin diálogo y comprobar que modelo/esfuerzo guardados y la acción de editar sean visibles en el panel; Intro debe iniciar la carga del formulario. Tras guardar, recargar el catálogo para reflejar el cambio.
-- Verificar servicios reales de audio, navegador, MCP y proveedor por separado de la prueba de terminal, según permisos y plataforma. No usar la base o el perfil personal para verificaciones automatizadas.
+- Usar una base temporal. Abrir con `cargo run`, comprobar Resumen y la navegación de la ventana, recorrer los estados vacíos y verificar cierre del backend.
+- Comprobar que los catálogos muestran la evidencia devuelta por bootstrap. En Ajustes, guardar el nombre, cerrar y abrir con la misma base para comprobar persistencia.
+- Verificar servicios reales de audio, navegador, MCP y proveedor por separado de la prueba visual, según permisos y plataforma. Usar perfiles temporales y evitar inferencia durante la revisión del dashboard.
 
 Las referencias al escritorio anterior conservan evidencia histórica. Sus lanzadores, widgets y sondas visuales se retiraron con la migración.
 
