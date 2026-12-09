@@ -45,6 +45,7 @@ fn channel_reply_cites_an_earlier_generation_without_reactivating_it() {
         .unwrap()
     );
     let source = notices(&db, "telegram:old", 0).unwrap()[0].id;
+    assert_eq!(follow_up_source(&db, "gennie", source).unwrap(), None);
     assert_eq!(reply_source(&db, "otro_asistente", source).unwrap(), None);
     let source = reply_source(&db, "gennie", source).unwrap();
     let prepared = journal
@@ -54,6 +55,37 @@ fn channel_reply_cites_an_earlier_generation_without_reactivating_it() {
     assert!(prepared.context.is_none());
     assert_eq!(thread(&db, "telegram:old").unwrap().as_deref(), Some("old"));
     assert_eq!(thread(&db, "telegram:new").unwrap().as_deref(), Some("new"));
+
+    let mut deadline = update;
+    deadline.event_key = "assignment-local:deadline:4".into();
+    deadline.reference.novelty = Some(gennie_llm::notices::Novelty {
+        kind: "deadline".into(),
+        id: 4,
+        asked: true,
+    });
+    deadline.template = Some("¿Pudiste renovar el permiso?".into());
+    assert!(
+        db.with_connection(|c| journal.deliver_execution_notice(
+            c,
+            &deadline,
+            deadline.template.as_deref().unwrap()
+        ))
+        .unwrap()
+    );
+    let source = notices(&db, "telegram:old", 0).unwrap()[1].id;
+    assert_eq!(
+        follow_up_source(&db, "otro_asistente", source).unwrap(),
+        None
+    );
+    assert_eq!(
+        follow_up_source(&db, "gennie", source).unwrap(),
+        Some(source)
+    );
+    let prepared = journal
+        .prepare_user("codex", "new", "Sí, ya lo hice", Some(source))
+        .unwrap();
+    assert_eq!(prepared.quote.unwrap().text, "¿Pudiste renovar el permiso?");
+    assert!(prepared.context.is_none());
 }
 
 #[test]

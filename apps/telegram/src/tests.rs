@@ -61,6 +61,47 @@ fn reply_to_a_reminder_retains_the_exact_message() {
 }
 
 #[test]
+fn the_first_reply_after_a_delivered_notice_keeps_its_reference_across_new() {
+    let store = setup(Database::memory().unwrap());
+    approve(&store);
+    store
+        .ingest(BOT, &[update(3, ALICE, None, "/new")])
+        .unwrap();
+    let reset = store.claim(BOT, false).unwrap().unwrap();
+    store
+        .ready(reset.id, "Nueva conversación", false, true)
+        .unwrap();
+    let sent = store.claim(BOT, true).unwrap().unwrap();
+    store.sent(sent.id, 1004).unwrap();
+    store.0.with_connection(|c| {
+        c.execute("INSERT INTO telegram_updates(bot_id,update_id,user_id,chat_id,topic_id,output_message_id,source_message_id,state)
+            VALUES(?1,-1,?2,?2,0,1005,62,'sent'),(?1,-2,?2,?2,9,1006,63,'sent')",
+            gennie_db::params![BOT,ALICE])?;
+        Ok(())
+    }).unwrap();
+    for (id, expected) in [(7, Some(62)), (8, None)] {
+        store
+            .ingest(BOT, &[update(id, ALICE, None, "Sí, ya lo hice")])
+            .unwrap();
+        let job = store.claim(BOT, false).unwrap().unwrap();
+        let request = store.channel_request(BOT, &job).unwrap();
+        assert_eq!(request.recent_notice, expected);
+        assert_eq!(request.reply_to, None);
+        assert!(request.channel_key.ends_with(&format!(":0:{}", reset.id)));
+        store
+            .0
+            .with_connection(|c| {
+                c.execute(
+                    "UPDATE telegram_updates SET state='processed' WHERE id=?1",
+                    [job.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
 fn concise_upgrade_revalidates_backlog_without_sending_progress_or_replaying_uncertainty() {
     let db = Database::memory().unwrap();
     let module = Telegram::new(None, |_, _, _, _| unreachable!());

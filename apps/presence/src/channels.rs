@@ -99,6 +99,20 @@ pub fn key_for_thread(db: &Database, thread: &str) -> Result<Option<String>> {
 
 /// Valida la cita explícita del canal para el perfil vigente, incluso tras abrir otro hilo.
 pub fn reply_source(db: &Database, assistant: &str, source: i64) -> Result<Option<i64>> {
+    visible_source(db, assistant, source, false)
+}
+
+/// Una continuación implícita solo cita una pregunta de vencimiento atribuida al asistente.
+pub fn follow_up_source(db: &Database, assistant: &str, source: i64) -> Result<Option<i64>> {
+    visible_source(db, assistant, source, true)
+}
+
+fn visible_source(
+    db: &Database,
+    assistant: &str,
+    source: i64,
+    deadline_question: bool,
+) -> Result<Option<i64>> {
     db.with_connection(|c| {
         let exists: bool = c.query_row(
             "SELECT EXISTS(
@@ -106,8 +120,12 @@ pub fn reply_source(db: &Database, assistant: &str, source: i64) -> Result<Optio
                 JOIN presence_conversations s ON s.id=h.conversation_id AND s.deleted=0
                 JOIN presence_assistant_conversations a ON a.conversation_id=s.id
                 JOIN presence_channel_conversations r ON r.conversation_id=s.id
-                WHERE h.id=?1 AND h.speaker='assistant' AND a.assistant_id=?2)",
-            params![source, assistant],
+                WHERE h.id=?1 AND h.speaker='assistant' AND a.assistant_id=?2
+                    AND (NOT ?3 OR EXISTS(SELECT 1 FROM presence_execution_messages e
+                        WHERE e.message_id=h.id
+                          AND json_extract(e.reference,'$.novelty.kind')='deadline'
+                          AND json_extract(e.reference,'$.novelty.asked')=1)))",
+            params![source, assistant, deadline_question],
             |row| row.get(0),
         )?;
         Ok(exists.then_some(source))

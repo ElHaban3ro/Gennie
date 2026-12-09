@@ -17,6 +17,8 @@ pub struct Request {
     pub text: String,
     /// ID local del mensaje enviado por Gennie al que se responde.
     pub reply_to: Option<i64>,
+    /// Último mensaje del bot visto desde la entrada anterior, sujeto a validación en Presence.
+    pub recent_notice: Option<i64>,
     pub images: Vec<String>,
     pub attachment_context: Option<String>,
     pub voice_reply: bool,
@@ -249,7 +251,7 @@ impl Store {
             // 0 indica que el aviso del chat no responde a un mensaje de Telegram.
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?3,0,0) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=0", params![channel_key,bot,user])?;
             tx.commit()?;
-            Ok(Request { channel_key, profile_id, text: String::new(), reply_to: None, images: Vec::new(), attachment_context: None, voice_reply: false })
+            Ok(Request { channel_key, profile_id, text: String::new(), reply_to: None, recent_notice: None, images: Vec::new(), attachment_context: None, voice_reply: false })
         })
     }
 
@@ -282,9 +284,28 @@ impl Store {
             } else {
                 None
             };
+            let recent_notice = if parent.is_none() && !job.text.trim_start().starts_with('/')
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('telegram_updates') WHERE name='source_message_id')",
+                    [], |r| r.get::<_,bool>(0),
+                )?
+            {
+                tx.query_row(
+                    "SELECT (SELECT s.source_message_id FROM telegram_updates s
+                        WHERE s.bot_id=?1 AND s.user_id=?2 AND s.chat_id=?3 AND s.topic_id=?4
+                          AND s.state='sent' AND s.output_message_id<?5
+                          AND s.output_message_id>coalesce((SELECT max(i.message_id)
+                              FROM telegram_updates i WHERE i.bot_id=?1 AND i.user_id=?2
+                                AND i.chat_id=?3 AND i.topic_id=?4 AND i.update_id>0 AND i.message_id<?5),0)
+                        ORDER BY s.output_message_id DESC LIMIT 1)",
+                    params![bot, job.user_id, job.chat_id, job.topic_id, job.message_id], |r| r.get(0),
+                )?
+            } else {
+                None
+            };
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=excluded.reply_to_message_id",params![key,bot,job.user_id,job.chat_id,job.topic_id,job.message_id])?;
             tx.commit()?;
-            Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),reply_to,images:vec![],attachment_context:None,voice_reply:false})
+            Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),reply_to,recent_notice,images:vec![],attachment_context:None,voice_reply:false})
         })
     }
     pub(crate) fn forward_notices(&self, bot: i64, integration: &Integration) -> Result<()> {

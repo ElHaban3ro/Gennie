@@ -828,7 +828,14 @@ impl Backend {
                             assistant,
                             source,
                         )?,
-                        None => None,
+                        None => match request.recent_notice {
+                            Some(source) => gennie_presence::channels::follow_up_source(
+                                &telegram_db,
+                                assistant,
+                                source,
+                            )?,
+                            None => None,
+                        },
                     };
                     telegram_llm.reply_to_in_channel_with_voice_for(
                         (&request.channel_key, assistant),

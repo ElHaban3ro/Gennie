@@ -26,6 +26,8 @@ La respuesta se guarda antes del envío. El mensaje confirmado en Presence es la
 
 Las respuestas de un turno conservan la cita al mensaje que lo originó. Los avisos autónomos salen al mismo chat o tema sin citar el último mensaje del usuario. Su recibo sigue disponible cuando el usuario responde explícitamente al aviso.
 
+Si el último mensaje confirmado del bot en ese chat o tema, posterior a la última entrada del usuario, fue una pregunta de vencimiento, la siguiente entrada ordinaria puede llevar ese fragmento como contexto aunque el aviso haya salido de una generación anterior. Presence exige que el mensaje siga visible y sea del asistente vigente. Una cita explícita tiene prioridad. El fragmento permite entender la respuesta y conserva los permisos de la sesión actual.
+
 ## Verificación
 
 El transporte simulado prueba dos usuarios con el mismo número de tema, dos temas de un mismo usuario y un chat general, con reapertura de SQLite y mensajes intercalados. También cubre mensajes duplicados, autorización, destinos exactos, creación de temas e incertidumbre.
