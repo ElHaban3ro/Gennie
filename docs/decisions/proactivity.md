@@ -24,7 +24,7 @@ El cierre de Encargos comprobó decisiones y consumo real con Jev. La consulta d
 
 El worker de Encargos consulta al Guía cuando una lectura comparable confirma una novedad semántica, el usuario autorizó el proveedor y los campos necesarios y hay más de una salida aplicable. El plan limita el catálogo y aporta el criterio. El Guía recibe solo los campos autorizados de aquella entrada. Una novedad sin Guía o con valoración fallida queda consultable en Actividad.
 
-Guardar cierra la evaluación. Avisar registra una plantilla para el chat autorizado en la misma transacción. Escalar conserva un trabajo de entrega local con una clave por novedad. Después de la elección positiva, el Asistente redacta a partir del asunto consentido si queda presupuesto. La plantilla local sirve de respaldo. [Entrega y recuperación](assignment-notices.md#escalamiento-de-una-novedad) · [Plan y pruebas](../plans/proactividad-encargos.md#historial-de-avance)
+Guardar cierra la evaluación. Avisar registra los hechos para redactar un mensaje en el chat autorizado en la misma transacción. Escalar conserva un trabajo de entrega local con una clave por novedad. Después de la elección positiva, el Asistente reserva un turno para redactar la intervención aprobada o el resumen del grupo. [Entrega y recuperación](assignment-notices.md#escalamiento-de-una-novedad) · [Plan y pruebas](../plans/proactividad-encargos.md#historial-de-avance)
 
 ## Autorización y retirada por encargo
 
@@ -36,9 +36,9 @@ La retirada del permiso guarda una revisión sin proveedor ni campos compartidos
 
 ## Presupuestos de inferencia en Encargos
 
-`monitoring.inference_budget.guide_per_day` admite entre 0 y 1000 y usa 30 en los planes anteriores. El contador pertenece a la instancia del encargo y se reinicia en el día UTC. `llm_per_day` limita la redacción de escalamientos ya elegidos. Los planes anteriores usan cinco turnos de redacción diarios.
+`monitoring.inference_budget.guide_per_day` admite entre 0 y 1000 y tiene un valor predeterminado de 30. El contador pertenece a la instancia del encargo y se reinicia en el día UTC. La redacción se reserva una vez por intervención aprobada o por resumen agrupado. El plan puede fijar un cupo diario de redacción entre 0 y 1000 con `llm_per_day`. Omitirlo o guardarlo como `null` deja la redacción ligada a la intervención aprobada.
 
-La reserva precede a la salida hacia el proveedor. El límite del Guía se aplica antes de enviar la novedad. Solo una intervención aprobada puede reservar redacción. Las plantillas de vencimientos y otros hechos locales se componen sin inferencia. Un intento incierto conserva su reserva. Los vencimientos, las lecturas, el registro de novedades y las plantillas siguen cuando se agota un contador. Cada omisión por presupuesto deja un recibo.
+La reserva precede a la salida hacia el proveedor. El límite del Guía se aplica antes de enviar la novedad. Cada intervención aprobada y cada [aviso contextual autorizado](assignment-notices.md#plantillas-locales-de-seguimiento) reserva como máximo un turno y consume el mismo cupo de redacción si el plan lo fija. Los hechos comprobados por las reglas locales pueden redactarse sin consultar al Guía. Un intento incierto conserva su reserva. Los vencimientos, las lecturas y el registro de novedades siguen cuando se agota un contador.
 
 En Actividad, el detalle de una ejecución reúne lecturas iniciadas, intentos reservados, decisiones confirmadas, omisiones y escalamientos pendientes o sin confirmar. El Guía aporta el uso de su respuesta. Codex aporta el último uso notificado para el turno aislado. El dato queda ausente si el proveedor no lo informó durante el turno. Una reserva describe un intento local y puede preceder a una interrupción de transporte. [Comprobaciones](../plans/proactividad-encargos.md#d4--2026-12-09)
 

@@ -113,6 +113,33 @@ Renderer macOS: se comparó una muestra nativa aislada, sin backend ni modelos, 
 
 La activación MCP de un seguimiento nuevo sin `trigger` debe inferir la preparación desde el documento y guardar el permiso de Decisions sin ejecutar la fuente ni consultar modelos. La reprogramación del mismo seguimiento conserva el permiso. Una retirada y un cambio de alcance impiden heredar el permiso anterior. La entrega programada y los planes `monitoring` v1 mantienen sus reglas de Guía.
 
+Las regresiones de seguimiento ejecutable cubren el aviso único de un día completo observado después del plazo y el rechazo de un texto de fecha sin hora. Para `relevant_item`, el recorrido confirma pendientes anteriores y nuevos, cambios, cierres, reaperturas, el umbral de inactividad, silencio entre cambios y exclusión de campos fuera del permiso. El adaptador verifica la selección de escalamiento con fecha de día completo y el chat de destino. Las comprobaciones con fuente y Guía ficticios prueban el recorrido y la validación del contrato.
+
+Para una lectura con diez oportunidades elegidas y un vencimiento, comprueba un solo resumen recuperable y el aviso inmediato del vencimiento. La regresión de LLM comprueba una entrega con redacción y el registro en Actividad si la redacción se omite y conserva la idempotencia del buzón.
+
+Para los vencimientos con redacción autorizada, comprueba la procedencia de los campos, el cupo explícito, la retirada del permiso durante el turno y el recibo sin mensaje cuando falla el proveedor. Comprueba que el contexto de estilo use avisos entregados de la misma versión y sesión, y que la pregunta pueda abrir el mensaje. La sonda optativa `real_deadline_reaches_the_origin_as_a_contextual_message` usa una base temporal y dos turnos de Codex para comprobar la referencia al aviso y observar si varían la apertura, la pregunta y su posición. Telegram queda desactivado en esa sonda.
+
+### Banco reproducible de proactividad
+
+`proactive_database_simulation` verifica 128 Encargos ficticios sobre SQLite y el Runner real con reloj controlado. Cruza correo, soporte, grupos, recordatorios, proyectos, facturación y calendario con vencimientos, aviso previo, fecha de día completo, cambios, falta de datos, inactividad, importancia contextual, ausencia de consentimiento, lecturas incompletas, presupuesto agotado y propuestas de acción. Conserva el plan, las entradas, el oráculo esperado y los recibos observados por caso. El Guía simulado usa decisiones reproducibles. Para medir el criterio del Guía remoto, ejecutar aparte `real_decisions_for_source_criteria_with_synthetic_messages`.
+
+Para conservar la base de pruebas, indicar un archivo nuevo en un directorio existente. Cada reproducción parte de una base en memoria.
+
+```sh
+GENNIE_PROACTIVITY_SIMULATION_DB="$PWD/.verification/proactivity-simulation.sqlite" \
+  cargo test -p gennie-assignments --locked proactive_database_simulation -- --nocapture
+```
+
+```sql
+SELECT source, scenario, passed, expected, observed
+FROM simulation_cases
+ORDER BY source, scenario;
+```
+
+Los avisos del banco quedan en la cola local y los escalamientos conservan un recibo de entrega simulada. Los Encargos exportados quedan pausados. Los estados `passed` comparan el comportamiento del Runner con el oráculo del caso. El oráculo exige un borrador contextual para cada aviso nuevo y cero valores en `observed.fixed_texts`. El banco no accede a cuentas ni envía mensajes.
+
+El recorrido de oportunidades individuales autoriza la redacción de una intervención elegida después de 30 redacciones previas, y rechaza reservar un segundo turno para la misma intervención. Una prueba separada cubre un cupo de redacción explícito de cero. La prueba del buzón exige una pregunta concreta en la muestra de búsqueda y conserva el resultado en Actividad si no se pudo redactar. La sonda optativa `real_guide_escalation_delivers_via_codex_with_separate_usage` admite `GENNIE_PROBE_DECISIONS_ITEM=1` para ensayar el caso ficticio con OpenAI directo y un turno aislado de Codex. Usa `GENNIE_PROBE_DECISIONS_ENV` para señalar la configuración autorizada.
+
 La reconciliación de arranque se verifica con SQLite temporal: estados por fuente y revisión, exclusión de escritorio, conservación de trabajos existentes y continuación cuando la cola llena libera espacio. El widget comprueba la presentación de acceso pendiente y soporte de escritorio. Estas pruebas no ejecutan el constructor ni prueban una cuenta o una ventana nativa.
 
 Verificar fechas/zonas válidas, recurrencias diaria/semanal, objetivos sin fecha, separación de aviso/preparación, motivo ausente, indicadores históricos de plugins normalizados y evidencia vigente separada, idempotencia, conflicto y reapertura. Fallos de escritura no cambian revisión ni confirman éxito. El test de integración MCP ejecuta solo el helper propio con SQLite temporal. La sonda optativa `cargo test --locked -p gennie --test mcp_bridge installed_codex_discovers -- --ignored --nocapture` inicia app-server propio con CODEX_HOME vacío y llama herramientas directamente, sin autenticación ni inferencia; no prueba decisiones del modelo. Widgets: borrador/clave conservados tras error y ventana mínima claro/oscuro. No confundir estas pruebas con ejecución programada, Gmail, conversación natural o verificación nativa.

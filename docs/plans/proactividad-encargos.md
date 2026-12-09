@@ -78,6 +78,12 @@ Depende de D2 y D3. El Guía puede escoger una opción de acción cuando el plan
 
 ## Historial de avance
 
+### Vencimientos y oportunidades en un mismo encargo · 2026-12-09
+
+El calendario admite días completos confirmados por la fuente. Un pendiente leído después de su fecha se detecta al volver a observarlo y conserva un solo recibo. La regla local funciona con el Guía y la redacción apagados. `relevant_item` usa el mismo sondeo para valorar altas, pendientes anteriores acordados, cambios, cierres, reaperturas y una revisión al cumplirse el plazo observado de inactividad. El Guía recibe los campos del plan y, si se acordó, el contexto reciente de su chat. [Contrato de seguimiento](../decisions/assignment-execution.md#oportunidades-de-ayuda)
+
+El conector de Recordatorios admite una cuenta completa además de la consulta por lista. Una lectura real de solo consulta desde Plugins acreditó tres listas y 160 tareas, incluidas fechas de día completo, pendientes sin fecha y tareas completadas. La compilación del binario incluyó el dashboard. Pasaron 728 pruebas del workspace, con 84 sondas optativas omitidas, y Clippy con todos los targets. Las nuevas regresiones cubren el vencimiento recuperado tras su día, el recibo sin duplicar, la transición de estados, la inactividad y los campos que llegan a la valoración. [Conector](../../scripts/connectors/README.md)
+
 | Fecha | Paso | Resultado | Evidencia |
 | --- | --- | --- | --- |
 | 2026-12-08 | Base existente | Corrección de la pausa por solapamiento incorporada al código. Workspace verificado en serie con 656 pruebas correctas y 75 optativas omitidas | [Regresión y alcance](../decisions/assignment-execution.md#solapamiento-con-otra-ejecución-web) |
