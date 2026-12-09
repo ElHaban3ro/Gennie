@@ -6,6 +6,60 @@ import path from 'node:path';
 import { createWebPlugins, validateWebPlugin } from '../src/plugins.mjs';
 import { debugRecorder } from '../src/worker.mjs';
 
+test('una prueba de candidato solo captura al pedirlo y no repite la interacción', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-candidate-screenshot-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  let fail = false, captures = 0, clicks = 0, closes = 0;
+  const context = { async newPage() {
+    let closed = false;
+    const page = {
+      url: () => 'https://example.com/',
+      goto: async () => {},
+      locator: () => ({click:async () => {
+        clicks++;
+        if (fail) { const error = new Error('private'); error.name = 'TimeoutError'; throw error; }
+      }}),
+      isClosed: () => closed,
+      frames: () => [page],
+      screenshot: async options => {
+        assert.equal(closed, false);
+        assert.equal(options.mask.length, 1);
+        captures++;
+        return Buffer.from([255, 216, 255, 217]);
+      },
+      close: async () => { assert.equal(closed, false); closed = true; closes++; },
+    };
+    return page;
+  } };
+  const plugins = createWebPlugins({directory:root,getContext:() => context,
+    interactionDelay:{choose:() => 0,wait:async () => {}}});
+  const fn = { name:'open_view', description:'Abrir vista de prueba', parameters:{}, transport:'sequence',
+    path:'/', result_type:'object', steps:[{action:'navigate'},{action:'click',selector:'#tab'}] };
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{
+    id:'fixture',name:'Prueba',origin:'https://example.com',functions:[fn],
+  }});
+  const request = {method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',
+    expected_revision:1,program_allowed:true};
+  assert.equal((await plugins.dispatch(request)).image, undefined);
+  const success = await plugins.dispatch({...request,screenshot:'on_failure'});
+  assert.equal(success.status,'ok');
+  assert.equal(success.screenshot_status,'not_needed');
+  assert.equal(captures,0);
+  fail = true;
+  const failed = await plugins.dispatch({...request,screenshot:'on_failure'});
+  assert.equal(failed.status,'result_uncertain');
+  assert.equal(failed.screenshot_status,'captured');
+  assert.deepEqual(failed.image,{data:'/9j/2Q==',mime_type:'image/jpeg'});
+  fail = false;
+  const shown = await plugins.dispatch({...request,screenshot:'on_result'});
+  assert.equal(shown.status,'ok');
+  assert.equal(shown.screenshot_status,'captured');
+  assert.equal(captures,2);
+  assert.equal(clicks,4);
+  assert.equal(closes,4);
+  assert.deepEqual(await readdir(root),['fixture.json']);
+});
+
 test('diagnóstico registra cada paso y captura un timeout antes de cerrar la receta', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'gennie-browser-debug-'));
   t.after(() => rm(root, {recursive:true, force:true}));

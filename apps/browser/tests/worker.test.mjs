@@ -34,6 +34,14 @@ test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', 
     assert.equal(step.previous_image,undefined);
     assert.ok(pixels.length>1024);
     assert.equal(pixels.readUInt16BE(0),0xffd8);
+    const before=(await readdir(directory)).length;
+    const requested=await plugins.dispatch({...request,screenshot:'on_failure'});
+    assert.equal(requested.status,'result_uncertain');
+    assert.equal(requested.screenshot_status,'captured');
+    assert.equal(requested.image.mime_type,'image/jpeg');
+    assert.equal(Buffer.from(requested.image.data,'base64').readUInt16BE(0),0xffd8);
+    assert.equal(context.pages().length,0);
+    assert.equal((await readdir(directory)).length,before);
   } finally { await browser.close(); }
 });
 test('snapshot distingue nombre calculado de atributos DOM sin exponer valores', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{

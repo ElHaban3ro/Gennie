@@ -4,7 +4,7 @@ import { mkdir, chmod, writeFile, readFile, readdir, lstat, stat, realpath, rena
 import { randomUUID, createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
-import { createWebPlugins } from './plugins.mjs';
+import { captureViewport, createWebPlugins } from './plugins.mjs';
 
 const TEXT_LIMIT = 20000;
 const RESPONSE_LIMIT = 4 * 1024 * 1024;
@@ -39,13 +39,8 @@ export function debugRecorder(directory, request) {
     };
     try {
       let image;
-      if (page && !page.isClosed() && status !== 'cancelled') {
-        try {
-          const mask = page.frames().map(frame => frame.locator('input, textarea, [contenteditable]:not([contenteditable="false"])'));
-          const bytes = await page.screenshot({ type: 'jpeg', quality: 55, scale: 'css', timeout: 600, mask });
-          if (bytes.length <= 512 * 1024) image = lastImage = bytes;
-        } catch { /* El estado del paso sigue disponible si los píxeles no se pudieron leer. */ }
-      }
+      if (status !== 'cancelled') image = await captureViewport(page);
+      if (image) lastImage = image;
       if (!image && status === 'failed' && lastImage) {
         image = lastImage;
         entry.previous_image = true;

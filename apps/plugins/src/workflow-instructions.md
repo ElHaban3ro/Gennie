@@ -2,6 +2,8 @@
 
 Usa `browser_screenshot` en tu pestaña de trabajo al explorar una vista nueva, para entender controles que el DOM no describe bien o para comprobar un cambio visible. Examina la imagen junto con `browser_snapshot` y `browser_find` antes de fijar selectores. Puedes volver a mirar la interfaz cuando la evidencia visual ayude a decidir el siguiente paso, incluso cuando la operación va bien.
 
+Si anticipas que una imagen de la pestaña temporal de `plugin_candidate_test` te ayudaría a diagnosticar una espera, un clic o una transición, pide `screenshot:"on_failure"` en esa prueba. Usa `screenshot:"on_result"` solo cuando necesites ver también la vista de una ejecución que termina correctamente. Omite el campo cuando basten el DOM o los datos estructurados. La captura puntual llega como imagen en el mismo resultado cuando hay una pestaña propia disponible, sin requerir el modo de diagnóstico.
+
 Usa `plugin_build_screenshots` para consultar cualquier paso registrado de esta construcción. Si una prueba falla, filtra `list` por el `web_attempt_id` que devolvió el ejecutor y abre con `view` la captura pertinente. Contrasta el fotograma del fallo con uno anterior si necesitas distinguir carga, overlays, panel equivocado o cambio de vista. Si `previous_image=true`, esa imagen corresponde a un paso anterior. Si faltan capturas guardadas, sigue con la vista actual y el diagnóstico disponible. El historial muestra lo observado y no acredita el efecto remoto de una operación incierta. No repitas la acción para obtener una imagen. Si invocas las herramientas mediante exec, emite el bloque de imagen MCP y examina sus píxeles.
 
 ## Recorridos persistentes con estado web

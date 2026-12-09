@@ -990,6 +990,12 @@ fn scoped_tools(
                 definition["description"].as_str().unwrap_or_default()
             ));
         }
+        if name == "plugin_candidate_test" {
+            definition["inputSchema"]["properties"]["screenshot"] = json!({
+                "type":"string","enum":["on_failure","on_result"],
+                "description":"Opcional y para esta llamada. on_failure pide una imagen solo si falla la prueba. on_result la pide también si termina correctamente. Omite el campo cuando baste el resultado estructurado. La imagen es transitoria y procede de la última pestaña propia de esta prueba antes de cerrarla, si existe."
+            });
+        }
         let schema = definition["inputSchema"].clone();
         let controller = controller.clone();
         let job = job.clone();
@@ -1033,6 +1039,9 @@ fn scoped_tools(
             }
             if response["status"]=="authentication_required" {
                 response["instruction"] = json!("Esta vía necesita acceso, pero no pausa por sí sola la construcción. Comprueba si la interfaz oficial existente ofrece otra vía autorizada. Si el acceso del usuario es indispensable para el objetivo, propone waiting_user con la evidencia observada y la instrucción de abrir Gennie Web, iniciar sesión y continuar desde el mismo mensaje. No pidas credenciales ni confundas OAuth de una API opcional con acceso a la interfaz.");
+            }
+            if name=="plugin_candidate_test" && response["image"].is_object() {
+                return gennie_browser::tool_output("screenshot", response);
             }
             Ok(response)
         })});
@@ -1228,12 +1237,15 @@ _context.check()?;
                             return Ok(json!({"status":"pending_effect","executed":false,"message":"Hay un resultado anterior incierto. Esta operación queda protegida; continúa con observaciones independientes y no repitas la acción."}));
                         }
                     }
-                    let observed_args = args.clone();
+                    let mut observed_args = args.clone();
+                    if guarded_name == "plugin_candidate_test" && let Some(arguments) = observed_args.as_object_mut() {
+                        arguments.remove("screenshot");
+                    }
                     let result = (tool.call)(args, context);
                     let category = match &result {
                         Err(error) if error.is::<gennie_browser::BusyError>() || error.is::<TurnBudgetExhausted>() => None,
                         Err(_) => Some("tool_error"),
-                        Ok(value) => match value["status"].as_str() {
+                        Ok(value) => match value.pointer("/__gennie_mcp_output_v1/data").unwrap_or(value)["status"].as_str() {
                             Some("authentication_required") => Some("authentication_required"),
                             Some("invalid_arguments" | "input_required" | "access_denied" | "site_changed" | "error" | "timeout" | "execution_failed" | "observation_failed") => Some("reported_failure"),
                             _ => None,

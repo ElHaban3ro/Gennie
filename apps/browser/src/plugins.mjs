@@ -526,6 +526,57 @@ function programRuntime(signal) {
   };
 }
 
+export async function captureViewport(page) {
+  try {
+    if (!page || page.isClosed()) return undefined;
+    const mask = page.frames().map(frame => frame.locator('input, textarea, [contenteditable]:not([contenteditable="false"])'));
+    const bytes = await page.screenshot({type:'jpeg',quality:55,scale:'css',timeout:600,mask});
+    if (bytes.length <= 512 * 1024) return bytes;
+  } catch { /* La captura es evidencia opcional y no cambia el resultado de la receta. */ }
+}
+
+function candidateScreenshot(mode, signal) {
+  const owned = new WeakSet();
+  let current, held;
+  async function release() {
+    const previous = held;
+    held = undefined;
+    if (previous) await previous.close().catch(() => {});
+  }
+  return {
+    async beforeOpen() {
+      await release();
+      current = undefined;
+    },
+    opened(page) {
+      owned.add(page);
+      current = page;
+    },
+    use(page) {
+      if (owned.has(page)) current = page;
+    },
+    async close(page, close) {
+      if (page !== current || !owned.has(page) || signal?.aborted) return close();
+      // Conserva solo la última pestaña propia hasta conocer el resultado.
+      held = {page,close};
+    },
+    async finish(result) {
+      try {
+        if (!result || signal?.aborted || result.status === 'cancelled') return;
+        if (mode === 'on_failure' && ['ok','already_satisfied'].includes(result.status)) {
+          result.screenshot_status = 'not_needed';
+          return;
+        }
+        const bytes = await captureViewport(held?.page);
+        result.screenshot_status = bytes ? 'captured' : 'unavailable';
+        if (bytes) result.image = {data:bytes.toString('base64'),mime_type:'image/jpeg'};
+      } finally {
+        await release();
+      }
+    },
+  };
+}
+
 // Un reloj por contexto compartido ordena también ejecuciones concurrentes de
 // distintos plugins. No modifica el catálogo ni almacena valores en disco.
 const interactionClocks = new WeakMap();
@@ -559,7 +610,16 @@ function pacedContext(context, signal, override = {}) {
       const member = Reflect.get(target, key, target);
       if (properties.has(key)) return wrap(member, page);
       if (typeof member !== 'function') return member;
-      if (key === 'newPage') return async (...args) => { check(); const opened = await member.apply(target,args); return wrap(opened, opened); };
+      if (key === 'newPage') return async (...args) => {
+        check();
+        if (override.screenshot) { await override.screenshot.beforeOpen(); check(); }
+        const opened = await member.apply(target,args);
+        override.screenshot?.opened(opened);
+        return wrap(opened, opened);
+      };
+      if (key === 'close' && override.screenshot && target === page) {
+        return (...args) => override.screenshot.close(page, () => member.apply(target,args));
+      }
       if (key === 'pages' || key === 'frames') return (...args) => member.apply(target,args).map(item => wrap(item, key === 'pages' ? item : page));
       if (factories.has(key)) return (...args) => {
         const result = member.apply(target,args);
@@ -573,12 +633,16 @@ function pacedContext(context, signal, override = {}) {
           check();
           clock.started = true;
           override.onInteraction?.();
+          override.screenshot?.use(page);
           return override.trace ? traced(target, member, key, args, page) : member.apply(target,args);
         });
         clock.previous = next.catch(() => {});
         return next;
       };
-      if (override.trace && observations.has(key)) return (...args) => traced(target, member, key, args, page);
+      if ((override.trace || override.screenshot) && observations.has(key)) return (...args) => {
+        override.screenshot?.use(page);
+        return override.trace ? traced(target, member, key, args, page) : member.apply(target,args);
+      };
       return member.bind(target);
     }});
     cache.set(value,proxy);
@@ -831,13 +895,13 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       await pluginFs.rename(temporary, filename(record.manifest?.id || record.id));
     } finally { await pluginFs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
   }
-  async function execute(manifest, fn, args, evidence, signal, interaction, trace) {
+  async function execute(manifest, fn, args, evidence, signal, interaction, trace, screenshot) {
     if (fn.transport==='read_flow') return executeReadFlow(fn,args,async (name,values)=>{
       const child=manifest.functions.find(item=>item.name===name);
       if (!child || child.transport==='read_flow' || !canComposeRead(child) || pluginArguments(child,values)) return {status:'execution_failed',diagnostic:{code:'program_error'}};
       if (child.transport==='gmail_inbox' && values.consulta!==undefined && (!values.consulta.trim() || values.consulta.length>1000)) return {status:'invalid_arguments'};
       if ((child.transport==='gmail_print' && !/^[a-f0-9]{1,128}$/i.test(values.id)) || (child.transport==='gmail_importance' && !/^[a-f0-9]{1,16}$/i.test(values.id))) return {status:'invalid_arguments'};
-      const result=await execute(manifest,child,values,undefined,signal,interaction,trace);
+      const result=await execute(manifest,child,values,undefined,signal,interaction,trace,screenshot);
       if (child.transport==='sequence' && child.read_only===true && result.status==='ok' && Object.values(result.data?.reads || {}).some(read=>read.truncated===true)) result.truncated=true;
       return result;
     },signal);
@@ -847,7 +911,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     catch (error) { return {status:'browser_unavailable',executed:false,diagnostic:{code:programErrorCode(error),phase:'prepare'},message:'No se pudo preparar el navegador; la función no se ejecutó.'}; }
     if (!context) return { status: 'browser_unavailable', executed:false, diagnostic:{code:'program_error',phase:'prepare'}, message:'El navegador no está disponible; la función no se ejecutó.' };
     if (signal?.aborted) return {status:'cancelled',executed:false};
-    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace});
+    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace,screenshot});
     if (['linkedin_notifications','linkedin_conversations'].includes(fn.transport)) return linkedinRead(context,manifest,fn,args,signal);
     if (fn.workflow !== undefined) return executeWorkflow(context,target,manifest,fn,args,signal,interaction);
     if (fn.transport === 'sequence') {
@@ -1121,11 +1185,13 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if (['prepare','preflight','inspect_read'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(request.action === 'prepare' ? { monitoring_fields: monitoringFields(fn), monitoring_tracking: fn.workflow?.tracking } : {}), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
       let result;
       const interaction={started:false};
-      try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction, request.debug_capture); }
+      const screenshot = request.method === 'candidate' && ['on_failure','on_result'].includes(request.screenshot)
+        ? candidateScreenshot(request.screenshot, signal) : null;
+      try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction, request.debug_capture, screenshot); }
       catch (error) {
         if (error.code === 'invalid_plugin_arguments') throw error;
         result = fn.transport === 'program' ? { status: 'result_uncertain', message: 'El bloque pudo realizar cambios antes de fallar. Comprueba el resultado antes de repetirlo.' } : { status: error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed' };
-      }
+      } finally { if (screenshot) await screenshot.finish(result); }
       if (fn.transport !== 'program' && result.status !== 'ok' && !interaction.started) {
         result.executed=false;
         result.diagnostic={...result.diagnostic,code:result.diagnostic?.code || 'program_error',phase:'prepare'};
