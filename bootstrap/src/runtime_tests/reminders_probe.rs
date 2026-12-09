@@ -460,23 +460,32 @@ fn read_run(control: &execution::Controller, policy: &Value, after: i64) -> Valu
     })
 }
 
-fn assert_offline_notice(backend: &Backend, origin: i64, selected: &str) {
+fn assert_offline_notices(backend: &Backend, origin: i64, selected: &str, expected: &[&str]) {
     let page = chat_page(&backend.state.db, None).unwrap();
     let messages = page
         .messages
         .iter()
         .filter(|message| message.execution.is_some())
         .collect::<Vec<_>>();
-    assert_eq!(messages.len(), 1);
-    let notice = messages[0];
-    assert_eq!(notice.conversation_id, origin.to_string());
-    assert!(
-        notice
-            .execution
-            .as_ref()
-            .and_then(|execution| execution.novelty.as_ref())
-            .is_some_and(|novelty| novelty.kind == "deadline")
-    );
+    assert_eq!(messages.len(), expected.len());
+    for notice in &messages {
+        assert_eq!(notice.conversation_id, origin.to_string());
+        assert!(
+            notice
+                .execution
+                .as_ref()
+                .and_then(|execution| execution.novelty.as_ref())
+                .is_some_and(|novelty| novelty.kind == "deadline")
+        );
+    }
+    for text in expected {
+        assert!(
+            messages
+                .iter()
+                .any(|notice| notice.message.text.contains(text)),
+            "Falta aviso: {text}"
+        );
+    }
     assert_eq!(
         history::active_conversation(&backend.state.db)
             .unwrap()
@@ -486,10 +495,10 @@ fn assert_offline_notice(backend: &Backend, origin: i64, selected: &str) {
     );
     backend.state.db.with_connection(|db| {
         assert!(db.query_row(
-            "SELECT (SELECT count(*) FROM llm_execution_notices WHERE state='delivered' AND render_attempted_at IS NULL)=1
-              AND (SELECT count(*) FROM llm_execution_notices)=1
+            "SELECT (SELECT count(*) FROM llm_execution_notices WHERE state='delivered' AND render_attempted_at IS NULL)=?1
+              AND (SELECT count(*) FROM llm_execution_notices)=?1
               AND (SELECT count(*) FROM codex_conversation)=0",
-            [], |row| row.get::<_, bool>(0)
+            [expected.len() as i64], |row| row.get::<_, bool>(0)
         )?);
         Ok(())
     }).unwrap();
@@ -501,6 +510,7 @@ fn real_reminders_deadline_reaches_the_origin_after_chat_activation() {
     let command = std::env::var("GENNIE_PROBE_REMINDERS_BINARY").unwrap();
     let list = std::env::var("GENNIE_PROBE_REMINDERS_LIST_ID").unwrap();
     let expected_due = std::env::var("GENNIE_PROBE_REMINDERS_DUE").unwrap();
+    let advance = std::env::var("GENNIE_PROBE_REMINDERS_ADVANCE").as_deref() == Ok("1");
     let fixture = Fixture::new();
     fixture.seed_selection();
     let db = Database::open(&fixture.config.database_path, 500).unwrap();
@@ -537,13 +547,21 @@ fn real_reminders_deadline_reaches_the_origin_after_chat_activation() {
     let enabled = plugins.request(json!({"action":"mcp_permissions","server_id":"reminders_probe",
         "expected_revision":discovered["server"]["revision"],"allowed_tools":["read_reminders"],"enabled":true})).unwrap();
     let args = json!({"list_id":list});
+    let mut conditions = vec![
+        json!({"kind":"deadline","due_at_field":"due_at","status_field":"status","pending_value":"pending"}),
+    ];
+    if advance {
+        let mut condition = conditions[0].clone();
+        condition["notify_before_minutes"] = json!(1);
+        conditions.push(condition);
+    }
     let document = serde_json::from_value(json!({
         "title":"Vencimiento ficticio","description":"Avisar si vence el recordatorio de prueba","kind":"goal",
         "priority":"normal","status":"active","timezone":"Etc/UTC","preparation":{"interval_minutes":1,"rationale":"Sonda optativa"},
         "method":{"plugin_id":"mcp:reminders_probe","functions":["read_reminders"]},
         "authorization":{"scope":"Lista temporal de la sonda","allowed_routes":["mcp"]},
         "monitoring":{"version":"v1","source":{"name":"Recordatorios","scope":"Lista temporal de la sonda","identity_field":"id","arguments":args},
-            "conditions":[{"kind":"deadline","due_at_field":"due_at","status_field":"status","pending_value":"pending"}],
+            "conditions":conditions,
             "options":["record","notify_template"],"destination":"chat","share_with_guide":[]}
     })).unwrap();
     let assignment = store.create("reminders-probe", document).unwrap();
@@ -578,29 +596,67 @@ fn real_reminders_deadline_reaches_the_origin_after_chat_activation() {
     assert_eq!(first["monitoring_usage"]["reads"], 1);
     assert_eq!(first["monitoring_usage"]["guide"]["calls"], 0);
     assert_eq!(first["monitoring_usage"]["llm"]["calls"], 0);
-    wait_until(|| {
-        backend
-            .state
-            .db
-            .with_connection(|db| {
-                Ok(db.query_row(
-                    "SELECT count(*) FROM assignment_monitoring_notices WHERE state='delivered'",
-                    [],
-                    |r| r.get::<_, u32>(0),
-                )?)
-            })
-            .unwrap()
-            .eq(&1)
-            .then_some(())
-    });
+    let wait_for_notices = |count| {
+        wait_until(|| {
+            backend
+                .state
+                .db
+                .with_connection(|db| {
+                    Ok(db.query_row(
+                        "SELECT count(*) FROM assignment_monitoring_notices WHERE state='delivered'",
+                        [],
+                        |r| r.get::<_, u32>(0),
+                    )?)
+                })
+                .unwrap()
+                .eq(&count)
+                .then_some(())
+        });
+    };
+    wait_for_notices(1);
     let first = controller
         .request(json!({"action":"run_details","run_id":first["id"]}))
         .unwrap();
-    let deadline = &first["monitoring_deadlines"][0];
+    let mut detected = first["monitoring_deadlines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|deadline| deadline["detected_at"].is_string());
+    let deadline = detected.next().expect("Falta el recibo del primer aviso");
     assert_eq!(deadline["due_at"], expected_due);
-    assert!(deadline["detected_at"].is_string());
-    assert_eq!(first["monitoring_deadlines"].as_array().unwrap().len(), 1);
-    assert_offline_notice(&backend, origin, &selected);
+    assert!(detected.next().is_none());
+    let mut expected = vec![" venció el "];
+    if advance {
+        assert!(deadline["detected_at"].as_str().unwrap() < expected_due.as_str());
+        assert_offline_notices(
+            &backend,
+            origin,
+            &selected,
+            &["«Enviar el presupuesto ficticio» vence el "],
+        );
+        println!(
+            "Aviso previo en chat: {}. Vencimiento esperado: {expected_due}",
+            deadline["detected_at"]
+        );
+        wait_for_notices(2);
+        let details = controller
+            .request(json!({"action":"run_details","run_id":first["id"]}))
+            .unwrap();
+        let deadlines = details["monitoring_deadlines"].as_array().unwrap();
+        assert_eq!(deadlines.len(), 2);
+        let expired = deadlines
+            .iter()
+            .find(|entry| entry["notify_at"].is_null())
+            .unwrap();
+        assert_eq!(expired["due_at"], expected_due);
+        assert!(expired["detected_at"].as_str().unwrap() >= expected_due.as_str());
+        println!("Aviso de vencimiento en chat: {}", expired["detected_at"]);
+        expected = vec![
+            "«Enviar el presupuesto ficticio» vence el ",
+            "«Enviar el presupuesto ficticio» venció el ",
+        ];
+    }
+    assert_offline_notices(&backend, origin, &selected, &expected);
     drop(registry);
     drop(run);
     backend.close().unwrap();
@@ -616,8 +672,11 @@ fn real_reminders_deadline_reaches_the_origin_after_chat_activation() {
     assert_eq!(second["output"]["unchanged"], 2);
     assert_eq!(second["monitoring_usage"]["guide"]["calls"], 0);
     assert_eq!(second["monitoring_usage"]["llm"]["calls"], 0);
-    assert_offline_notice(&reopened, origin, &selected);
-    println!("reminders_reads=2 expired_deadlines=1 origin_notices=1 guide_calls=0 llm_calls=0");
+    assert_offline_notices(&reopened, origin, &selected, &expected);
+    println!(
+        "reminders_reads=2 expired_deadlines=1 origin_notices={} guide_calls=0 llm_calls=0",
+        expected.len()
+    );
     drop(second_run);
     reopened.close().unwrap();
 }

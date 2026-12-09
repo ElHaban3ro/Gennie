@@ -1472,6 +1472,70 @@ fn templates_reuse_the_same_fact_after_rereading_and_reopening() {
 }
 
 #[test]
+fn a_pending_reminder_warns_before_its_due_time_and_again_only_when_it_expires() {
+    let (c, clock, fake, reference) = setup();
+    let due = deadline();
+    let mut advance = due.clone();
+    advance["notify_before_minutes"] = json!(1);
+    let mut document = monitoring_document(&c, &reference, due.clone());
+    document["monitoring"]["conditions"] = json!([advance, due]);
+    document["monitoring"]["options"] = json!(["record", "notify_template"]);
+    let policy = activate_document(&c, &reference, document, &[]);
+    let policy_id = policy["id"].as_str().unwrap();
+    let read = || {
+        let mut task = deadline_row("permit", "2026-10-29T12:02:20Z", "pending");
+        task.fields
+            .insert("title".into(), json!("Renovar el permiso"));
+        feed(
+            &fake,
+            None,
+            Coverage::Complete,
+            Identity::Stable,
+            vec![task],
+        );
+        assert!(c.step().unwrap());
+    };
+    clock.fetch_add(60, Ordering::SeqCst);
+    read();
+    assert!(c.0.store.next_template_notice().unwrap().is_none());
+    clock.fetch_add(19, Ordering::SeqCst);
+    assert!(!c.step().unwrap());
+    clock.fetch_add(1, Ordering::SeqCst);
+    assert!(c.step().unwrap());
+    let advance = c.0.store.next_template_notice().unwrap().unwrap();
+    assert!(
+        advance
+            .template
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("«Renovar el permiso» vence el 29/10/2026 07:02:20")
+    );
+    c.0.store.confirm_template(&advance, true).unwrap();
+    assert!(!c.step().unwrap());
+
+    clock.fetch_add(40, Ordering::SeqCst);
+    read();
+    assert!(!c.step().unwrap());
+    clock.fetch_add(20, Ordering::SeqCst);
+    assert!(c.step().unwrap());
+    let overdue = c.0.store.next_template_notice().unwrap().unwrap();
+    assert!(
+        overdue
+            .template
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("«Renovar el permiso» venció el 29/10/2026 07:02:20")
+    );
+    assert_ne!(overdue.event_key, advance.event_key);
+    c.0.store.confirm_template(&overdue, true).unwrap();
+    assert!(!c.step().unwrap());
+    assert_eq!(runs(&c, policy_id)["runs"].as_array().unwrap().len(), 2);
+    assert_no_inference_or_delivery(&c, &fake);
+}
+
+#[test]
 fn templates_discard_resolved_deadlines_and_record_operational_notices_without_inference() {
     let (c, clock, fake, reference) = setup();
     let mut document = monitoring_document(&c, &reference, deadline());

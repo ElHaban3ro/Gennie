@@ -24,6 +24,7 @@ pub(super) struct Task<'a> {
 
 pub(super) struct Evidence<'a> {
     pub fields: &'a BTreeMap<String, Value>,
+    pub subject: Option<&'a str>,
     pub observed_at: &'a str,
 }
 
@@ -83,11 +84,18 @@ pub(super) fn refresh<'a>(
                 due_at_field,
                 status_field,
                 pending_value,
+                notify_before_minutes,
             } = condition
             else {
                 return None;
             };
-            Some((index, due_at_field, status_field, pending_value))
+            Some((
+                index,
+                due_at_field,
+                status_field,
+                pending_value,
+                notify_before_minutes,
+            ))
         })
         .collect::<Vec<_>>();
     if rules.is_empty() {
@@ -113,10 +121,11 @@ pub(super) fn refresh<'a>(
     let mut retire = db.prepare("UPDATE assignment_monitoring_deadlines SET active=0 WHERE policy_id=?1 AND identity_key=?2 AND active=1")?;
     let mut save = db.prepare(
         "INSERT INTO assignment_monitoring_deadlines(policy_id,policy_revision,assignment_revision,stream,identity_key,condition_index,
-            source_run_id,due_at,observed_at,valid_until,active) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1)
+            source_run_id,due_at,observed_at,valid_until,active,notify_at,subject) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,?11,?12)
         ON CONFLICT(policy_id,stream,identity_key,condition_index,due_at) DO UPDATE SET
             policy_revision=excluded.policy_revision,source_run_id=excluded.source_run_id,
-            observed_at=excluded.observed_at,valid_until=excluded.valid_until,active=1",
+            observed_at=excluded.observed_at,valid_until=excluded.valid_until,active=1,
+            notify_at=excluded.notify_at,subject=excluded.subject",
     )?;
     for task in tasks {
         if !complete {
@@ -129,7 +138,7 @@ pub(super) fn refresh<'a>(
         let valid_until = observed.saturating_add(seconds);
         let valid_until = until.map_or(valid_until, |end| valid_until.min(end.saturating_add(1)));
         let valid_until = schedule::utc(valid_until)?;
-        for (index, due_field, status_field, pending) in &rules {
+        for (index, due_field, status_field, pending, before) in &rules {
             if evidence.fields.get(*status_field).and_then(Value::as_str) != Some(pending.as_str())
             {
                 continue;
@@ -142,7 +151,10 @@ pub(super) fn refresh<'a>(
             else {
                 continue;
             };
-            if until.is_some_and(|end| due > end) {
+            let notify = before.map(|minutes| due - i64::from(minutes) * 60);
+            if until.is_some_and(|end| notify.unwrap_or(due) > end)
+                || (notify.is_some() && observed >= due)
+            {
                 continue;
             }
             save.execute(params![
@@ -155,7 +167,9 @@ pub(super) fn refresh<'a>(
                 source_run,
                 schedule::utc(due)?,
                 evidence.observed_at,
-                valid_until
+                valid_until,
+                notify.map(schedule::utc).transpose()?,
+                evidence.subject
             ])?;
         }
     }
@@ -163,17 +177,24 @@ pub(super) fn refresh<'a>(
 }
 
 pub(crate) fn next_wake(db: &SqliteConnection, now: &str) -> Result<Option<String>> {
-    Ok(db.query_row(&format!(
-        "SELECT min(max(d.due_at,d.observed_at)) {CANDIDATES} AND d.valid_until>?1 AND d.due_at<d.valid_until"
-    ), [now], |r| r.get(0))?)
+    Ok(db.query_row(
+        &format!(
+            "SELECT min(max(coalesce(d.notify_at,d.due_at),d.observed_at)) {CANDIDATES}
+         AND d.valid_until>?1 AND coalesce(d.notify_at,d.due_at)<d.valid_until
+         AND (d.notify_at IS NULL OR d.due_at>?1)"
+        ),
+        [now],
+        |r| r.get(0),
+    )?)
 }
 
 pub(crate) fn detect(db: &SqliteConnection, now: &str) -> Result<bool> {
     // El recibo local es único por fecha, identidad y condición. Un nuevo sondeo puede retirarlo.
     let mut update = db.prepare(&format!(
         "UPDATE assignment_monitoring_deadlines SET detected_at=?1,detected_run_id=source_run_id WHERE id IN (
-            SELECT d.id {CANDIDATES} AND d.due_at<=?1 AND d.observed_at<=?1 AND d.valid_until>?1 ORDER BY d.due_at,d.id LIMIT 64
-        ) RETURNING id,detected_run_id,due_at"
+            SELECT d.id {CANDIDATES} AND coalesce(d.notify_at,d.due_at)<=?1 AND d.observed_at<=?1 AND d.valid_until>?1
+            AND (d.notify_at IS NULL OR d.due_at>?1) ORDER BY coalesce(d.notify_at,d.due_at),d.id LIMIT 64
+        ) RETURNING id,detected_run_id,due_at,notify_at IS NOT NULL,subject"
     ))?;
     let detected = update
         .query_map([now], |r| {
@@ -181,28 +202,30 @@ pub(crate) fn detect(db: &SqliteConnection, now: &str) -> Result<bool> {
                 r.get::<_, i64>(0)?,
                 r.get::<_, i64>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, bool>(3)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let changed = !detected.is_empty();
-    for (id, run, due) in detected {
-        crate::execution::templates::queue_deadline(db, run, id, due)?;
+    for (id, run, due, advance, subject) in detected {
+        crate::execution::templates::queue_deadline(db, run, id, due, advance, subject)?;
     }
     Ok(changed)
 }
 
 pub(crate) fn next_known(db: &SqliteConnection, policy: &str, now: &str) -> Result<Option<Value>> {
-    Ok(db.prepare(&format!("SELECT d.due_at,d.valid_until {CANDIDATES} AND d.policy_id=?1 AND d.valid_until>?2 AND d.observed_at<=?2 ORDER BY d.due_at,d.id LIMIT 1"))?
-        .query_map(params![policy,now], |r| Ok(json!({"due_at":r.get::<_,String>(0)?,"valid_until":r.get::<_,String>(1)?})))?
+    Ok(db.prepare(&format!("SELECT d.due_at,d.valid_until,d.notify_at {CANDIDATES} AND d.policy_id=?1 AND d.valid_until>?2 AND d.observed_at<=?2 AND (d.notify_at IS NULL OR d.due_at>?2) ORDER BY coalesce(d.notify_at,d.due_at),d.id LIMIT 1"))?
+        .query_map(params![policy,now], |r| Ok(json!({"due_at":r.get::<_,String>(0)?,"valid_until":r.get::<_,String>(1)?,"notify_at":r.get::<_,Option<String>>(2)?})))?
         .next().transpose()?)
 }
 
 pub(crate) fn activity(db: &SqliteConnection, run: i64) -> Result<Vec<Value>> {
-    let mut query = db.prepare("SELECT id,condition_index,due_at,valid_until,detected_at,active
+    let mut query = db.prepare("SELECT id,condition_index,due_at,valid_until,detected_at,active,notify_at
         FROM assignment_monitoring_deadlines WHERE source_run_id=?1 OR detected_run_id=?1 ORDER BY due_at,id LIMIT 50")?;
     Ok(query.query_map([run], |r| Ok(json!({"id":r.get::<_,i64>(0)?,"condition":r.get::<_,i64>(1)?,
         "due_at":r.get::<_,String>(2)?,"valid_until":r.get::<_,String>(3)?,"detected_at":r.get::<_,Option<String>>(4)?,
-        "active":r.get::<_,bool>(5)?})))?.collect::<std::result::Result<Vec<_>,_>>()?)
+        "active":r.get::<_,bool>(5)?,"notify_at":r.get::<_,Option<String>>(6)?})))?.collect::<std::result::Result<Vec<_>,_>>()?)
 }
 
 #[cfg(test)]

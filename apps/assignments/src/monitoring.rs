@@ -56,6 +56,8 @@ pub enum Condition {
         due_at_field: String,
         status_field: String,
         pending_value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_before_minutes: Option<u32>,
     },
     Changed {
         field: String,
@@ -191,6 +193,7 @@ impl Monitoring {
                     due_at_field,
                     status_field,
                     pending_value,
+                    notify_before_minutes,
                 } => {
                     if due_at_field == status_field {
                         return Err(
@@ -198,6 +201,10 @@ impl Monitoring {
                         );
                     }
                     text(pending_value, 100, "Valor del estado pendiente")?;
+                    if notify_before_minutes.is_some_and(|minutes| !(1..=525600).contains(&minutes))
+                    {
+                        return Err("El aviso previo debe programarse entre un minuto y un año antes del vencimiento".into());
+                    }
                 }
                 Condition::ImportantMessage {
                     body_field,
@@ -304,7 +311,7 @@ pub(crate) fn schema() -> Value {
                 "arguments":{"type":"object","description":"Parámetros confirmados de la lectura acotada; {} si la función no necesita parámetros. La activación exige este mismo objeto."}
             }},
             "conditions":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":true,"items":{"oneOf":[
-                condition("deadline",json!({"due_at_field":due_field,"status_field":field,"pending_value":{"type":"string","minLength":1,"maxLength":100}}), &["due_at_field","status_field","pending_value"]),
+                condition("deadline",json!({"due_at_field":due_field,"status_field":field,"pending_value":{"type":"string","minLength":1,"maxLength":100},"notify_before_minutes":{"type":"integer","minimum":1,"maximum":525600,"description":"Avisa con esta anticipación. Omite el campo para avisar al vencer. Configura las dos condiciones para recibir ambos avisos."}}), &["due_at_field","status_field","pending_value"]),
                 condition("changed",json!({"field":field}), &["field"]),
                 condition("empty_field",json!({"field":field}), &["field"]),
                 condition("inactivity",json!({"fields":{"type":"array","minItems":1,"maxItems":20,"uniqueItems":true,"items":field},

@@ -9,7 +9,12 @@ use gennie_db::{SqliteConnection, params};
 use serde_json::{Value, json};
 
 enum Fact {
-    Deadline(i64, String),
+    Deadline {
+        id: i64,
+        due: String,
+        advance: bool,
+        subject: Option<String>,
+    },
     Empty(i64, String),
     Inactivity(i64, String),
     Change(i64, String),
@@ -41,12 +46,24 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
             .to_string())
     };
     let (kind, fact_id, sentence, question) = match fact {
-        Fact::Deadline(deadline, due) => (
-            "deadline",
-            deadline,
-            format!("Registré un vencimiento de tarea para el {}.", civil(&due)?),
-            " ¿Sigue pendiente esta tarea?",
-        ),
+        Fact::Deadline {
+            id,
+            due,
+            advance,
+            subject,
+        } => {
+            let subject = subject.map_or_else(
+                || "Un recordatorio pendiente".into(),
+                |title| format!("«{title}»"),
+            );
+            let verb = if advance { "vence" } else { "venció" };
+            (
+                "deadline",
+                id,
+                format!("{subject} {verb} el {}.", civil(&due)?),
+                " ¿Sigue pendiente esta tarea?",
+            )
+        }
         Fact::Empty(fact, field) => (
             "content",
             fact,
@@ -146,8 +163,24 @@ pub(super) fn queue_observation(db: &SqliteConnection, run: i64, plan: &Monitori
     Ok(())
 }
 
-pub(crate) fn queue_deadline(db: &SqliteConnection, run: i64, id: i64, due: String) -> Result<()> {
-    queue(db, run, Fact::Deadline(id, due))
+pub(crate) fn queue_deadline(
+    db: &SqliteConnection,
+    run: i64,
+    id: i64,
+    due: String,
+    advance: bool,
+    subject: Option<String>,
+) -> Result<()> {
+    queue(
+        db,
+        run,
+        Fact::Deadline {
+            id,
+            due,
+            advance,
+            subject,
+        },
+    )
 }
 
 pub(crate) fn queue_semantic(db: &SqliteConnection, run: i64, event: i64) -> Result<()> {
@@ -227,7 +260,8 @@ pub fn permitted(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
         }
     }
     let permitted=match template.kind.as_str() {
-        "deadline" => db.query_row("SELECT EXISTS(SELECT 1 FROM assignment_monitoring_deadlines WHERE id=?1 AND active=1 AND detected_run_id=?2 AND policy_revision IN (?3,?4))",
+        "deadline" => db.query_row("SELECT EXISTS(SELECT 1 FROM assignment_monitoring_deadlines WHERE id=?1 AND active=1 AND detected_run_id=?2 AND policy_revision IN (?3,?4)
+            AND (notify_at IS NULL OR datetime(due_at)>datetime('now')))",
             params![template.id,notice.run_id,notice.policy_revision,latest],|r|r.get(0))?,
         "content" => db.query_row("SELECT EXISTS(SELECT 1 FROM assignment_monitoring_local_facts
             WHERE id=?1 AND recorded_run_id=?2 AND latest_run_id=(SELECT max(id) FROM assignment_execution_runs

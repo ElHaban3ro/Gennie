@@ -91,6 +91,8 @@ type Rows = BTreeMap<String, Option<Row>>;
 struct Row {
     fields: BTreeMap<String, String>,
     local: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_subject: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     context: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "local::Evidence::is_empty")]
@@ -178,10 +180,31 @@ fn project(plan: &Monitoring, observation: Observation, at: &str) -> Result<Opti
     let mut row = Row {
         fields: BTreeMap::new(),
         local: BTreeMap::new(),
+        deadline_subject: None,
         context: BTreeMap::new(),
         local_evidence: local::Evidence::default(),
         since: at.into(),
     };
+    if plan
+        .conditions
+        .iter()
+        .any(|condition| matches!(condition, Condition::Deadline { .. }))
+    {
+        row.deadline_subject = ["title", "titulo"]
+            .into_iter()
+            .filter_map(|field| observation.fields.get(field).and_then(Value::as_str))
+            .map(|title| {
+                title
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .filter(|ch| !ch.is_control())
+                    .take(120)
+                    .collect::<String>()
+            })
+            .find(|title| !title.is_empty());
+    }
     for field in plan.required_fields() {
         let Some(value) = observation
             .fields
@@ -608,6 +631,7 @@ pub(crate) fn commit(
                 key,
                 evidence: row.as_ref().map(|row| deadlines::Evidence {
                     fields: &row.local,
+                    subject: row.deadline_subject.as_deref(),
                     // Antes de comparar, la marca de cada fila corresponde a su página observada.
                     observed_at: &row.since,
                 }),
