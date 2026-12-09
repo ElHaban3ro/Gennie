@@ -13,7 +13,7 @@
 | gennie-transcription | Preferencias, atajo, micrófono, archivos de audio, descarga verificada y helpers Nemotron |
 | gennie-telegram | Recepción HTTPS saliente de texto/adjuntos, catálogo privado de archivos, MCP contextual, usuarios aprobados, contexto por chat/tema y diario de entregas |
 | gennie-proactivity | Cliente de decisiones OpenRouter bajo demanda para Jev y OpenAI, sin rutinas automáticas |
-| gennie-llm | Preferencias, worker de conversación, proceso Codex app-server y thread_id |
+| gennie-llm | Preferencias, worker de conversación, proceso Codex app-server, thread_id y cliente directo de OpenAI Responses |
 | gennie-tts | Preferencias y worker de voz: Kokoro local o Inworld remoto; audio no persistido |
 | gennie-tools | Captura local del escritorio por MCP y almacenamiento temporal privado. [Diseño](../decisions/desktop-capture.md) |
 | gennie-mcp | Biblioteca MCP reutilizable, registro/contexto de cancelación y transporte privado sin datos de negocio |
@@ -26,6 +26,8 @@
 Cada encargo conserva una identidad de instancia independiente de su número y revisión. Los trabajos de preparación usan esa identidad para no confundirse con trabajos de encargos eliminados; los trabajos anteriores solo se asocian si coinciden el origen y el objetivo y su creación es posterior a la del encargo.
 
 El grafo es acíclico; composición en bootstrap. Presence depende de llm para el trait público del diario, core y db. Bootstrap inyecta ese diario y conecta transcription, llm y tts. Los detalles de proveedor no entran en widgets. [Reglas de módulos](../rules/modules.md).
+
+`gennie_llm::openai::Client` ofrece generación de texto independiente por `POST /v1/responses`. Cuando un módulo adopte el cliente, bootstrap puede construirlo con `Client::new(secrets.openai_api_key.as_deref())` e inyectarlo. El módulo llama a `generate_text(model, input, max_output_tokens)` desde su worker y recibe texto y uso de tokens si el proveedor lo informa. Cada solicitud envía `store: false`, con tiempos de espera de red y un límite de tamaño de respuesta. [Código](../../apps/llm/src/openai.rs) · [Referencia de Responses](https://developers.openai.com/api/reference/resources/responses/methods/create).
 
 Presence mantiene las migraciones históricas y catálogo `presence_conversations`, `presence_current_conversation`, `presence_history`; no borrar tablas de apariencia ni alterar checksums por retirar su interfaz. Bootstrap posee `modules`; cada app conserva sus preferencias. Kernel no posee tablas de producto.
 

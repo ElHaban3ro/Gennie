@@ -6,6 +6,7 @@ pub mod delegation;
 #[cfg(test)]
 mod employee_tests;
 pub mod notices;
+pub mod openai;
 mod reply;
 mod settings;
 mod spoken;

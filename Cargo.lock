@@ -750,6 +750,7 @@ dependencies = [
  "gennie-db",
  "gennie-employees",
  "gennie-mcp",
+ "reqwest",
  "serde",
  "serde_json",
 ]

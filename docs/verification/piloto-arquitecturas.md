@@ -47,6 +47,8 @@ El diagrama requiere jerarquía efectiva de agentes: el ingeniero que lanza un s
 
 Se preparó `scripts/probes/pilot_openai_decisions.py`, aislado del producto, con selección validada y captura del uso reportado; dos pruebas simuladas verifican contrato y fallos. **No se ha llamado al servicio real**: `OPENAI_API_KEY` no estaba disponible en el entorno inspeccionado, ni el repositorio identifica otra fuente de clave directa. Tampoco se han implementado o ejecutado todavía los agentes y subagentes reales de esta nueva solicitud. Las seis muestras previas no deben presentarse como resultados de ella. Queda pendiente conectar y verificar el cliente con una clave válida, implementar y observar la jerarquía real, y completar las tres variantes sobre casos equivalentes.
 
+Gennie incorpora un cliente de texto para OpenAI Responses. Esta integración utiliza `POST /v1/responses`. El piloto sigue usando su sonda de `POST /v1/decisions`. [Mapa de módulos](../architecture/modules.md).
+
 ### Seguimiento: 1 de noviembre
 
 El usuario configuró una clave y autorizó la prueba. Una llamada real independiente a Decisions seleccionó `web` y reportó 119 tokens de entrada. El prototipo `pilot_native_agents.py` utiliza Codex con delegación nativa y llama a Decisions desde el coordinador antes de iniciar el arquitecto; no integra todavía la clasificación de estancamiento de Decisions, ni implementa Goal Mode nativo.
