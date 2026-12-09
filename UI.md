@@ -22,4 +22,4 @@ Las fichas agrupan las acciones relacionadas en menús con nombre. Guardar, crea
 
 ## Integración
 
-`apps/dashboard` produce el ejecutable `gennie` y empaqueta los recursos de React, ShadCN y Geist. Las operaciones usan JSON del mismo origen y una cola acotada hacia la API Rust de bootstrap. El servidor verifica Host y origen, no admite CORS y no accede directamente a SQLite. La política de acceso es independiente del transporte y puede exigir una credencial efímera en el modo opcional.
+`apps/dashboard` produce el ejecutable `gennie` y empaqueta los recursos de React, ShadCN, Inter, Manrope y Geist Mono. El dashboard usa el fondo oscuro y los acentos amarillos del landing de Gennie. Las operaciones usan JSON del mismo origen y una cola acotada hacia la API Rust de bootstrap. El servidor verifica Host y origen, no admite CORS y no accede directamente a SQLite. La política de acceso es independiente del transporte y puede exigir una credencial efímera en el modo opcional.

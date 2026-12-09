@@ -227,7 +227,7 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
     </div>}</RowActions>
   }
 
-  return <Card className="surface grid h-[min(76dvh,42rem)] min-h-105 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-[calc(100dvh-174px)]">
+  return <Card className="surface grid h-[min(76dvh,42rem)] min-h-105 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-[calc(100dvh-186px)]">
     <div className="surface-header">
       <div className="flex min-w-0 items-center gap-2.5">
         <AssistantAvatar assistant={assistant} />
@@ -260,21 +260,21 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
         </Fragment>)}
         {emptySession && assistant.active_id && assistant.active_session_started_at &&
           divider(assistant.active_id, assistant.active_session_started_at)}
-        {reply && <div className="message-content max-w-[88%] rounded-lg border bg-[#fafafa] p-3 leading-relaxed" aria-live="off"><SafeMarkdown text={reply} /></div>}
+        {reply && <div className="message-content max-w-[88%] rounded-lg border bg-muted p-3 leading-relaxed" aria-live="off"><SafeMarkdown text={reply} /></div>}
       </div>
     </div>
-    <div className="border-t bg-[#fafafa] p-3">
+    <div className="border-t bg-muted p-3">
       {!assistant.enabled || !snapshot.chat_available ? <p className="subtle text-xs">{assistant.enabled ? "El servicio de conversación está desactivado." : "Este asistente está desactivado."}</p>
         : assistant.active_chat_deleted ? <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="subtle text-xs">Abre una sesión para volver a escribirle a {assistant.name}.</span>
           <Button variant="outline" size="sm" disabled={busy} onClick={onNew}><Plus /> Nuevo chat</Button>
         </div> : <form className="grid gap-2" onSubmit={event => { event.preventDefault(); void submit() }}>
-          {draft.quote && <div className="subtle flex items-center gap-2 rounded border bg-white px-2 py-1 text-xs">
+          {draft.quote && <div className="subtle flex items-center gap-2 rounded border bg-background px-2 py-1 text-xs">
             <Reply size={14} /><span className="min-w-0 flex-1 truncate">{draft.quote.text}</span>
             <Button variant="ghost" size="icon-xs" type="button" aria-label="Quitar cita" onClick={() => onEdit({ ...draft, quote: null })}><X /></Button>
           </div>}
           <Textarea ref={composer} value={draft.text} onChange={event => onEdit({ ...draft, text: event.target.value })}
-            aria-label="Mensaje" placeholder={`Escribe a ${assistant.name}…`} className="min-h-16 max-h-36 resize-y bg-white"
+            aria-label="Mensaje" placeholder={`Escribe a ${assistant.name}…`} className="min-h-16 max-h-36 resize-y bg-background"
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
@@ -304,7 +304,7 @@ function MessageRow({ message, assistant, zone, onQuote }: { message: Message; a
     <div className={`grid gap-1.5 ${user ? "justify-items-end" : "justify-items-start"}`}>
       <div className="flex items-center gap-2 text-xs"><span className="font-medium">{label}</span><span className="mono-data subtle">{date(message.created_at, zone)}</span>
         {control}</div>
-      <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "bg-[#eff5ff]" : "bg-[#fafafa]"}`}>
+      <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "border-highlight bg-accent" : "bg-muted"}`}>
         {message.quote && <blockquote className="line-clamp-3">{message.quote.text}</blockquote>}
         {user ? <p className="whitespace-pre-wrap">{message.text}</p> : <SafeMarkdown text={message.text} />}
         {message.interruption && <div className="mt-2"><Status label={message.interruption === "cancelled" ? "Detenida" : "Interrumpida"} tone={message.interruption === "failed" ? "error" : "neutral"} /></div>}

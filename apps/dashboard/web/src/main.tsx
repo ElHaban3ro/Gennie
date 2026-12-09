@@ -1,4 +1,4 @@
-import "@fontsource-variable/geist/wght.css"
+import "@fontsource-variable/inter/wght.css"
 import "@fontsource-variable/geist-mono/wght.css"
 import "./index.css"
 import { useCallback, useEffect, useRef, useState } from "react"
@@ -209,22 +209,22 @@ function App() {
   )
 
   return <div className="grid h-dvh grid-cols-[58px_minmax(0,1fr)] overflow-hidden md:grid-cols-[188px_minmax(0,1fr)]">
-    <aside className="flex h-full min-h-0 flex-col border-r bg-[#f7f7f7]">
+    <aside className="flex h-full min-h-0 flex-col border-r bg-card">
       <div className="flex h-13 shrink-0 items-center justify-center border-b md:justify-start md:px-3.5">
         <Button variant="ghost" className="h-9 justify-start gap-2.5 px-1.5 hover:bg-transparent" onClick={() => navigate("overview")} aria-label="Gennie, resumen">
-          <span className="grid size-7 place-items-center rounded-[7px] bg-[#181818] text-[16px] font-semibold tracking-tight text-white">G</span>
-          <span className="hidden text-[15px] font-semibold tracking-tight md:block">Gennie</span>
+          <span className="grid size-7 place-items-center rounded-full border border-highlight bg-accent text-base font-bold tracking-tight text-primary">G</span>
+          <span className="hidden font-sans text-lg font-[760] tracking-[-0.026em] md:block">Gennie<span className="text-primary">.</span></span>
         </Button>
       </div>
       <nav className="flex min-h-0 flex-1 flex-col" aria-label="Navegación principal">
         <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
-          <Button ref={search} variant="outline" className="h-8 w-full justify-center bg-white px-2.5 text-xs text-muted-foreground md:justify-start"
+          <Button ref={search} variant="outline" className="h-8 w-full justify-center px-2.5 text-xs text-muted-foreground md:justify-start"
             onClick={() => setPalette(true)} aria-label="Buscar en Gennie">
             <Search /><span className="hidden md:block">Buscar</span>
-            <kbd className="mono-data ml-auto hidden rounded border bg-[#fafafa] px-1 md:block">{mac ? "⌘K" : "Ctrl K"}</kbd>
+            <kbd className="mono-data ml-auto hidden rounded border bg-muted px-1 md:block">{mac ? "⌘K" : "Ctrl K"}</kbd>
           </Button>
           <div className="mt-5 grid gap-0.5">
-            <p className="subtle mb-1 hidden px-2 text-[11px] font-medium md:block">Espacio de trabajo</p>
+            <p className="subtle mb-1.5 hidden px-2 text-[10px] font-semibold tracking-[0.12em] uppercase md:block">Espacio de trabajo</p>
             {navigation.slice(0, 5).map(id => <NavItem key={id} id={id} selected={page === id} onClick={() => navigate(id)} />)}
           </div>
         </div>
@@ -235,7 +235,7 @@ function App() {
     </aside>
 
     <div className="flex min-h-0 min-w-0 flex-col">
-      <header className="flex h-13 shrink-0 items-center gap-3 border-b bg-white px-2 sm:px-4 md:px-6">
+      <header className="flex h-13 shrink-0 items-center gap-3 border-b bg-card px-2 sm:px-4 md:px-6">
         <div className="hidden min-w-0 items-center gap-2 text-xs sm:flex">
           <span className="subtle hidden lg:inline">Espacio de trabajo</span><ChevronRight size={12} className="subtle hidden lg:block" /><span className="truncate font-medium">{pages[page].label}</span>
         </div>
@@ -258,11 +258,11 @@ function App() {
           <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || !assistant?.enabled || busy || snapshot.busy} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
         </div>
       </header>
-      <main ref={main} className="min-h-0 flex-1 overflow-auto" id="main">
+      <main ref={main} className="workspace min-h-0 flex-1 overflow-auto" id="main">
         <div className="mx-auto max-w-390 px-4 pt-6 pb-8 md:px-6">
-          <div className="mb-5 flex items-center justify-between gap-3">
-            <h1 className="text-[27px] leading-tight font-semibold tracking-[-0.035em]">{title}</h1>
-            {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-md border bg-white px-2 py-1">{snapshot.timezone}</span>}
+          <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <h1 className="page-title">{title}</h1>
+            {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-full border bg-card px-2.5 py-1">{snapshot.timezone}</span>}
           </div>
           {!snapshot && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
           {snapshot && <>
@@ -364,9 +364,9 @@ function App() {
 
 function NavItem({ id, selected, onClick }: { id: Page; selected: boolean; onClick: () => void }) {
   const { label, icon: Icon } = pages[id]
-  return <Button variant={selected ? "secondary" : "ghost"} size="sm" aria-current={selected ? "page" : undefined}
+  return <Button variant="ghost" size="sm" aria-current={selected ? "page" : undefined}
     aria-label={label} title={label} onClick={onClick}
-    className={`w-full justify-center px-2 md:justify-start ${selected ? "bg-[#eaeaea] font-semibold" : "text-[#464646]"}`}>
+    className="w-full justify-center px-2 text-muted-foreground aria-[current=page]:bg-accent aria-[current=page]:text-primary md:justify-start">
     <Icon /><span className="hidden md:inline">{label}</span>
   </Button>
 }

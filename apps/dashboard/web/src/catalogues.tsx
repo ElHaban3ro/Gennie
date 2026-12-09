@@ -411,7 +411,7 @@ export function Employees({ assistants }: { assistants: AssistantChat[] }) {
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && (!data.profiles?.length
         ? <Empty icon={Users} title="Sin perfiles disponibles" />
         : <Table>
-          <TableHeader className="bg-[#fafafa]"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
+          <TableHeader className="bg-muted"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
           <TableBody>{data.profiles.map(item => {
             const name = item.name || item.id
             const open = () => edit(item)

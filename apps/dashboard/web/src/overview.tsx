@@ -57,9 +57,11 @@ export function Empty({ icon: Icon = Inbox, title, description, action }: {
 export function AssignmentTable({ items, zone, onOpen, actionsFor, empty }: {
   items: Assignment[]; zone: string; onOpen: (item: Assignment) => void; actionsFor: (item: Assignment) => RowAction[]; empty: React.ReactNode
 }) {
+  if (!items.length) return empty
+
   return <Table className="min-w-115 table-fixed">
     <colgroup><col /><col className="w-27" /><col className="w-39" /><col className="w-12" /></colgroup>
-    <TableHeader className="bg-[#fafafa]">
+    <TableHeader className="bg-muted">
       <TableRow className="hover:bg-transparent">
         <TableHead className="h-9 min-w-40 pl-4 text-xs text-muted-foreground">Encargo</TableHead>
         <TableHead className="h-9 text-xs text-muted-foreground">Estado</TableHead>
@@ -68,7 +70,6 @@ export function AssignmentTable({ items, zone, onOpen, actionsFor, empty }: {
       </TableRow>
     </TableHeader>
     <TableBody>
-      {!items.length && <TableRow className="hover:bg-transparent"><TableCell colSpan={4} className="p-0">{empty}</TableCell></TableRow>}
       {items.map(item => {
         const [label, tone] = assignmentStates[item.status ?? ""] ?? ["Sin estado", "neutral"]
         const open = () => onOpen(item)
@@ -165,7 +166,7 @@ export function Services({ snapshot, onConnect, onSettings, showConversationMode
       </div>)}
     </div>
     {hasConversation && snapshot.connection === "Sin conectar" && <div className="border-t px-3.5 py-2.5">
-      <Button size="sm" variant="outline" className="w-full bg-white" disabled={busy} onClick={onConnect}>Conectar Codex <ArrowRight /></Button>
+      <Button size="sm" variant="outline" className="w-full" disabled={busy} onClick={onConnect}>Conectar Codex <ArrowRight /></Button>
     </div>}
   </Card>
 }
@@ -206,14 +207,14 @@ export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpen
   const priority = [...snapshot.assignments].sort((a, b) =>
     Number(b.status === "active") - Number(a.status === "active") || b.updated_at.localeCompare(a.updated_at))
   return <div className="grid gap-5">
-    <Card className="surface grid grid-cols-3 divide-x" aria-label="Resumen del espacio">
+    <Card className="surface overview-metrics grid grid-cols-1 divide-y sm:grid-cols-3 sm:divide-x sm:divide-y-0" aria-label="Resumen del espacio">
       {[
         { name: "Encargos activos", icon: ClipboardList, value: snapshot.assignments_enabled ? String(active.length) : "—", detail: snapshot.assignments_enabled ? `${snapshot.assignments.length} registrados` : "Módulo desactivado", action: onAssignments },
         { name: "Próxima ejecución", icon: CalendarClock, value: upcoming?.next ? date(upcoming.next, snapshot.timezone) : "Sin programar", detail: upcoming?.title || "Encargos", action: upcoming ? () => onOpenAssignment(upcoming) : onAssignments },
         { name: "Asistentes", icon: MessageSquareText, value: String(snapshot.assistant_chats.length), detail: "Conversaciones", action: onChats },
-      ].map(({ name, icon: Icon, value, detail, action }) => <Button key={name} variant="ghost" className="group h-auto min-w-0 flex-col items-start gap-2 rounded-none px-4 py-3.5 text-left hover:bg-[#fafafa]" onClick={action}>
-        <span className="subtle flex w-full items-center gap-2 text-xs font-medium"><Icon size={14} /><span className="truncate">{name}</span><ArrowUpRight size={13} className="ml-auto shrink-0 opacity-50 group-hover:opacity-100" /></span>
-        <span className="max-w-full truncate text-xl leading-6 font-semibold tracking-tight tabular-nums">{value}</span>
+      ].map(({ name, icon: Icon, value, detail, action }) => <Button key={name} variant="ghost" className="group h-auto min-w-0 flex-col items-start gap-1.5 rounded-none px-4 py-3 text-left sm:gap-2 sm:py-4" onClick={action}>
+        <span className="subtle flex w-full items-center gap-2 text-xs font-medium"><Icon size={14} /><span className="truncate">{name}</span><ArrowUpRight size={13} className="ml-auto shrink-0 opacity-60 group-hover:text-primary group-hover:opacity-100" /></span>
+        <span className="max-w-full truncate text-[clamp(1.15rem,2.15vw,1.85rem)] leading-tight font-[760] tracking-[-0.045em] text-primary tabular-nums">{value}</span>
         <span className="subtle max-w-full truncate text-xs font-normal">{detail}</span>
       </Button>)}
     </Card>

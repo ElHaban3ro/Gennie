@@ -15,7 +15,7 @@ export function AssistantAvatar({ assistant }: { assistant: AssistantChat }) {
     return () => { current = false }
   }, [assistant.id, revision])
 
-  return <span className="grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg border bg-[#f7f7f7] text-muted-foreground">
+  return <span className="grid size-8 shrink-0 place-items-center overflow-hidden rounded-lg border bg-muted text-muted-foreground">
     {image && image.revision === revision
       ? <img className="size-full object-cover" alt="" src={`data:image/png;base64,${image.data}`} />
       : <Bot size={16} aria-hidden />}
