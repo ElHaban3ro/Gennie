@@ -131,6 +131,23 @@ impl Policy {
             && self.assignment.document.follow_up.is_some()
             && self.trigger == Trigger::Preparation
     }
+
+    fn inherits_contextual_notice(&self, previous: &Self) -> bool {
+        let same_scope = self
+            .assignment
+            .document
+            .follow_up
+            .as_ref()
+            .zip(previous.assignment.document.follow_up.as_ref())
+            .is_some_and(|(current, saved)| current.scope == saved.scope);
+        previous.contextual_notice
+            && self.delivery == previous.delivery
+            && self.target == previous.target
+            && self.arguments == previous.arguments
+            && self.route == previous.route
+            && self.assignment.document.authorization == previous.assignment.document.authorization
+            && same_scope
+    }
 }
 
 /// Otra llamada ocupa la función y esta solicitud no llegó a enviarse.

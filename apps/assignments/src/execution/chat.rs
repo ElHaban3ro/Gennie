@@ -13,8 +13,7 @@ struct Activation {
     expected_policy_revision: u32,
     target: Target,
     arguments: Value,
-    #[serde(default = "delivery_trigger")]
-    trigger: Trigger,
+    trigger: Option<Trigger>,
     #[serde(default = "default_dst")]
     dst: DstPolicy,
     #[serde(default = "skip_missed")]
@@ -22,9 +21,6 @@ struct Activation {
     #[serde(default = "lateness")]
     max_lateness_minutes: u32,
     until: Option<String>,
-}
-fn delivery_trigger() -> Trigger {
-    Trigger::Delivery
 }
 fn default_dst() -> DstPolicy {
     DstPolicy {
@@ -66,7 +62,7 @@ pub fn tools(provider: Provider, origin: ScopedOrigin) -> Vec<Tool> {
     let activation = Tool {
         definition: definition(
             "assignments_execution_activate",
-            "Activa o reconfigura la ejecución local de un encargo por petición del usuario desde este chat. Una petición aceptada de informe periódico con horario autoriza completar el flujo sin pedir que vaya a Encargos: registra, prepara/verifica, vincula method y activa aquí. Consulta antes assignments_get, el catálogo del plugin y assignments_execution_policies; usa sus revisiones reales. No inventes parámetros ni funciones. El host fija los avisos a esta sesión, no aceptas un destino arbitrario. Reutiliza el horario del documento; esta llamada no ejecuta la función ahora. Para monitoring v1 usa trigger=preparation y exactamente source.arguments. Si falla el preflight, explica los campos o permisos que faltan. Confirma la programación a partir de id, revision, state y next_at del recibo. processing=observing confirma el sondeo y el registro de novedades. Los avisos locales usan la plantilla acordada si el plan permite notify_template. Las novedades semánticas pueden valorarse con el proveedor y los campos autorizados del plan. Para acompañamiento continuo con follow_up e interval_minutes, usa trigger=preparation: revisa al ritmo guardado y el bot decide si hace falta avisar. Para entregas a una hora concreta usa trigger=delivery. Por defecto misfire=skip_missed, retraso máximo=5 minutos, DST=earlier/skip, sin vencimiento. Puedes fijar estas opciones según lo acordado. Confirma activación y próxima fecha solo tras éxito; Gennie debe permanecer abierto. Función no verificada, permisos ausentes, método pendiente o incertidumbre previa impiden activar. No es una herramienta para reconciliar efectos inciertos. Si el constructor sigue trabajando, termina este turno y deja libre el chat: la continuación en segundo plano completará la activación autorizada cuando se publique el plugin. No confundas registro o publicación con activación.",
+            "Activa o reconfigura la ejecución local de un encargo por petición del usuario desde este chat. Una petición aceptada de informe periódico con horario autoriza completar el flujo sin pedir que vaya a Encargos: registra, prepara/verifica, vincula method y activa aquí. Consulta antes assignments_get, el catálogo del plugin y assignments_execution_policies; usa sus revisiones reales. No inventes parámetros ni funciones. El host fija los avisos a esta sesión, no aceptas un destino arbitrario. Reutiliza el horario del documento; esta llamada no ejecuta la función ahora. Para monitoring v1 usa trigger=preparation y exactamente source.arguments. Si falla el preflight, explica los campos o permisos que faltan. Confirma la programación a partir de id, revision, state y next_at del recibo. processing=observing confirma el sondeo y el registro de novedades. Las novedades semánticas se clasifican solo con Decisions, usando el proveedor y los campos autorizados del plan. Solo una intervención elegida puede reservar una redacción. Las plantillas de hechos y vencimientos se componen localmente. Si omites trigger, el host usa preparación cuando el documento tenga follow_up o monitoring, y entrega en los demás casos. En un seguimiento nuevo con criterios contextuales el host habilita Decisions por defecto. Al reprogramar conserva el permiso si coinciden la fuente, el alcance y el destino. El recibo indica el permiso en guide_authorized. Para vencimientos y avisos locales, usa monitoring v1 con la fuente y las condiciones acordadas. Para entregas a una hora concreta usa trigger=delivery. Por defecto misfire=skip_missed, retraso máximo=5 minutos, DST=earlier/skip, sin vencimiento. Puedes fijar estas opciones según lo acordado. Confirma activación y próxima fecha solo tras éxito; Gennie debe permanecer abierto. Función no verificada, permisos ausentes, método pendiente o incertidumbre previa impiden activar. No es una herramienta para reconciliar efectos inciertos. Si el constructor sigue trabajando, termina este turno y deja libre el chat: la continuación en segundo plano completará la activación autorizada cuando se publique el plugin. No confundas registro o publicación con activación.",
             json!({
                 "assignment":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"instance_id":{"type":"string","minLength":32,"maxLength":32},"revision":{"type":"integer","minimum":1}},"required":["id","instance_id","revision"],"additionalProperties":false},
                 "expected_policy_revision":{"type":"integer","minimum":0},
@@ -87,11 +83,27 @@ pub fn tools(provider: Provider, origin: ScopedOrigin) -> Vec<Tool> {
             let request: Activation = serde_json::from_value(value)?;
             let controller = activate()?;
             let delivery = destination(&controller, &activate_origin)?;
+            let trigger = match request.trigger {
+                Some(trigger) => trigger,
+                None => {
+                    let document = controller
+                        .0
+                        .store
+                        .execution_assignment(&request.assignment)?
+                        .document;
+                    if document.follow_up.is_some() || document.monitoring.is_some() {
+                        Trigger::Preparation
+                    } else {
+                        Trigger::Delivery
+                    }
+                }
+            };
             let mut result = controller.configure_from_chat(Configure {
+                // El host aplica el permiso por defecto al guardar una política nueva.
                 contextual_notice: false,
                 assignment: request.assignment,
                 expected_policy_revision: request.expected_policy_revision,
-                trigger: request.trigger,
+                trigger,
                 dst: request.dst,
                 target: request.target,
                 arguments: request.arguments,
@@ -133,7 +145,7 @@ pub fn tools(provider: Provider, origin: ScopedOrigin) -> Vec<Tool> {
                 let reference = &p["configuration"]["assignment"];
                 json!({"id":p["id"],"revision":p["revision"],"enabled":p["enabled"],"state":p["state"],"next_at":p["next_at"],"current":p["current"],"running":p["running"],
                     "trigger":p["configuration"]["trigger"],"target":p["configuration"]["target"],"assignment":{"id":reference["id"],"instance_id":reference["instance_id"],"revision":reference["revision"]},
-                    "delivers_here":p["configuration"]["delivery"]==json!(delivery),"last_review_at":p["last_review_at"],"last_attempt":p["last_attempt"],"block_reason":p["block_reason"],"plan_version":p["plan_version"],"processing":p["processing"],"next_deadline":p["next_deadline"]})
+                    "delivers_here":p["configuration"]["delivery"]==json!(delivery),"last_review_at":p["last_review_at"],"last_attempt":p["last_attempt"],"block_reason":p["block_reason"],"plan_version":p["plan_version"],"processing":p["processing"],"guide_authorized":p["guide_authorized"],"next_deadline":p["next_deadline"]})
             }).collect::<Vec<_>>();
             Ok(
                 json!({"policies":rows,"runner_active":result["runner_active"],"storage_failed":result["storage_failed"]}),

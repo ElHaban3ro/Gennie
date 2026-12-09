@@ -1287,6 +1287,7 @@ fn chat_activation_schedules_delivers_once_and_pauses_without_ui() {
     .unwrap();
     assert_eq!(active["execution_activated"], true);
     assert_eq!(active["enabled"], true);
+    assert_eq!(active["guide_authorized"], false);
     assert_eq!(active["next_at"], "2026-10-29T13:00:00Z");
     assert_eq!(runtime.effects.load(Ordering::SeqCst), 0);
     assert!(
@@ -1399,6 +1400,83 @@ fn chat_activation_cannot_bypass_document_changes_or_uncertain_effects() {
 }
 
 #[test]
+fn chat_follow_up_defaults_to_decisions_and_keeps_the_saved_permission() {
+    let (controller, clock, runtime, mut reference) = setup();
+    let mut document = controller.0.store.get(reference.id).unwrap().document;
+    document.follow_up = Some(crate::FollowUpPolicy {
+        scope: "Cambios en una lista ficticia".into(),
+        signals: vec!["Investigaciones pendientes".into()],
+        decision_guidance: "Ofrece ayuda con un siguiente paso concreto".into(),
+        recontact_interval_minutes: None,
+        action_scope: None,
+    });
+    reference.revision = controller
+        .0
+        .store
+        .update(reference.id, reference.revision, document)
+        .unwrap()
+        .revision;
+    runtime.guide_ready.store(false, Ordering::SeqCst);
+    let tools = chat_tools(&controller, Some(1));
+    let activate = |revision| {
+        let mut input = chat_activation(&reference);
+        input["expected_policy_revision"] = revision;
+        chat_call(&tools, "assignments_execution_activate", input).unwrap()
+    };
+    let policy = activate(json!(0));
+    assert_eq!(policy["guide_authorized"], true);
+    assert_eq!(policy["configuration"]["contextual_notice"], true);
+    assert_eq!(policy["configuration"]["trigger"], "preparation");
+    assert_eq!(runtime.effects.load(Ordering::SeqCst), 0);
+
+    let rescheduled = activate(policy["revision"].clone());
+    assert_eq!(rescheduled["id"], policy["id"]);
+    assert_eq!(rescheduled["guide_authorized"], true);
+    let listed = chat_call(
+        &tools,
+        "assignments_execution_policies",
+        json!({"assignment_id": reference.id}),
+    )
+    .unwrap();
+    assert_eq!(listed["policies"][0]["guide_authorized"], true);
+    clock.fetch_add(60, Ordering::SeqCst);
+    assert!(controller.step().unwrap());
+    let notice = controller.0.store.next_execution_notice().unwrap().unwrap();
+    assert!(notice.guidance.as_ref().unwrap().use_remote_guide);
+    assert!(
+        controller
+            .0
+            .store
+            .contextual_notice_permitted(notice.run_id, &notice.destination)
+            .unwrap()
+    );
+
+    let revoked = controller.request(json!({"action":"revoke_guide","policy_id":policy["id"],"expected_revision":rescheduled["revision"]})).unwrap();
+    runtime.guide_ready.store(true, Ordering::SeqCst);
+    let resumed = activate(revoked["revision"].clone());
+    assert_eq!(resumed["guide_authorized"], false);
+    assert_eq!(resumed["configuration"]["contextual_notice"], false);
+    assert!(
+        !controller
+            .0
+            .store
+            .contextual_notice_permitted(notice.run_id, &notice.destination)
+            .unwrap()
+    );
+
+    let mut config = configuration(reference.clone());
+    config.expected_policy_revision = resumed["revision"].as_u64().unwrap() as u32;
+    config.contextual_notice = true;
+    config.delivery = Some(notice.destination.clone());
+    let authorized = controller.configure(config).unwrap();
+    let mut other_source = chat_activation(&reference);
+    other_source["expected_policy_revision"] = authorized["revision"].clone();
+    other_source["arguments"] = json!({"list":"otra lista ficticia"});
+    let changed = chat_call(&tools, "assignments_execution_activate", other_source).unwrap();
+    assert_eq!(changed["guide_authorized"], false);
+}
+
+#[test]
 fn preparation_delivers_contextual_history_to_its_bot_without_remote_guide() {
     let (controller, clock, runtime, reference) = setup();
     let mut row = controller.0.store.get(reference.id).unwrap();
@@ -1426,6 +1504,8 @@ fn preparation_delivers_contextual_history_to_its_bot_without_remote_guide() {
     runtime.guide_ready.store(false, Ordering::SeqCst);
     let destination = runtime.notice_origin(None).unwrap();
     configuration.delivery = Some(destination.clone());
+    let saved_locally = controller.configure(configuration.clone()).unwrap();
+    configuration.expected_policy_revision = saved_locally["revision"].as_u64().unwrap() as u32;
     let policy = controller.configure_from_chat(configuration).unwrap();
     runtime.busy_preparing.store(true, Ordering::SeqCst);
     clock.fetch_add(60, Ordering::SeqCst);

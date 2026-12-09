@@ -109,7 +109,7 @@ fn present(c: &SqliteConnection, id: &str) -> Result<Value> {
         json!({"id":id,"revision":revision,"enabled":enabled,"state":state,"next_at":next,"current":current,"running":running,"configuration":policy,
         "last_review_at":last_review_at,"last_attempt":last_attempt,"block_reason":block_reason,
         "plan_version":monitoring.map(|plan| plan.version),"processing":monitoring.map(|_| "observing"),
-        "guide_authorized":monitoring.is_some_and(|plan| plan.guide_authorized()),
+        "guide_authorized":monitoring.map_or(policy.contextual_notice, |plan| plan.guide_authorized()),
         "guide_provider":monitoring.and_then(|plan| plan.guide_provider)}),
     )
 }
@@ -267,7 +267,7 @@ impl Store {
     }
     pub(super) fn save_execution(
         &self,
-        policy: Policy,
+        mut policy: Policy,
         expected: u32,
         enabled: bool,
         next: i64,
@@ -283,7 +283,9 @@ impl Store {
                 if pending {return Err("Revisa los intentos inciertos de esta configuración antes de sustituir su función".into());}
                 let running:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM assignment_execution_runs WHERE policy_id=?1 AND state IN ('reserved','running'))",[&id],|r|r.get(0))?;
                 if running {return Err("Espera a que termine la ejecución antes de cambiar su función o parámetros".into());}
-                if policy.assignment.document.monitoring.is_some() {
+                if policy.contextual_follow_up() {
+                    policy.contextual_notice = policy.inherits_contextual_notice(&version(&tx, &id, revision)?);
+                } else if policy.assignment.document.monitoring.is_some() {
                     let previous=version(&tx,&id,revision)?;
                     let changed_source=previous.target!=policy.target || previous.arguments!=policy.arguments;
                     work::cancel_pending(&tx, &policy.assignment.instance_id, changed_source)?;
@@ -291,6 +293,9 @@ impl Store {
                 (id,revision.checked_add(1).ok_or("Revisión agotada")?)
             }else{
                 if expected!=0 {return Err("La configuración ya no existe".into());}
+                if policy.contextual_follow_up() {
+                    policy.contextual_notice = true;
+                }
                 (tx.query_row("SELECT lower(hex(randomblob(16)))",[],|r|r.get::<_,String>(0))?,1)
             };
             let state=if enabled {"active"}else{"paused"};
