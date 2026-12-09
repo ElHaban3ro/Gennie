@@ -117,11 +117,11 @@ Las regresiones de seguimiento ejecutable cubren el aviso único de un día comp
 
 Para una lectura con diez oportunidades elegidas y un vencimiento, comprueba un solo resumen recuperable y el aviso inmediato del vencimiento. La regresión de LLM comprueba una entrega con redacción y el registro en Actividad si la redacción se omite y conserva la idempotencia del buzón.
 
-Para los vencimientos con redacción autorizada, comprueba la procedencia de los campos, el cupo explícito, la retirada del permiso durante el turno y el recibo sin mensaje cuando falla el proveedor. Comprueba que el contexto de estilo use avisos entregados de la misma versión y sesión, y que la pregunta pueda abrir el mensaje. La sonda optativa `real_deadline_reaches_the_origin_as_a_contextual_message` usa una base temporal y dos turnos de Codex para comprobar la referencia al aviso y observar si varían la apertura, la pregunta y su posición. Telegram queda desactivado en esa sonda.
+Para los vencimientos con redacción autorizada, comprueba la procedencia de los campos, la reserva única, la retirada del permiso durante el turno y el recibo sin mensaje cuando falla el proveedor. Comprueba que el contexto de estilo use avisos entregados de la misma versión y sesión, y que la pregunta pueda abrir el mensaje. La sonda optativa `real_deadline_reaches_the_origin_as_a_contextual_message` usa una base temporal y dos turnos de Codex para comprobar la referencia al aviso y observar si varían la apertura, la pregunta y su posición. Telegram queda desactivado en esa sonda.
 
 ### Banco reproducible de proactividad
 
-`proactive_database_simulation` verifica 128 Encargos ficticios sobre SQLite y el Runner real con reloj controlado. Cruza correo, soporte, grupos, recordatorios, proyectos, facturación y calendario con vencimientos, aviso previo, fecha de día completo, cambios, falta de datos, inactividad, importancia contextual, ausencia de consentimiento, lecturas incompletas, presupuesto agotado y propuestas de acción. Conserva el plan, las entradas, el oráculo esperado y los recibos observados por caso. El Guía simulado usa decisiones reproducibles. Para medir el criterio del Guía remoto, ejecutar aparte `real_decisions_for_source_criteria_with_synthetic_messages`.
+`proactive_database_simulation` verifica Encargos ficticios sobre SQLite y el Runner real con reloj controlado. Cruza correo, soporte, grupos, recordatorios, proyectos, facturación y calendario con vencimientos, aviso previo, fecha de día completo, cambios, falta de datos, inactividad, importancia contextual, ausencia de consentimiento, lecturas incompletas y propuestas de acción. Conserva el plan, las entradas, el oráculo esperado y los recibos observados por caso. El Guía simulado usa decisiones reproducibles. Para medir el criterio del Guía remoto, ejecutar aparte `real_decisions_for_source_criteria_with_synthetic_messages`.
 
 Para conservar la base de pruebas, indicar un archivo nuevo en un directorio existente. Cada reproducción parte de una base en memoria.
 
@@ -138,7 +138,7 @@ ORDER BY source, scenario;
 
 Los avisos del banco quedan en la cola local y los escalamientos conservan un recibo de entrega simulada. Los Encargos exportados quedan pausados. Los estados `passed` comparan el comportamiento del Runner con el oráculo del caso. El oráculo exige un borrador contextual para cada aviso nuevo y cero valores en `observed.fixed_texts`. El banco no accede a cuentas ni envía mensajes.
 
-El recorrido de oportunidades individuales autoriza la redacción de una intervención elegida después de 30 redacciones previas, y rechaza reservar un segundo turno para la misma intervención. Una prueba separada cubre un cupo de redacción explícito de cero. La prueba del buzón exige una pregunta concreta en la muestra de búsqueda y conserva el resultado en Actividad si no se pudo redactar. La sonda optativa `real_guide_escalation_delivers_via_codex_with_separate_usage` admite `GENNIE_PROBE_DECISIONS_ITEM=1` para ensayar el caso ficticio con OpenAI directo y un turno aislado de Codex. Usa `GENNIE_PROBE_DECISIONS_ENV` para señalar la configuración autorizada.
+El recorrido de oportunidades individuales autoriza valoraciones y redacciones después de 30 intervenciones previas y rechaza una segunda reserva para la misma novedad. Un plan con un cupo histórico también admite nuevas valoraciones y redacciones. Una edición de redacción conserva la referencia y el vencimiento previo, y la primera lectura tras reactivar solo valora el recordatorio nuevo. La prueba del buzón exige una pregunta concreta en la muestra de búsqueda y conserva el resultado en Actividad si no se pudo redactar. La sonda optativa `real_guide_escalation_delivers_via_codex_with_separate_usage` admite `GENNIE_PROBE_DECISIONS_ITEM=1` para ensayar el caso ficticio con OpenAI directo y un turno aislado de Codex. Usa `GENNIE_PROBE_DECISIONS_ENV` para señalar la configuración autorizada.
 
 La reconciliación de arranque se verifica con SQLite temporal: estados por fuente y revisión, exclusión de escritorio, conservación de trabajos existentes y continuación cuando la cola llena libera espacio. El widget comprueba la presentación de acceso pendiente y soporte de escritorio. Estas pruebas no ejecutan el constructor ni prueban una cuenta o una ventana nativa.
 
@@ -803,6 +803,8 @@ La espera de construcción se verifica con estado pendiente, retorno por interve
 
 
 ## Telegram como entrada al mismo Gennie
+
+La regresión del escalamiento simula un fallo de redacción y verifica el respaldo con un plazo confirmado, el descarte si falta el estado pendiente o cambia la época y la ausencia de reenvío al reabrir. La sonda del dashboard cruza el recibo del Guía con el del buzón del Asistente. El transporte controlado de Telegram comprueba el chat, el tema y la deduplicación de los avisos autónomos.
 
 Telegram integrado: probar perfil predeterminado idéntico al bot, entrada literal, mismo diario/contexto, aislamiento de hilos por usuario/tema, chat local activo intacto y cancelación al esperar otro turno. Verificar encolado/cursor atómicos, división UTF-16 de informes completos, bloqueo de usuario e incertidumbre sin reenvíos. Mantener separadas estas pruebas controladas de una campaña real por Telegram.
 

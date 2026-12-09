@@ -516,6 +516,95 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
 }
 
 #[test]
+fn a_confirmed_deadline_notice_reaches_its_telegram_topic_once() {
+    let store = setup(Database::memory().unwrap());
+    approve(&store);
+    let presence = gennie_presence::PresenceModule::default();
+    store.0.migrate("presence", presence.migrations()).unwrap();
+    let journal = presence.conversation_journal(store.0.clone());
+    let thread = "deadline-test-thread";
+    store
+        .ingest(BOT, &[update(10, ALICE, Some(9), "Revisa el vencimiento")])
+        .unwrap();
+    let job = store.claim(BOT, false).unwrap().unwrap();
+    let request = store.channel_request(BOT, &job).unwrap();
+    store
+        .0
+        .with_connection(|c| journal.activate_channel(c, &request.channel_key, thread))
+        .unwrap();
+    let conversation = gennie_presence::history::conversation_for_thread(&store.0, thread).unwrap();
+    let origin = gennie_presence::delegation::origin(&store.0, conversation)
+        .unwrap()
+        .unwrap();
+    let notice = gennie_llm::notices::Update {
+        template: None,
+        guidance: None,
+        event_key: "assignment-escalation:4".into(),
+        origin,
+        reference: gennie_llm::notices::Reference {
+            novelty: Some(gennie_llm::notices::Novelty {
+                kind: "semantic".into(),
+                id: 4,
+                asked: false,
+            }),
+            assignment_id: 3,
+            instance_id: "a".repeat(32),
+            policy_id: "deadline-test".into(),
+            policy_revision: 1,
+            run_id: 12,
+            state: "succeeded".into(),
+        },
+        title: "Recordatorios de prueba".into(),
+        scheduled_at: "2026-10-29T13:00:00Z".into(),
+        state: "succeeded".into(),
+        code: "monitoring_escalated".into(),
+        observation: None,
+        observation_truncated: false,
+    };
+    let message =
+        "Según Recordatorios de prueba, «Renovar el permiso» tenía plazo hasta el 29/10/2026.";
+    store
+        .0
+        .with_connection(|c| {
+            let tx = c.transaction()?;
+            assert!(journal.deliver_execution_notice(&tx, &notice, message)?);
+            tx.commit()?;
+            Ok(())
+        })
+        .unwrap();
+    let db = store.0.clone();
+    let telegram = Telegram::new(None, |_, _, _, _| unreachable!()).with_integration(
+        |_, _| unreachable!(),
+        move |key, after| {
+            Ok(gennie_presence::channels::notices(&db, key, after)?
+                .into_iter()
+                .map(|notice| channels::Notice {
+                    id: notice.id,
+                    text: notice.text,
+                    is_response: notice.is_response,
+                    spoken: notice.spoken,
+                    created_at: notice.created_at,
+                })
+                .collect())
+        },
+    );
+    let api = FakeTelegram::default();
+    for _ in 0..2 {
+        store
+            .forward_notices(BOT, telegram.integration.as_ref().unwrap())
+            .unwrap();
+        drain(&api, &store, &bot(), &|_, _, _, _| unreachable!());
+    }
+    let sent = api.sent.borrow();
+    assert_eq!(sent.len(), 1);
+    let (destination, text) = &sent[0];
+    assert_eq!(destination.chat_id, ALICE);
+    assert_eq!(destination.message_thread_id, Some(9));
+    assert_eq!(destination.reply_parameters.message_id, 0);
+    assert_eq!(text, message);
+}
+
+#[test]
 fn integrated_channel_dispatches_literal_requests_and_routes_durable_reports() {
     let store = setup(Database::memory().unwrap());
     approve(&store);
