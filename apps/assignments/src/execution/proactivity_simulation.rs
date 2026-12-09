@@ -85,7 +85,6 @@ enum Case {
     Routine,
     MissingConsent,
     InvalidRead,
-    BudgetExhausted,
     NeedsActionScope,
 }
 
@@ -104,7 +103,6 @@ const CASES: &[Case] = &[
     Case::Routine,
     Case::MissingConsent,
     Case::InvalidRead,
-    Case::BudgetExhausted,
     Case::NeedsActionScope,
 ];
 
@@ -193,8 +191,7 @@ impl Case {
                 rules.reads = vec![vec![previous], vec![next.clone()], vec![next]];
                 rules.expected["notices"] = json!(usize::from(matches!(self, Changed)));
             }
-            Urgent | Routine | MissingConsent | InvalidRead | BudgetExhausted
-            | NeedsActionScope => {
+            Urgent | Routine | MissingConsent | InvalidRead | NeedsActionScope => {
                 rules.conditions =
                     json!([{"kind":"important_message","body_field":"body","criteria":s.criteria}]);
                 rules.reads = vec![
@@ -217,7 +214,6 @@ impl Case {
                         rules.expected["deliveries"] = json!(["escalation_queued"]);
                     }
                     Routine => rules.expected["evaluations"] = json!(["record"]),
-                    BudgetExhausted => rules.expected["evaluations"] = json!(["budget_exhausted"]),
                     NeedsActionScope => {
                         rules.options.push("propose_action");
                         rules.expected["evaluations"] = json!(["action_scope_proposed"]);
@@ -279,10 +275,6 @@ fn proactive_database_simulation() {
         };
         if matches!(case, Case::Inactive | Case::MissingConsent) {
             document["monitoring"]["destination"] = json!("activity");
-        }
-        if matches!(case, Case::BudgetExhausted) {
-            document["monitoring"]["inference_budget"] =
-                json!({"guide_per_day":0,"llm_per_day":null});
         }
         let planned = store
             .create(
@@ -387,7 +379,6 @@ fn finish_jobs(store: &Store, source: &Source) {
             );
             Completion::EscalationQueued
         } else {
-            let plan = job.policy.assignment.document.monitoring.as_ref().unwrap();
             assert!(
                 store
                     .db
@@ -397,25 +388,16 @@ fn finish_jobs(store: &Store, source: &Source) {
             let reserved = store
                 .db
                 .with_connection(|db| {
-                    work::reserve_guide(
-                        db,
-                        &job,
-                        plan.inference_budget,
-                        "simulation",
-                        "deterministic_fixture",
-                    )
+                    work::reserve_guide(db, &job, "simulation", "deterministic_fixture")
                 })
                 .unwrap();
             let context = job.context.as_ref().unwrap();
             assert!(context.get("private").is_none());
-            if reserved {
-                decision_activity = Some(json!({
-                    "provider":"simulation","model":"deterministic_fixture","status":"chosen","usage":{}
-                }));
-            }
-            if !reserved {
-                Completion::BudgetExhausted
-            } else if job.allows(crate::monitoring::Outcome::ProposeAction) {
+            assert!(reserved);
+            decision_activity = Some(json!({
+                "provider":"simulation","model":"deterministic_fixture","status":"chosen","usage":{}
+            }));
+            if job.allows(crate::monitoring::Outcome::ProposeAction) {
                 Completion::ActionReview
             } else if context["body"] == source.urgent {
                 Completion::Escalate

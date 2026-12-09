@@ -152,12 +152,38 @@ pub struct PreparedDecision {
     provider: DecisionProvider,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DecisionPreparationError {
+    Unavailable,
+    MissingCredential(DecisionProvider),
+}
+
+impl std::fmt::Display for DecisionPreparationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Unavailable => "La guía remota no está disponible",
+            Self::MissingCredential(DecisionProvider::OpenAi) => "Falta configurar OPENAI_API_KEY",
+            Self::MissingCredential(DecisionProvider::OpenRouter) => {
+                "Falta configurar GENNIE_OPENROUTER_API_KEY"
+            }
+        })
+    }
+}
+
+impl std::error::Error for DecisionPreparationError {}
+
 impl Controller {
     /// Captura proveedor y modelo de la revisión vigente del Guía.
-    pub fn prepare_monitoring_decision(&self) -> Result<PreparedDecision> {
-        let settings = self.guide_settings()?;
+    pub fn prepare_monitoring_decision(
+        &self,
+    ) -> std::result::Result<PreparedDecision, DecisionPreparationError> {
+        let settings = self
+            .guide_settings()
+            .map_err(|_| DecisionPreparationError::Unavailable)?;
         let provider = settings.model.provider();
-        provider.key(self)?;
+        provider
+            .key(self)
+            .map_err(|_| DecisionPreparationError::MissingCredential(provider))?;
         Ok(PreparedDecision {
             controller: self.clone(),
             settings,

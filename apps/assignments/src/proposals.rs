@@ -465,7 +465,8 @@ impl Store {
                 let changed=tx.execute("UPDATE assignments SET document=?2,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND instance_id=?3 AND revision=?4",params![candidate.assignment_id,serde_json::to_string(&document)?,baseline.instance_id,baseline.revision])?;
                 if changed!=1 {return Err("El encargo cambió antes de confirmar".into());}
                 if baseline.document.monitoring.is_some() {
-                    crate::monitoring::work::cancel_pending(&tx, &baseline.instance_id, true)?;
+                    let reset = !baseline.document.retains_monitoring_reference(&document);
+                    crate::monitoring::work::cancel_pending(&tx, &baseline.instance_id, reset)?;
                 }
                 Some(read(&tx,candidate.assignment_id)?.revision)
             } else {None};

@@ -16,7 +16,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-pub use tools::{tools, tools_with_origin};
+pub use tools::{tools, tools_with_execution_receipts, tools_with_origin};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -112,6 +112,28 @@ pub struct Document {
     pub authorization: Option<Authorization>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitoring: Option<monitoring::Monitoring>,
+}
+
+impl Document {
+    fn retains_monitoring_reference(&self, updated: &Self) -> bool {
+        let mut original = self.clone();
+        let mut updated = updated.clone();
+        for document in [&mut original, &mut updated] {
+            let Some(plan) = &mut document.monitoring else {
+                return false;
+            };
+            plan._legacy_inference_budget = None;
+            plan.template_style = None;
+            for condition in &mut plan.conditions {
+                match condition {
+                    monitoring::Condition::RelevantItem { criteria, .. }
+                    | monitoring::Condition::ImportantMessage { criteria, .. } => criteria.clear(),
+                    _ => {}
+                }
+            }
+        }
+        original == updated
+    }
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Record {
@@ -340,7 +362,8 @@ impl Store {
             let changed = tx.execute("UPDATE assignments SET document=?1,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2 AND revision=?3",params![serde_json::to_string(&document)?,id,revision])?;
             if changed != 1 { return Err("El encargo cambió o no existe. Vuelve a consultarlo antes de guardar".into()); }
             if previous.document.monitoring.is_some() {
-                monitoring::work::cancel_pending(&tx, &previous.instance_id, true)?;
+                let reset = !previous.document.retains_monitoring_reference(&document);
+                monitoring::work::cancel_pending(&tx, &previous.instance_id, reset)?;
             }
             let record = read(&tx, id)?;
             tx.commit()?;

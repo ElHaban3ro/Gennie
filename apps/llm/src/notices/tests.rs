@@ -328,6 +328,41 @@ fn deadline_drafts_from_the_source_and_checks_permission_again_before_delivery()
     }
 }
 
+#[test]
+fn an_informational_deadline_has_a_factual_fallback_when_drafting_fails() {
+    let (db, journal, mut update) = fixture();
+    update.event_key = "assignment-local:deadline:7".into();
+    update.code = "monitoring_deadline_draft".into();
+    update.state = "succeeded".into();
+    update.reference.state = update.state.clone();
+    update.reference.novelty = Some(Novelty {
+        kind: "deadline".into(),
+        id: 7,
+        asked: false,
+    });
+    update.observation = Some(
+        json!({"source":"Recordatorios de iCloud","subject":"Renovar el permiso",
+        "date":"29/10/2026","advance":true})
+        .to_string(),
+    );
+    db.with_connection(|c| {
+        c.execute_batch("CREATE TABLE test_deadline_receipt(delivered INTEGER)")?;
+        Ok(())
+    })
+    .unwrap();
+    Store(db.clone()).accept(&update).unwrap();
+    let permission: guidance::GuideFactory = Arc::new(DeadlinePermission(Arc::new(
+        std::sync::atomic::AtomicBool::new(true),
+    )));
+    let render =
+        |_: &Settings, _: &str, _: &str, _| -> Result<String> { Err("Turno fallido".into()) };
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
+    assert_eq!(
+        messages(&db),
+        ["Según Recordatorios de iCloud, «Renovar el permiso» vence el 29/10/2026."]
+    );
+}
+
 struct EscalationPermission(bool, bool);
 
 impl guidance::Guide for EscalationPermission {
@@ -482,14 +517,14 @@ fn an_individual_opportunity_sends_contextual_help_or_stays_in_activity() {
         (
             true,
             Some("malformed"),
-            Some((Some("render_failed"), "no se confirmó")),
+            Some((Some("render_failed"), "no cumplió el formato")),
         ),
         (
             true,
             Some(
                 r#"{"message":"Puedo ayudarte a encontrar un servidor de estudio. ¿Qué materia te gustaría estudiar en grupo?"}"#,
             ),
-            Some((Some("render_failed"), "no se confirmó")),
+            Some((Some("render_failed"), "omitió el nombre de la fuente")),
         ),
         (
             true,
@@ -501,13 +536,15 @@ fn an_individual_opportunity_sends_contextual_help_or_stays_in_activity() {
     ] {
         let (db, journal, mut update) = escalation_fixture();
         update.observation = Some(json!({"fuente":"Recordatorios de iCloud","asunto":"Buscar un servidor de estudio",
-            "observacion":{"tipo":"appeared"},"novedad":{"title":"Buscar un servidor de estudio","notes":""}}).to_string());
+            "observacion":{"tipo":"appeared"},"novedad":{"title":"Buscar un servidor de estudio","notes":""},
+            "vencimiento_local":{"fecha_local":"09/12/2026 a las 14:23","instante":1796844180}}).to_string());
         let store = Store(db.clone());
         store.accept(&update).unwrap();
         let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true, budget));
         let render = |_: &Settings, instructions: &str, input: &str, _| -> Result<String> {
             assert!(instructions.contains("pregunta por ese criterio"));
             assert!(input.contains("Buscar un servidor de estudio"));
+            assert!(input.contains(r#""host_precedes_with_deadline":true"#));
             Ok(draft.expect("Sin presupuesto no hay turno").into())
         };
         assert!(
@@ -531,6 +568,8 @@ fn an_individual_opportunity_sends_contextual_help_or_stays_in_activity() {
         } else {
             let delivered = messages(&db);
             assert_eq!(delivered.len(), 1);
+            assert!(delivered[0].starts_with("«Buscar un servidor de estudio»"));
+            assert!(delivered[0].contains("09/12/2026 a las 14:23"));
             assert_eq!(
                 delivered[0]
                     .to_lowercase()
@@ -539,6 +578,76 @@ fn an_individual_opportunity_sends_contextual_help_or_stays_in_activity() {
                 1
             );
             assert!(delivered[0].contains("¿Qué materia te gustaría estudiar en grupo?"));
+        }
+    }
+}
+
+#[test]
+fn an_opportunity_states_the_local_time_and_how_close_it_is() {
+    let due = json!({"fecha_local":"09/12/2026 a las 14:23","instante":360});
+    assert_eq!(
+        opportunity_deadline_line(&due, "Tomar curso de IA", Some(0)).as_deref(),
+        Some("«Tomar curso de IA» vence dentro de poco, el 09/12/2026 a las 14:23.")
+    );
+    assert!(
+        opportunity_deadline_line(&due, "Tomar curso de IA", Some(361))
+            .unwrap()
+            .contains("tenía plazo")
+    );
+    assert_eq!(
+        opportunity_deadline_line(
+            &json!({"fecha_local":"09/12/2026"}),
+            "Tomar curso de IA",
+            Some(0)
+        )
+        .as_deref(),
+        Some("«Tomar curso de IA» está programado para el 09/12/2026.")
+    );
+}
+
+#[test]
+fn an_approved_deadline_outlives_a_failed_draft_only_in_its_original_chat() {
+    for (pending_confirmed, origin_changed) in [(true, false), (true, true), (false, false)] {
+        let (db, journal, mut update) = escalation_fixture();
+        update.observation = Some(
+            json!({
+                "fuente":"Recordatorios de iCloud", "asunto":"Renovar el permiso",
+                "observacion":{"tipo":"appeared"},
+                "vencimiento_local":{"fecha_local":"29/10/2026"},
+                "plazo_pendiente":pending_confirmed,
+            })
+            .to_string(),
+        );
+        let store = Store(db.clone());
+        store.accept(&update).unwrap();
+        let owner: guidance::GuideFactory = Arc::new(EscalationPermission(true, true));
+        let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+            if origin_changed {
+                journal.epoch.store(2, Ordering::SeqCst);
+            }
+            Err("Error privado del proveedor".into())
+        };
+        assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&owner)).unwrap());
+        store.recover().unwrap();
+        store.accept(&update).unwrap();
+        assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&owner)).unwrap());
+        let receipt = escalation_receipts(&db, &[4, 5]).unwrap();
+        assert_eq!(receipt.len(), 1);
+        assert_eq!(receipt[&4]["render_attempted"], true);
+        if origin_changed || !pending_confirmed {
+            assert!(messages(&db).is_empty());
+            assert_eq!(receipt[&4]["state"], "discarded");
+        } else {
+            assert_eq!(
+                messages(&db),
+                [
+                    "Según Recordatorios de iCloud, «Renovar el permiso» está programado para el 29/10/2026."
+                ]
+            );
+            assert_eq!(receipt[&4]["state"], "delivered");
+            let reason = receipt[&4]["reason"].as_str().unwrap();
+            assert!(reason.contains("plazo confirmado"));
+            assert!(!reason.contains("Error privado"));
         }
     }
 }
@@ -784,4 +893,19 @@ fn report_bounds_still_reject_unbounded_observations_and_messages() {
     assert!(
         delegation::validate_rendered(&json!({"message":"x".repeat(1201)}).to_string()).is_err()
     );
+}
+#[test]
+fn summary_prioritizes_the_closest_time_without_inventing_hours() {
+    let mut payload = json!({"resumen":{"oportunidades":[
+        {"asunto":"Buscar camping"},
+        {"asunto":"Leer", "vencimiento_local":{"fecha_local":"09/12/2026"}},
+        {"asunto":"Salir a caminar", "vencimiento_local":{"instante":2020}},
+        {"asunto":"Enviar informe", "vencimiento_local":{"instante":3400}}
+    ]}});
+    prepare_opportunity_summary(&mut payload, 1000);
+    let items = payload["resumen"]["oportunidades"].as_array().unwrap();
+    assert_eq!(items[0]["asunto"], "Salir a caminar");
+    assert_eq!(items[0]["minutos_hasta_la_hora"], 17);
+    assert_eq!(items[1]["asunto"], "Enviar informe");
+    assert!(items[3].get("minutos_hasta_la_hora").is_none());
 }

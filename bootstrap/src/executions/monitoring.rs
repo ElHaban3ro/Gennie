@@ -9,7 +9,9 @@ use gennie_llm::{
     delegation::{Origin, Receiver},
     notices::{MAX_ESCALATION_BYTES, Novelty, Reference, Update},
 };
-use gennie_proactivity::{ChoiceOption, Controller, Decision, DecisionProvider, DecisionStatus};
+use gennie_proactivity::{
+    ChoiceOption, Controller, Decision, DecisionPreparationError, DecisionProvider, DecisionStatus,
+};
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -92,13 +94,17 @@ impl MonitoringProcessor {
     }
 
     fn evaluate(&self, job: &Job, stopping: &AtomicBool) -> Processing {
-        let mut budget_exhausted = false;
+        let mut skipped = None;
         let result = evaluate(job, |mut state, criteria, options| {
             let Some(plan) = job.policy.assignment.document.monitoring.as_ref() else {
                 return Ok(None);
             };
-            let Ok(prepared) = prepare(&self.guide, plan) else {
-                return Ok(None);
+            let prepared = match prepare(&self.guide, plan) {
+                Ok(prepared) => prepared,
+                Err(completion) => {
+                    skipped = Some(completion);
+                    return Ok(None);
+                }
             };
             if matches!(
                 plan.conditions.get(job.condition_index),
@@ -124,30 +130,28 @@ impl MonitoringProcessor {
             };
             prepared.decide_if(state, criteria, options, || {
                 if stopping.load(Ordering::Acquire) {
+                    skipped = Some(Completion::EvaluationInterrupted);
                     return Ok(false);
                 }
                 self.db.with_connection(|db| {
                     let tx = db.transaction()?;
                     if !work::evaluation_permitted(&tx, job)? {
+                        skipped = Some(Completion::PermissionWithdrawn);
                         return Ok(false);
                     }
                     if let Some(target) = job.destination()
                         && !origin_permitted(&tx, &origin(target))?
                     {
+                        skipped = Some(Completion::PermissionWithdrawn);
                         return Ok(false);
                     }
-                    let reserved =
-                        work::reserve_guide(&tx, job, plan.inference_budget, provider, model)?;
+                    let reserved = work::reserve_guide(&tx, job, provider, model)?;
                     tx.commit()?;
-                    budget_exhausted = !reserved;
                     Ok(reserved)
                 })
             })
         });
-        if budget_exhausted {
-            return processing(Ok(Completion::BudgetExhausted));
-        }
-        result
+        skipped.map_or(result, |completion| processing(Ok(completion)))
     }
 }
 
@@ -160,19 +164,25 @@ fn action_completion(status: ActionStatus, output: &Value) -> Completion {
     })
 }
 
-fn prepare(guide: &Controller, plan: &Monitoring) -> Result<gennie_proactivity::PreparedDecision> {
+fn prepare(
+    guide: &Controller,
+    plan: &Monitoring,
+) -> std::result::Result<gennie_proactivity::PreparedDecision, Completion> {
     if !plan.guide_authorized() {
-        return Err("El encargo no autoriza compartir datos con el Guía".into());
+        return Err(Completion::PermissionWithdrawn);
     }
-    let prepared = guide.prepare_monitoring_decision()?;
+    let prepared = guide
+        .prepare_monitoring_decision()
+        .map_err(|error| match error {
+            DecisionPreparationError::Unavailable => Completion::GuideUnavailable,
+            DecisionPreparationError::MissingCredential(_) => Completion::GuideCredentialMissing,
+        })?;
     let legacy_provider = plan.guide_provider.map(|provider| match provider {
         GuideProvider::Jev => DecisionProvider::OpenRouter,
         GuideProvider::OpenaiDecisions => DecisionProvider::OpenAi,
     });
     if legacy_provider.is_some_and(|provider| provider != prepared.provider()) {
-        return Err(
-            "El permiso anterior del encargo no incluye el proveedor actual del Guía".into(),
-        );
+        return Err(Completion::GuideProviderNotAuthorized);
     }
     Ok(prepared)
 }
@@ -308,6 +318,9 @@ fn evaluate(
     else {
         return processing(Ok(Completion::NoChoice));
     };
+    let input_fields = state["novedad"]
+        .as_object()
+        .map(|fields| fields.keys().cloned().collect::<Vec<_>>());
     let decision = match choose(state, criteria, &options) {
         Ok(Some(decision)) => decision,
         Ok(None) => return processing(Ok(Completion::GuideUnavailable)),
@@ -336,10 +349,13 @@ fn evaluate(
         _ => Ok(Completion::NoChoice),
     };
     match serde_json::to_value(decision.activity) {
-        Ok(report) => Processing {
-            result,
-            decision_activity: Some(report),
-        },
+        Ok(mut report) => {
+            report["input_fields"] = json!(input_fields);
+            Processing {
+                result,
+                decision_activity: Some(report),
+            }
+        }
         Err(error) => processing(Err(error.into())),
     }
 }
@@ -354,13 +370,39 @@ fn escalation(job: &Job) -> Result<Update> {
         .as_ref()
         .ok_or("Falta el contexto de la novedad")?;
     let assignment = &job.policy.assignment;
-    let source_name = &assignment
+    let plan = assignment
         .document
         .monitoring
         .as_ref()
-        .ok_or("Falta el plan de seguimiento")?
-        .source
-        .name;
+        .ok_or("Falta el plan de seguimiento")?;
+    let source_name = &plan.source.name;
+    let notice_facts = |saved: &Value| -> Result<_> {
+        let (criteria, mut facts) = source(job, saved)?;
+        if facts["observacion"].is_object() {
+            for condition in &plan.conditions {
+                if let Condition::Deadline {
+                    due_at_field,
+                    status_field,
+                    pending_value,
+                    ..
+                } = condition
+                    && facts["novedad"]
+                        .get(status_field)
+                        .is_none_or(|status| status.as_str() == Some(pending_value))
+                    && let Some(deadline) = gennie_assignments::monitoring::opportunity_deadline(
+                        &facts["novedad"][due_at_field],
+                        &assignment.document.timezone,
+                    )
+                {
+                    facts["vencimiento_local"] = deadline;
+                    facts["plazo_pendiente"] =
+                        json!(facts["novedad"][status_field].as_str() == Some(pending_value));
+                    break;
+                }
+            }
+        }
+        Ok((criteria, facts))
+    };
     let observation = if let Some(items) = saved["items"].as_array() {
         let (criteria, _) = source(
             job,
@@ -370,7 +412,7 @@ fn escalation(job: &Job) -> Result<Update> {
         )?;
         let opportunities = items
             .iter()
-            .map(|item| source(job, item).map(|(_, facts)| facts))
+            .map(|item| notice_facts(item).map(|(_, facts)| facts))
             .collect::<Result<Vec<_>>>()?;
         let mut summary = json!({"criterio":criteria,"fuente":source_name,"resumen":{"total":saved["total"],
             "oportunidades":opportunities,"otros_asuntos":saved["other_subjects"]}});
@@ -390,12 +432,12 @@ fn escalation(job: &Job) -> Result<Update> {
                     .chars()
                     .take(140)
                     .collect::<String>();
-                *item = json!({"asunto":title});
+                *item = json!({"asunto":title,"vencimiento_local":item["vencimiento_local"]});
             }
             serde_json::to_string(&summary)?
         }
     } else {
-        let (criteria, mut observation) = source(job, saved)?;
+        let (criteria, mut observation) = notice_facts(saved)?;
         observation["criterio"] = json!(criteria);
         observation["fuente"] = json!(source_name);
         serde_json::to_string(&observation)?
@@ -494,7 +536,18 @@ mod tests {
             unchanged_after_minutes: None,
             use_chat_context: true,
         }];
-        plan.share_with_guide = vec!["subject".into(), "status".into(), "due_at".into()];
+        plan.share_with_guide = vec![
+            "subject".into(),
+            "status".into(),
+            "due_at".into(),
+            "notes".into(),
+        ];
+        plan.conditions.push(Condition::Deadline {
+            due_at_field: "due_at".into(),
+            status_field: "status".into(),
+            pending_value: "pending".into(),
+            notify_before_minutes: None,
+        });
         let processing = evaluate(&job, |state, criteria, options| {
             assert_eq!(state["asunto"], "Buscar repuestos");
             assert_eq!(state["novedad"]["due_at"], json!({"date":"2026-10-29"}));
@@ -511,14 +564,35 @@ mod tests {
             Ok(Some(decision("escalate")))
         });
         assert_eq!(processing.result.unwrap(), Completion::Escalate);
+        let activity = processing.decision_activity.unwrap();
+        assert_eq!(
+            activity["input_fields"],
+            json!(["due_at", "status", "subject"])
+        );
+        assert!(!activity.to_string().contains("Buscar repuestos"));
         let update = escalation(&job).unwrap();
         update.validate().unwrap();
         assert_eq!(update.origin.conversation_id, 3);
         let payload: Value = serde_json::from_str(update.observation.as_deref().unwrap()).unwrap();
         assert_eq!(payload["fuente"], "Fuente ficticia");
+        assert_eq!(payload["plazo_pendiente"], true);
+        assert_eq!(
+            payload["vencimiento_local"],
+            json!({"fecha_local":"29/10/2026"})
+        );
         assert!(!payload.to_string().contains("privado"));
 
         let original = job.context.take().unwrap();
+        let mut timed = original.clone();
+        timed["fields"]["due_at"] = json!("2026-12-09T19:23:00Z");
+        job.context = Some(timed);
+        let timed = escalation(&job).unwrap();
+        let payload: Value = serde_json::from_str(timed.observation.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            payload["vencimiento_local"]["fecha_local"],
+            "09/12/2026 a las 14:23"
+        );
+
         job.context = Some(json!({"total":10,"items":[original, {
             "fields":{"subject":"Planear el viaje","hidden":"privado"}, "trigger":"existing"
         }],"other_subjects":["Confirmar alojamiento"]}));
@@ -764,26 +838,20 @@ mod tests {
             DecisionProvider::OpenAi
         );
         plan.guide_provider = Some(GuideProvider::Jev);
-        assert!(
-            prepare(&guide, &plan)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("permiso anterior")
-        );
+        assert!(matches!(
+            prepare(&guide, &plan),
+            Err(Completion::GuideProviderNotAuthorized)
+        ));
         plan.guide_provider = Some(GuideProvider::OpenaiDecisions);
         assert_eq!(
             prepare(&guide, &plan).unwrap().provider(),
             DecisionProvider::OpenAi
         );
         plan.share_with_guide.clear();
-        assert!(
-            prepare(&guide, &plan)
-                .err()
-                .unwrap()
-                .to_string()
-                .contains("no autoriza")
-        );
+        assert!(matches!(
+            prepare(&guide, &plan),
+            Err(Completion::PermissionWithdrawn)
+        ));
         module.stop(&state).unwrap();
     }
 

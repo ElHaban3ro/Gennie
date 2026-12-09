@@ -68,7 +68,7 @@ Encargos 0013 añade los hallazgos de contenido e inactividad. Su unicidad usa l
 
 Encargos 0014 guarda las plantillas junto a sus hallazgos o intentos operativos y permite varios recibos por intento. LLM usa su recibo existente y confirma el mensaje de Presence en la misma transacción. Bootstrap inyecta la comprobación de Encargos con la conexión prestada de esa transacción. Repetir una entrega recupera el recibo confirmado. [Entrega de plantillas](../decisions/assignment-notices.md#plantillas-locales-de-seguimiento).
 
-Encargos 0015 añade metadatos opcionales al recibo de valoración de una novedad. La confirmación guarda proveedor, modelo, estado y uso reportado y elimina el contexto de trabajo en la misma transacción. El detalle de Actividad conserva el recibo textual anterior y proyecta los metadatos cuando están disponibles. [Contrato de elección](../decisions/proactivity.md#contrato-de-elección-para-encargos).
+Encargos 0015 añade metadatos opcionales al recibo de valoración de una novedad. La confirmación guarda proveedor, modelo, estado, uso reportado y los nombres de los campos incluidos en la consulta al Guía. El contexto y sus valores se eliminan en la misma transacción. El detalle de Actividad conserva el recibo textual anterior y proyecta los metadatos cuando están disponibles. [Contrato de elección](../decisions/proactivity.md#contrato-de-elección-para-encargos).
 
 D2 usa las tablas vigentes. Una elección confirma el recibo y, si corresponde, la plantilla o el trabajo de escalamiento en la misma transacción. El traspaso al buzón es idempotente por novedad. Al reservar el turno, LLM retira el contexto de fuente de su documento durable y conserva la referencia para confirmar o recuperar el recibo. Una valoración o turno en curso recuperados no vuelven a consultar al proveedor. [Escalamiento](../decisions/assignment-notices.md#escalamiento-de-una-novedad).
 
@@ -201,9 +201,9 @@ La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisi
 
 Presence 0023 añade `live_channel_reply` con valor inicial cero. El diario lo activa en la misma transacción que guarda una respuesta completa y correlacionada del canal. Los cierres registrados en Presence 0022 conservan su elegibilidad histórica y los mensajes intermedios históricos quedan fuera de la entrega. Telegram reutiliza su cursor y el recibo por mensaje/parte para evitar duplicados.
 
-## Presupuesto y acciones de seguimiento
+## Inferencia y acciones de seguimiento
 
-Assignments 0016 reserva un intento por novedad y tipo y limita el recuento diario UTC por instancia. Conserva tokens reportados y omisiones sin guardar otro cuerpo de la fuente. La reserva del escalamiento comparte la transacción de reserva del bot mediante el puerto inyectado por bootstrap.
+Assignments 0016 reserva un intento por novedad y tipo. Los estados de cupo agotado se conservan para consultar recibos históricos. Conserva tokens reportados y omisiones sin guardar otro cuerpo de la fuente. La reserva del escalamiento comparte la transacción de reserva del bot mediante el puerto inyectado por bootstrap.
 
 Assignments 0017 conserva la referencia de la acción en el trabajo de entrega y el identificador del intento de Plugins o de la propuesta. La selección y la cola se confirman juntas. La reserva precede al efecto. Recuperar una reserva de acción interrumpida deja el trabajo incierto. La ejecución y la revisión externa conservan sus diarios en Plugins. [Acciones delegadas](../decisions/assignment-execution.md#acciones-delegadas-por-encargos)
 

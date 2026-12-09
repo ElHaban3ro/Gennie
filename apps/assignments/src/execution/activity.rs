@@ -6,12 +6,36 @@ use crate::{
 };
 use gennie_core::Result;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
+
+pub(crate) fn attach_escalation_receipts(
+    entries: &mut Value,
+    lookup: impl FnOnce(&[i64]) -> Result<BTreeMap<i64, Value>>,
+) -> Result<()> {
+    let Some(entries) = entries.as_array_mut() else {
+        return Ok(());
+    };
+    let ids: Vec<_> = entries
+        .iter()
+        .filter_map(|entry| entry["id"].as_i64())
+        .collect();
+    let mut receipts = lookup(&ids)?;
+    for entry in entries {
+        if let Some(receipt) = entry["id"].as_i64().and_then(|id| receipts.remove(&id)) {
+            entry["notice"] = receipt;
+        }
+    }
+    Ok(())
+}
 
 impl Controller {
     pub(super) fn proactivity_activity(&self) -> Result<Value> {
         let (mut activity, mut totals) = self.0.store.proactivity_activity()?;
         totals.merge(self.0.runtime.contextual_usage_totals()?);
         activity["totals"] = json!(totals);
+        attach_escalation_receipts(&mut activity["guide"], |ids| {
+            self.0.runtime.escalation_receipts(ids)
+        })?;
         if let Some(reviews) = activity["reviews"].as_array_mut() {
             for review in reviews
                 .iter_mut()
@@ -97,26 +121,40 @@ impl Store {
                     json_extract(w.decision_activity,'$.provider'),json_extract(w.decision_activity,'$.model'),
                     json_extract(w.decision_activity,'$.status'),
                     CASE WHEN w.state='running' AND json_extract(w.decision_activity,'$.status')='consulting'
-                        THEN w.context END,
+                        THEN CASE WHEN json_extract(v.document,'$.assignment.document.monitoring.conditions['||e.condition_index||'].kind')='relevant_item'
+                            THEN json_extract(w.context,'$.fields') ELSE w.context END END,
                     json_extract(w.decision_activity,'$.usage'),
                     CASE WHEN i.state IN ('reserved','finished','unconfirmed')
-                        THEN json_object('input_tokens',i.input_tokens,'output_tokens',i.output_tokens) END
+                        THEN json_object('input_tokens',i.input_tokens,'output_tokens',i.output_tokens) END,
+                    json_extract(v.document,'$.assignment.document.monitoring.share_with_guide'),
+                    json_extract(w.decision_activity,'$.input_fields'),
+                    coalesce(n.state,d.receipt),i.state
                  FROM visible JOIN assignment_monitoring_events e ON e.id=visible.id
                  JOIN assignment_execution_runs r ON r.id=e.run_id
                  JOIN assignment_execution_versions v ON v.policy_id=r.policy_id AND v.revision=r.policy_revision
                  LEFT JOIN assignment_monitoring_work w ON w.event_id=e.id AND w.stage='evaluation'
+                 LEFT JOIN assignment_monitoring_work d ON d.event_id=e.id AND d.stage='delivery'
+                 LEFT JOIN assignment_monitoring_notices n ON n.event_key='assignment-local:semantic:' || e.id
                  LEFT JOIN assignment_monitoring_inference i ON i.event_id=e.id AND i.kind='llm'
                  ORDER BY e.id DESC",
             )?;
             let guide = guide.query_map([], |r| Ok((
-                r.get::<_,Option<String>>(10)?, r.get::<_,Option<String>>(11)?, r.get::<_,Option<String>>(12)?, json!({
+                r.get::<_,Option<String>>(10)?, r.get::<_,Option<String>>(11)?, r.get::<_,Option<String>>(12)?,
+                r.get::<_,Option<String>>(13)?, r.get::<_,Option<String>>(14)?, json!({
                 "id":r.get::<_,i64>(0)?,"at":r.get::<_,String>(1)?,"title":r.get::<_,String>(2)?,
                 "source":r.get::<_,String>(3)?,"criterion":r.get::<_,Option<String>>(4)?,
                 "state":r.get::<_,Option<String>>(5)?,"receipt":r.get::<_,Option<String>>(6)?,
                 "provider":r.get::<_,Option<String>>(7)?,"model":r.get::<_,Option<String>>(8)?,
-                "decision_status":r.get::<_,Option<String>>(9)?,
+                "decision_status":r.get::<_,Option<String>>(9)?,"delivery":r.get::<_,Option<String>>(15)?,
+                "draft_state":r.get::<_,Option<String>>(16)?,
             }))))?.map(|row| {
-                let (context, usage, assistant, mut entry) = row?;
+                let (context, usage, assistant, shared_fields, input_fields, mut entry) = row?;
+                if let Some(fields) = shared_fields {
+                    entry["shared_fields"] = serde_json::from_str(&fields)?;
+                }
+                if let Some(fields) = input_fields {
+                    entry["input_fields"] = serde_json::from_str(&fields)?;
+                }
                 if let Some(context) = context {
                     entry["preview"] = json!(preview(&context)?);
                 }
@@ -163,6 +201,7 @@ fn preview(context: &str) -> Result<Map<String, Value>> {
                     excerpt
                 }
                 Value::Bool(_) | Value::Number(_) => value.to_string(),
+                Value::Null => "Sin valor".to_owned(),
                 _ => return None,
             };
             Some((field, Value::String(text)))

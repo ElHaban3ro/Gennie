@@ -64,7 +64,10 @@ pub struct GuideInvocation {
 }
 pub enum EscalationResult {
     Omitted,
-    Unconfirmed,
+    Unconfirmed {
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+    },
     Finished {
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,

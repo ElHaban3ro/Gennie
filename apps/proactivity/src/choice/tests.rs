@@ -383,16 +383,17 @@ fn missing_credentials_and_profile_changes_stop_before_sending() {
         Arc::new(move || Ok(source.lock().unwrap().clone())),
     );
     let controller = module.controller();
-    assert!(controller.prepare_monitoring_decision().is_err());
+    assert!(matches!(
+        controller.prepare_monitoring_decision(),
+        Err(DecisionPreparationError::Unavailable)
+    ));
     controller.inner.enabled.store(true, Ordering::Release);
-    assert_eq!(
-        controller
-            .prepare_monitoring_decision()
-            .err()
-            .unwrap()
-            .to_string(),
-        "Falta configurar GENNIE_OPENROUTER_API_KEY"
-    );
+    assert!(matches!(
+        controller.prepare_monitoring_decision(),
+        Err(DecisionPreparationError::MissingCredential(
+            DecisionProvider::OpenRouter
+        ))
+    ));
     settings.lock().unwrap().model = Model::OpenaiLuna;
     let prepared = controller.prepare_monitoring_decision().unwrap();
     assert_eq!(prepared.revision(), 3);

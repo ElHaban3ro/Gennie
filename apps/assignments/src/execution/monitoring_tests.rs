@@ -885,7 +885,88 @@ fn delegated_actions_keep_the_human_parameters_and_recover_without_repeating_a_r
 }
 
 #[test]
-fn daily_budgets_preserve_deadlines_and_explain_omissions_in_activity() {
+fn wording_edit_keeps_existing_items_and_notices_out_of_the_next_review() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields.lock().unwrap().push("title".into());
+    let mut document = monitoring_document(&c, &reference, deadline());
+    document["monitoring"]["conditions"] = json!([deadline(), {
+        "kind":"relevant_item","subject_field":"title","watch_fields":["title"],
+        "criteria":"Ofrecer ayuda"}]);
+    document["monitoring"]["include_existing"] = json!(true);
+    let policy = activate_document(&c, &reference, document, &["title"]);
+    let id = policy["id"].as_str().unwrap();
+    let old = || {
+        record(
+            "old",
+            json!({"title":"Buscar camping","status":"pending",
+        "due_at":"2026-10-28T12:00:00Z"}),
+        )
+    };
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![old()],
+    );
+    let first = tick(&c, &clock, id);
+    assert_eq!(first["output"]["baseline"], true);
+    assert_eq!(first["output"]["semantic"], 1);
+    if run_deadlines(&c, &first)[0]["detected_at"].is_null() {
+        assert!(c.step().unwrap());
+    }
+    let previous_deadline = run_deadlines(&c, &first)[0].clone();
+    assert!(previous_deadline["detected_at"].is_string());
+
+    let current =
+        c.0.store
+            .db
+            .with_connection(|db| crate::read(db, reference.id))
+            .unwrap();
+    let mut updated = current.document.clone();
+    let crate::monitoring::Condition::RelevantItem { criteria, .. } =
+        &mut updated.monitoring.as_mut().unwrap().conditions[1]
+    else {
+        panic!("Falta la condición de seguimiento");
+    };
+    *criteria = "Ofrecer ayuda con un tono informal".into();
+    let saved =
+        c.0.store
+            .update(current.id, current.revision, updated)
+            .unwrap();
+    let mut cfg = configuration(reference_of(&saved));
+    cfg.expected_policy_revision = policy["revision"].as_u64().unwrap() as u32;
+    cfg.arguments = json!({"list":"fixture"});
+    cfg.delivery = Some(fake.notice_origin(None).unwrap());
+    c.configure(cfg).unwrap();
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![
+            old(),
+            record(
+                "new",
+                json!({"title":"Buscar ideas para la cena","status":"pending"}),
+            ),
+        ],
+    );
+    let next = tick(&c, &clock, id);
+    assert_eq!(next["output"]["baseline"], false);
+    assert_eq!(next["output"]["semantic"], 1);
+    let deadline = &run_deadlines(&c, &next)[0];
+    assert_eq!(deadline["id"], previous_deadline["id"]);
+    assert_eq!(deadline["detected_at"], previous_deadline["detected_at"]);
+    let job = c.0.store.claim_monitoring_work().unwrap().unwrap();
+    assert_eq!(
+        job.context.unwrap()["fields"]["title"],
+        "Buscar ideas para la cena"
+    );
+}
+
+#[test]
+fn legacy_budgets_do_not_limit_guidance_or_drafting() {
     use crate::monitoring::inference::{Kind, reserve};
     let (c, clock, fake, reference) = setup();
     fake.source_fields.lock().unwrap().push("body".into());
@@ -912,32 +993,21 @@ fn daily_budgets_preserve_deadlines_and_explain_omissions_in_activity() {
     let run_id = run["id"].as_i64().unwrap();
     assert_eq!(run["monitoring_usage"]["guide"]["pending"], 2);
     let store = &c.0.store;
-    for (allowed, result) in [
-        (true, work::Completion::Escalate),
-        (false, work::Completion::BudgetExhausted),
-    ] {
+    for result in [work::Completion::Escalate, work::Completion::Record] {
         let job = store.claim_monitoring_work().unwrap().unwrap();
         assert_eq!(job.stage, work::Stage::Evaluation);
         store
             .db
             .with_connection(|db| {
-                let budget = job
-                    .policy
-                    .assignment
-                    .document
-                    .monitoring
-                    .as_ref()
-                    .unwrap()
-                    .inference_budget;
                 assert!(work::evaluation_permitted(db, &job)?);
-                assert_eq!(reserve(db, job.event_id, Kind::Guide, budget)?, allowed);
-                assert!(!reserve(db, job.event_id, Kind::Guide, budget)?);
+                assert!(reserve(db, job.event_id, Kind::Guide)?);
+                assert!(!reserve(db, job.event_id, Kind::Guide)?);
                 Ok(())
             })
             .unwrap();
         store.finish_monitoring_work(&job, Some(work::Processing {
             result: Ok(result),
-                    decision_activity: allowed.then(|| json!({"provider":"open_router","model":"fixture","status":"chosen","usage":{"input_tokens":110,"output_tokens":12}})),
+                    decision_activity: Some(json!({"provider":"open_router","model":"fixture","status":"chosen","usage":{"input_tokens":110,"output_tokens":12}})),
         })).unwrap();
     }
     let delivery = store.claim_monitoring_work().unwrap().unwrap();
@@ -945,8 +1015,9 @@ fn daily_budgets_preserve_deadlines_and_explain_omissions_in_activity() {
     store
         .db
         .with_connection(|db| {
+            assert!(work::reserve_llm(db, delivery.event_id)?);
             assert!(!work::reserve_llm(db, delivery.event_id)?);
-            crate::monitoring::inference::omit_llm(db, delivery.event_id)
+            crate::monitoring::inference::finish_llm(db, delivery.event_id, true, None, None)
         })
         .unwrap();
     store
@@ -975,19 +1046,19 @@ fn daily_budgets_preserve_deadlines_and_explain_omissions_in_activity() {
     assert_eq!(
         activity["monitoring_usage"]["guide"],
         json!({
-            "calls":1,"decisions":1,"input_tokens":110,"output_tokens":12,"cached_input_tokens":null,
-            "omitted":1,"pending":0,"budget_exhausted":1,
+            "calls":2,"decisions":2,"input_tokens":220,"output_tokens":24,"cached_input_tokens":null,
+            "omitted":0,"pending":0,"budget_exhausted":0,
         })
     );
     assert_eq!(
         activity["monitoring_usage"]["llm"],
         json!({
-            "calls":0,"input_tokens":null,"output_tokens":null,"omitted":1,"pending":0,"budget_exhausted":1,"unconfirmed":0,
+            "calls":1,"input_tokens":null,"output_tokens":null,"omitted":0,"pending":0,"budget_exhausted":0,"unconfirmed":0,
         })
     );
     assert_eq!(
         activity["monitoring_events"][1]["evaluation_receipt"],
-        "budget_exhausted"
+        "record"
     );
     let origin = crate::proposals::Origin {
         conversation_id: 3,
@@ -1039,9 +1110,17 @@ fn approved_opportunities_draft_once_even_after_thirty_previous_drafts() {
                 })
                 .collect(),
         );
-        let run = tick(&c, &clock, policy);
+        tick(&c, &clock, policy);
         let evaluation = store.claim_monitoring_work().unwrap().unwrap();
         assert_eq!(evaluation.stage, work::Stage::Evaluation);
+        store
+            .db
+            .with_connection(|db| {
+                assert!(work::reserve_guide(db, &evaluation, "fixture", "fixture")?);
+                assert!(!work::reserve_guide(db, &evaluation, "fixture", "fixture")?);
+                Ok(())
+            })
+            .unwrap();
         store
             .finish_monitoring_work(
                 &evaluation,
@@ -1073,12 +1152,6 @@ fn approved_opportunities_draft_once_even_after_thirty_previous_drafts() {
                 }),
             )
             .unwrap();
-        if day_item == 31 {
-            assert_eq!(
-                run["monitoring_usage"]["budget_per_utc_day"],
-                json!({"guide_per_day":30,"llm_per_day":null})
-            );
-        }
     }
 }
 
@@ -1326,13 +1399,7 @@ fn monitoring_projects_a_failed_decision_without_scheduling_delivery() {
         .with_connection(|db| {
             let tx = db.transaction()?;
             assert!(work::evaluation_permitted(&tx, &job)?);
-            assert!(work::reserve_guide(
-                &tx,
-                &job,
-                None,
-                "openai",
-                "gpt-6-luna"
-            )?);
+            assert!(work::reserve_guide(&tx, &job, "openai", "gpt-6-luna")?);
             tx.commit()?;
             Ok(())
         })
@@ -2006,6 +2073,7 @@ fn contextual_deadline_uses_only_authorized_fields_and_preserves_its_receipt() {
         .db
         .with_connection(|db| {
             assert!(templates::reserve_local_draft(db, &notices[0])?);
+            assert!(templates::reserve_local_draft(db, &notices[1])?);
             assert!(!templates::reserve_local_draft(db, &notices[1])?);
             Ok(())
         })

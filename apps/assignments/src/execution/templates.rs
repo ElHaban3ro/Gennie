@@ -236,16 +236,6 @@ pub fn finish_local_draft(db: &SqliteConnection, key: &str, delivered: bool) -> 
 }
 
 pub fn reserve_local_draft(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
-    let policy = store::version(db, &notice.policy_id, notice.policy_revision)?;
-    let limit = policy
-        .assignment
-        .document
-        .monitoring
-        .and_then(|plan| plan.inference_budget)
-        .and_then(|budget| budget.llm_per_day);
-    if !crate::monitoring::inference::local_draft_allowed(db, &notice.instance_id, limit)? {
-        return Ok(false);
-    }
     Ok(db.execute(
         "UPDATE assignment_monitoring_notices SET draft_attempt_day=date('now')
          WHERE event_key=?1 AND drafting=1 AND state='pending' AND draft_attempt_day IS NULL",

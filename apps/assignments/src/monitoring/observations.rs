@@ -171,6 +171,28 @@ pub(crate) fn retain_reference_without_guide(
     Ok(())
 }
 
+pub(crate) fn retain_reference_after_wording_change(
+    db: &SqliteConnection,
+    id: &str,
+    original: &Policy,
+    updated: &Policy,
+    revision: u32,
+) -> Result<()> {
+    let previous_stream = stream(original)?;
+    let next_stream = stream(updated)?;
+    let changed = db.execute(
+        "UPDATE assignment_monitoring_progress SET stream=?3 WHERE policy_id=?1 AND stream=?2",
+        params![id, previous_stream, next_stream],
+    )?;
+    if changed != 0 {
+        // Conserva también la deduplicación de los vencimientos ya detectados.
+        db.execute("UPDATE assignment_monitoring_deadlines SET stream=?3,policy_revision=?4,assignment_revision=?5
+            WHERE policy_id=?1 AND stream=?2",
+            params![id,previous_stream,next_stream,revision,updated.assignment.revision])?;
+    }
+    Ok(())
+}
+
 pub(crate) fn cursor(
     c: &SqliteConnection,
     policy_id: &str,

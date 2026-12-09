@@ -94,6 +94,20 @@ fn due_instant(value: &Value, zone: &TimeZone) -> Option<(i64, Option<Date>)> {
     Some((end.as_second(), Some(date)))
 }
 
+/// Proyecta un plazo autorizado a la zona del encargo para redactar una oportunidad.
+pub fn opportunity_deadline(value: &Value, timezone: &str) -> Option<Value> {
+    let zone = TimeZone::get(timezone).ok()?;
+    let (due, day) = due_instant(value, &zone)?;
+    if let Some(day) = day {
+        return Some(json!({"fecha_local":day.strftime("%d/%m/%Y").to_string()}));
+    }
+    let local = Timestamp::from_second(due).ok()?.to_zoned(zone);
+    Some(json!({
+        "fecha_local":local.strftime("%d/%m/%Y a las %H:%M").to_string(),
+        "instante":due,
+    }))
+}
+
 pub(super) fn refresh<'a>(
     db: &SqliteConnection,
     policy_id: &str,

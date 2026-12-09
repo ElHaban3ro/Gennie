@@ -10,8 +10,8 @@ use std::sync::{
 mod choice;
 mod transport;
 pub use choice::{
-    ChoiceOption, Decision, DecisionActivity, DecisionProvider, DecisionStatus, PreparedDecision,
-    ReportedUsage,
+    ChoiceOption, Decision, DecisionActivity, DecisionPreparationError, DecisionProvider,
+    DecisionStatus, PreparedDecision, ReportedUsage,
 };
 use transport::MAX_BYTES;
 

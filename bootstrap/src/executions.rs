@@ -79,9 +79,10 @@ impl gennie_llm::notices::guidance::Guide for NoticeGuide {
         };
         match result {
             EscalationResult::Omitted => inference::omit_llm(db, novelty.id),
-            EscalationResult::Unconfirmed => {
-                inference::finish_llm(db, novelty.id, false, None, None)
-            }
+            EscalationResult::Unconfirmed {
+                input_tokens,
+                output_tokens,
+            } => inference::finish_llm(db, novelty.id, false, input_tokens, output_tokens),
             EscalationResult::Finished {
                 input_tokens,
                 output_tokens,
@@ -450,6 +451,12 @@ impl Runtime for Host {
     }
     fn notice_details(&self, run_id: i64) -> Result<Option<Value>> {
         gennie_llm::notices::decision_details(&self.db, run_id)
+    }
+    fn escalation_receipts(
+        &self,
+        event_ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, Value>> {
+        gennie_llm::notices::escalation_receipts(&self.db, event_ids)
     }
     fn contextual_usage_totals(
         &self,

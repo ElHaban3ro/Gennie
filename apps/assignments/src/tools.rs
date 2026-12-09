@@ -11,6 +11,17 @@ pub fn tools(store: Store) -> Vec<Tool> {
     tools_with_origin(store, std::sync::Arc::new(|| Ok(None)))
 }
 pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
+    tools_with_execution_receipts(store, origin, |_| Ok(Default::default()))
+}
+
+pub fn tools_with_execution_receipts(
+    store: Store,
+    origin: ScopedOrigin,
+    escalation_receipts: impl Fn(&[i64]) -> gennie_core::Result<std::collections::BTreeMap<i64, Value>>
+    + Send
+    + Sync
+    + 'static,
+) -> Vec<Tool> {
     let document = document_schema();
     let mut tools = Vec::new();
     let mut create_document = document.clone();
@@ -50,7 +61,11 @@ pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
             #[derive(Deserialize)] #[serde(deny_unknown_fields)] struct Read {run_id:i64}
             let input:Read=serde_json::from_value(value)?;
             let origin=execution_origin()?.ok_or("No hay una sesión emisora para consultar este resultado")?;
-            executions.execution_for_origin(input.run_id,&origin)
+            let mut result = executions.execution_for_origin(input.run_id,&origin)?;
+            if let Some(events) = result["execution"].get_mut("monitoring_events") {
+                crate::execution::attach_escalation_receipts(events, &escalation_receipts)?;
+            }
+            Ok(result)
         }),
     });
     let get = store.clone();

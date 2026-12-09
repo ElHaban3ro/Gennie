@@ -72,7 +72,9 @@ pub enum Completion {
     Escalate,
     NoChoice,
     GuideUnavailable,
-    BudgetExhausted,
+    GuideCredentialMissing,
+    GuideProviderNotAuthorized,
+    EvaluationInterrupted,
     PermissionWithdrawn,
     EscalationQueued,
     ActionSelected(String),
@@ -239,18 +241,12 @@ pub fn escalation_permitted(
 
 /// Se usa después de validar el destino, en la misma transacción que la reserva del bot.
 pub fn reserve_llm(db: &SqliteConnection, event: i64) -> Result<bool> {
-    let Some((policy, _)) = configuration(db, event)? else {
+    if !configuration(db, event)?
+        .is_some_and(|(policy, _)| policy.assignment.document.monitoring.is_some())
+    {
         return Ok(false);
-    };
-    let Some(plan) = policy.assignment.document.monitoring else {
-        return Ok(false);
-    };
-    super::inference::reserve(
-        db,
-        event,
-        super::inference::Kind::Llm,
-        plan.inference_budget,
-    )
+    }
+    super::inference::reserve(db, event, super::inference::Kind::Llm)
 }
 
 pub fn evaluation_permitted(db: &SqliteConnection, job: &Job) -> Result<bool> {
@@ -275,12 +271,11 @@ pub fn evaluation_permitted(db: &SqliteConnection, job: &Job) -> Result<bool> {
 pub fn reserve_guide(
     db: &SqliteConnection,
     job: &Job,
-    budget: Option<super::inference::Budget>,
     provider: &str,
     model: &str,
 ) -> Result<bool> {
     use super::inference::{self, Kind};
-    if !inference::reserve(db, job.event_id, Kind::Guide, budget)? {
+    if !inference::reserve(db, job.event_id, Kind::Guide)? {
         return Ok(false);
     }
     let report = json!({"provider":provider,"model":model,"status":"consulting","usage":{}});
@@ -464,6 +459,7 @@ impl Store {
             let (state, receipt) = match processing.map(|processing| processing.result) {
                 None => ("cancelled","destination_unavailable"),
                 Some(Ok(Completion::PermissionWithdrawn)) => ("cancelled","authorization_changed"),
+                Some(Ok(Completion::EvaluationInterrupted)) => ("cancelled","evaluation_interrupted"),
                 Some(Err(_)) => ("uncertain","result_unconfirmed"),
                 Some(Ok(Completion::ActionFinished(result))) if job.stage == Stage::Delivery && job.action_id.is_some() => {
                     action_receipt=Some(json!({"web_attempt_id":result.web_attempt,"mcp_attempt_id":result.mcp_attempt}).to_string());
@@ -477,7 +473,8 @@ impl Store {
                 Some(Ok(Completion::Record)) if job.stage == Stage::Evaluation => ("done","record"),
                 Some(Ok(Completion::NoChoice)) if job.stage == Stage::Evaluation => ("done","no_choice"),
                 Some(Ok(Completion::GuideUnavailable)) if job.stage == Stage::Evaluation => ("done","guide_unavailable"),
-                Some(Ok(Completion::BudgetExhausted)) if job.stage == Stage::Evaluation => ("done","budget_exhausted"),
+                Some(Ok(Completion::GuideCredentialMissing)) if job.stage == Stage::Evaluation => ("done","guide_credential_missing"),
+                Some(Ok(Completion::GuideProviderNotAuthorized)) if job.stage == Stage::Evaluation => ("done","guide_provider_not_authorized"),
                 Some(Ok(Completion::NotifyTemplate)) if job.stage == Stage::Evaluation
                     && job.allows(Outcome::NotifyTemplate) => {
                     templates::queue_semantic(&tx,job.run_id,job.event_id,job.context.clone())?;

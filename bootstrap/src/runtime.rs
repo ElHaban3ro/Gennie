@@ -967,8 +967,12 @@ impl Backend {
                             epoch: origin.epoch,
                         }))
                     });
-                let mut assignment_tools =
-                    gennie_assignments::tools_with_origin(assignments.clone(), chat_origin.clone());
+                let notice_db = state.db.clone();
+                let mut assignment_tools = gennie_assignments::tools_with_execution_receipts(
+                    assignments.clone(),
+                    chat_origin.clone(),
+                    move |ids| gennie_llm::notices::escalation_receipts(&notice_db, ids),
+                );
                 if active.contains("plugins") && active.contains("browser") {
                     let service = plugins.clone();
                     let records = assignments.clone();

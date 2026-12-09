@@ -125,6 +125,18 @@ impl Store {
         duration: Option<i64>,
         usage: &crate::codex::ReportedTokens,
     ) -> Result<()> {
+        self.record_draft_with_reason(update, text, revision, duration, usage, (failure, None))
+    }
+
+    pub(super) fn record_draft_with_reason(
+        &self,
+        update: &Update,
+        text: Option<&str>,
+        revision: Option<i64>,
+        duration: Option<i64>,
+        usage: &crate::codex::ReportedTokens,
+        (failure, reason): (Option<&str>, Option<&str>),
+    ) -> Result<()> {
         let usage = (usage.input.is_some() || usage.output.is_some())
             .then(|| serde_json::to_string(usage))
             .transpose()?;
@@ -132,9 +144,9 @@ impl Store {
             if c.execute("UPDATE llm_execution_notices SET state='ready',notice_action=CASE WHEN ?2 IS NOT NULL THEN 'notify' ELSE 'record' END,
                 guide_state=CASE WHEN json_extract(document,'$.guidance') IS NOT NULL THEN 'bypassed' ELSE guide_state END,
                 rendered_text=?2,bot_revision=?3,failure_code=?4,render_duration_ms=?5,render_usage=?6,
-                notice_reason=CASE WHEN ?7 AND ?4='render_failed' THEN 'El hallazgo quedó en Actividad porque falló la redacción.' ELSE notice_reason END,
+                notice_reason=coalesce(?8,CASE WHEN ?7 AND ?4='render_failed' THEN 'El hallazgo quedó en Actividad porque falló la redacción.' ELSE notice_reason END),
                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering'",
-                params![update.event_key,text,revision,failure,duration,usage,update.is_local_draft()])?!=1 {
+                params![update.event_key,text,revision,failure,duration,usage,update.is_local_draft(),reason])?!=1 {
                 return Err("El aviso ya no está en preparación".into());
             }
             Ok(())
@@ -177,9 +189,12 @@ impl Store {
             };
             if !allowed {
                 tx.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',rendered_text=NULL,
-                    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",[&update.event_key])?;
+                    notice_reason=CASE WHEN ?2 THEN 'La autorización del aviso dejó de estar vigente.' ELSE notice_reason END,
+                    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",params![update.event_key,text.is_some() && !failed && contextual])?;
             } else {
-                tx.execute("UPDATE llm_execution_notices SET state=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",params![update.event_key,if delivered{"delivered"}else{"discarded"}])?;
+                tx.execute("UPDATE llm_execution_notices SET state=?2,
+                    notice_reason=CASE WHEN ?2='discarded' THEN 'El chat de destino dejó de estar disponible.' ELSE notice_reason END,
+                    updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",params![update.event_key,if delivered{"delivered"}else{"discarded"}])?;
             }
             receipt(&tx, delivered)?;
             tx.commit()?;Ok(delivered)
@@ -219,15 +234,29 @@ impl Store {
     pub(super) fn record_undrafted_opportunity(
         &self,
         update: &Update,
-        failure: Option<&str>,
+        attempted: bool,
+        reason: &str,
+        duration: Option<i64>,
+        usage: &crate::codex::ReportedTokens,
     ) -> Result<()> {
+        let usage = (usage.input.is_some() || usage.output.is_some())
+            .then(|| serde_json::to_string(usage))
+            .transpose()?;
         self.0.with_connection(|c| {
-            if c.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',
-                notice_reason=CASE WHEN ?2 IS NULL
-                    THEN 'Se conservó la oportunidad porque el turno de redacción no estuvo disponible.'
-                    ELSE 'Se conservó la oportunidad porque no se confirmó un mensaje de ayuda.' END,
-                failure_code=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
-                WHERE event_key=?1 AND state='rendering'", params![update.event_key,failure])? != 1 {
+            if c.execute(
+                "UPDATE llm_execution_notices SET state='discarded',notice_action='record',
+                notice_reason=?2,failure_code=?3,render_duration_ms=?4,render_usage=?5,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE event_key=?1 AND state='rendering'",
+                params![
+                    update.event_key,
+                    reason,
+                    attempted.then_some("render_failed"),
+                    duration,
+                    usage
+                ],
+            )? != 1
+            {
                 return Err("La oportunidad ya no está en preparación".into());
             }
             Ok(())

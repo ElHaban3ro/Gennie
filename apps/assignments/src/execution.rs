@@ -1,5 +1,6 @@
 //! Ejecución periódica explícita. El calendario no concede permisos ni repite efectos inciertos.
 mod activity;
+pub(crate) use activity::attach_escalation_receipts;
 pub mod chat;
 pub mod notices;
 pub(crate) mod store;
@@ -184,6 +185,12 @@ pub trait Runtime: Send + Sync {
     }
     fn notice_details(&self, _run_id: i64) -> Result<Option<Value>> {
         Ok(None)
+    }
+    fn escalation_receipts(
+        &self,
+        _event_ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, Value>> {
+        Ok(Default::default())
     }
     fn contextual_usage_totals(&self) -> Result<crate::monitoring::inference::UsageTotals> {
         Ok(crate::monitoring::inference::UsageTotals::default())
@@ -583,6 +590,11 @@ impl Controller {
                 let mut details = self.0.store.execution_run_details(run_id)?;
                 details["notification"] =
                     serde_json::to_value(self.0.runtime.notice_details(run_id)?)?;
+                if let Some(events) = details.get_mut("monitoring_events") {
+                    attach_escalation_receipts(events, |ids| {
+                        self.0.runtime.escalation_receipts(ids)
+                    })?;
+                }
                 Ok(details)
             }
             Request::Reconcile { run_id, resolution } => {

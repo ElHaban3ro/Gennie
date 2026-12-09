@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 
 pub mod actions;
 pub(crate) mod deadlines;
+pub use deadlines::opportunity_deadline;
 pub mod inference;
 pub(crate) mod local;
 pub mod observations;
@@ -24,8 +25,9 @@ pub struct Monitoring {
     /// Límite de consentimiento de un plan anterior, nunca selección del proveedor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guide_provider: Option<GuideProvider>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inference_budget: Option<inference::Budget>,
+    // Permite abrir documentos guardados antes de retirar los cupos diarios.
+    #[serde(default, skip_serializing, rename = "inference_budget")]
+    pub(super) _legacy_inference_budget: Option<Value>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub approved_actions: Vec<actions::Action>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -328,9 +330,6 @@ impl Monitoring {
         if self.guide_provider.is_some() && self.share_with_guide.is_empty() {
             return Err("El proveedor del Guía requiere campos compartidos autorizados".into());
         }
-        if let Some(budget) = self.inference_budget {
-            budget.validate()?;
-        }
         if !semantic
             && (self.include_existing
                 || !self.share_with_guide.is_empty()
@@ -411,7 +410,6 @@ pub(crate) fn schema() -> Value {
             "include_existing":{"type":"boolean","default":false,"description":"Permite valorar mensajes o elementos de la primera lectura solo si el usuario lo pidió expresamente."},
             "share_with_guide":{"type":"array","maxItems":20,"uniqueItems":true,"items":field,"description":"Campos que el usuario permite compartir con el Guía configurado en Empleados. Una lista vacía desactiva la valoración remota. Si se escala, el bot recibe esos campos y el contexto de la sesión autorizada."},
             "guide_provider":{"enum":["jev","openai_decisions",null],"deprecated":true,"description":"Permiso anterior. Omítelo al crear un plan y conserva su valor cuando edites un plan anterior. El proveedor se elige en Empleados."},
-            "inference_budget":inference::schema(),
             "approved_actions":actions::schema()
         }
     })
