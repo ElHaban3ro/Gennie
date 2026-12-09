@@ -24,6 +24,7 @@ pub(crate) struct Deadline {
     pub subject: Option<String>,
     pub day: Option<String>,
     pub subject_field: Option<String>,
+    pub covered_events: Vec<i64>,
 }
 
 fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
@@ -56,6 +57,7 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
         advance: false,
         facts: None,
     };
+    let mut covered_events = Vec::new();
     let (kind, fact_id) = match fact {
         Fact::Deadline(deadline) => {
             draft.date = Some(match deadline.day {
@@ -73,6 +75,10 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
                         .is_some_and(|field| plan.share_with_guide.contains(field))
             });
             draft.advance = deadline.advance;
+            if draft.subject.is_some() && !deadline.covered_events.is_empty() {
+                draft.facts = Some(json!({"offer_help":true}));
+                covered_events = deadline.covered_events;
+            }
             ("deadline", deadline.id)
         }
         Fact::Empty(id, field) => {
@@ -107,6 +113,7 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
             asked,
             text: String::new(),
             draft: Some(draft),
+            covered_events,
         }),
         event_key: format!("assignment-local:{kind}:{fact_id}"),
         destination,

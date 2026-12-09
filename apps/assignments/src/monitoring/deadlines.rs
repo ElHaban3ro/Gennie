@@ -1,5 +1,5 @@
 //! Vencimientos locales confirmados por lecturas comparables.
-use super::Condition;
+use super::{Condition, Monitoring, Outcome, TemplateStyle};
 use crate::{
     execution::Policy,
     schedule::{self, Calendar},
@@ -222,15 +222,58 @@ pub(crate) fn next_wake(db: &SqliteConnection, now: &str) -> Result<Option<Strin
 }
 
 pub(crate) fn detect(db: &SqliteConnection, now: &str) -> Result<bool> {
+    detect_candidates(db, now, None, "[]")
+}
+
+/// Confirma en la misma transacción los vencimientos que coinciden con una oportunidad.
+pub(crate) fn detect_coincident(
+    db: &SqliteConnection,
+    run: i64,
+    at: &str,
+    plan: &Monitoring,
+) -> Result<()> {
+    if !plan.guide_authorized()
+        || !plan.options.contains(&Outcome::NotifyTemplate)
+        || !plan.options.contains(&Outcome::Escalate)
+        || plan.template_style != Some(TemplateStyle::Question)
+    {
+        return Ok(());
+    }
+    let item_conditions: Vec<_> = plan
+        .conditions
+        .iter()
+        .enumerate()
+        .filter_map(|(index, condition)| {
+            matches!(condition, Condition::RelevantItem { .. }).then_some(index)
+        })
+        .collect();
+    if !item_conditions.is_empty() {
+        detect_candidates(db, at, Some(run), &serde_json::to_string(&item_conditions)?)?;
+    }
+    Ok(())
+}
+
+fn detect_candidates(
+    db: &SqliteConnection,
+    now: &str,
+    related_run: Option<i64>,
+    item_conditions: &str,
+) -> Result<bool> {
+    const RELATED: &str = "FROM assignment_monitoring_events e
+        JOIN assignment_monitoring_work w ON w.event_id=e.id AND w.stage='evaluation'
+        WHERE e.run_id=?2 AND e.kind='semantic'
+          AND e.condition_index IN (SELECT value FROM json_each(?3)) AND e.identity_key=";
     // El recibo local es único por fecha, identidad y condición. Un nuevo sondeo puede retirarlo.
     let mut update = db.prepare(&format!(
         "UPDATE assignment_monitoring_deadlines SET detected_at=?1,detected_run_id=source_run_id WHERE id IN (
             SELECT d.id {CANDIDATES} AND coalesce(d.notify_at,d.due_at)<=?1 AND d.observed_at<=?1 AND d.valid_until>?1
-            AND (d.notify_at IS NULL OR d.due_at>?1) ORDER BY coalesce(d.notify_at,d.due_at),d.id LIMIT 64
-        ) RETURNING detected_run_id,id,due_at,notify_at IS NOT NULL,subject,due_on,subject_field"
+            AND (d.notify_at IS NULL OR d.due_at>?1)
+            AND (?2 IS NULL OR (d.source_run_id=?2 AND d.notify_at IS NULL AND EXISTS(SELECT 1 {RELATED} d.identity_key)))
+            ORDER BY coalesce(d.notify_at,d.due_at),d.id LIMIT CASE WHEN ?2 IS NULL THEN 64 ELSE -1 END
+        ) RETURNING detected_run_id,id,due_at,notify_at IS NOT NULL,subject,due_on,subject_field,identity_key"
     ))?;
     let detected = update
-        .query_map([now], |r| {
+        .query_map(params![now, related_run, item_conditions], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 crate::execution::templates::Deadline {
@@ -240,12 +283,22 @@ pub(crate) fn detect(db: &SqliteConnection, now: &str) -> Result<bool> {
                     subject: r.get(4)?,
                     day: r.get(5)?,
                     subject_field: r.get(6)?,
+                    covered_events: Vec::new(),
                 },
+                r.get::<_, String>(7)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let changed = !detected.is_empty();
-    for (run, deadline) in detected {
+    for (run, mut deadline, identity) in detected {
+        if related_run.is_some() {
+            let mut query = db.prepare(&format!("SELECT e.id {RELATED} ?1 ORDER BY e.id"))?;
+            deadline.covered_events = query
+                .query_map(params![identity, related_run, item_conditions], |row| {
+                    row.get(0)
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+        }
         crate::execution::templates::queue_deadline(db, run, deadline)?;
     }
     Ok(changed)

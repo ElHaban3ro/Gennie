@@ -49,6 +49,8 @@ const DEADLINE_INSTRUCTIONS: &str = concat!(
     "Elige libremente por dónde empezar, dónde ubicar la pregunta y cómo conectar las ideas. ",
     "En un seguimiento, escribe una única pregunta que se entienda por sí sola, con signos ¿? y la acción o el objeto concreto. ",
     "Elige si lo útil es aclarar el estado o decidir un paso y pregunta solo por eso. Evita añadir una segunda opción genérica. ",
+    "Si task es follow_up_with_help, menciona que el plazo pasó y usa la única pregunta para ofrecer una ayuda concreta ligada al asunto. ",
+    "Si para ayudar hace falta una preferencia, pregunta por ella. Evita sumar otra pregunta sobre si ya hizo la tarea. ",
     "En un aviso informativo, basta con comunicar el hecho. ",
     "Incluye el nombre completo de la fuente tal como viene escrito, el asunto si consta y el vencimiento indicado. ",
     "La fecha identifica el plazo. Es desconocido desde cuándo el elemento figura pendiente. ",
@@ -604,16 +606,28 @@ fn prepare_local_notice(
                 .novelty
                 .as_ref()
                 .is_some_and(|fact| fact.asked);
+            let offer_help = facts.date.is_some()
+                && facts
+                    .facts
+                    .as_ref()
+                    .is_some_and(|context| context["offer_help"] == true);
+            let task = match (asked, offer_help) {
+                (true, true) => "follow_up_with_help",
+                (true, false) => "follow_up",
+                _ => "notify",
+            };
             let recent = store.recent_notice_wording(update)?;
             let mut input = json!({
-                "task": if asked { "follow_up" } else { "notify" },
+                "task": task,
                 "facts": {
                     "source": facts.source, "subject": facts.subject,
                     "deadline_local": facts.date, "advance": facts.advance,
                 },
                 "recent_notice_wording": recent,
             });
-            if let Some(facts) = facts.facts {
+            if facts.date.is_none()
+                && let Some(facts) = facts.facts
+            {
                 input["local_observation"] = facts;
                 input["assignment"] = json!(update.title);
             }

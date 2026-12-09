@@ -81,6 +81,8 @@ pub struct Template {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<NoticeDraft>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub covered_events: Vec<i64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -126,6 +128,15 @@ impl Notice {
                 || template.text.chars().count() > 1000
                 || template.text.contains('\0')
                 || (template.kind != "operation" && self.state != "succeeded")
+                || (!template.covered_events.is_empty()
+                    && (template.kind != "deadline"
+                        || !template.asked
+                        || template
+                            .draft
+                            .as_ref()
+                            .and_then(|draft| draft.subject.as_ref())
+                            .is_none()
+                        || template.covered_events.iter().any(|id| *id <= 0)))
             {
                 return Err("La plantilla de seguimiento no es válida".into());
             }

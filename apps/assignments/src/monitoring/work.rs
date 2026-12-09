@@ -11,6 +11,9 @@ use std::sync::atomic::AtomicBool;
 
 const MAX_PENDING: i64 = 512;
 const MAX_CONTEXT: usize = 8192;
+const COVERING_DEADLINE: &str = "FROM assignment_monitoring_notices n
+    JOIN json_each(n.document,'$.template.covered_events') AS covered ON covered.value=e.id
+    WHERE n.run_id=e.run_id";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
@@ -337,14 +340,17 @@ fn group_opportunities(db: &SqliteConnection, job: &mut Job) -> Result<()> {
 
     // Las valoraciones de esta lectura se insertaron antes que sus trabajos de entrega.
     // Congela un solo mensaje por revisión y conserva los recibos individuales en Actividad.
-    const SIBLINGS: &str = "FROM assignment_monitoring_work w
+    let siblings_filter = format!(
+        "FROM assignment_monitoring_work w
         JOIN assignment_monitoring_events e ON e.id=w.event_id
         WHERE e.run_id=?1 AND e.condition_index=?2 AND w.id<>?3 AND w.stage='delivery'
-        AND w.state='pending' AND w.receipt='escalation_pending' AND w.context IS NOT NULL";
+        AND w.state='pending' AND w.receipt='escalation_pending' AND w.context IS NOT NULL
+        AND NOT EXISTS(SELECT 1 {COVERING_DEADLINE} AND n.state IN ('pending','delivered'))"
+    );
     let condition = i64::try_from(job.condition_index)?;
     let keys = params![job.run_id, condition, job.id];
     let mut query = db.prepare(&format!(
-        "SELECT w.context {SIBLINGS} ORDER BY w.id LIMIT 9"
+        "SELECT w.context {siblings_filter} ORDER BY w.id LIMIT 9"
     ))?;
     let siblings = query
         .query_map(keys, |r| r.get::<_, String>(0))?
@@ -367,7 +373,7 @@ fn group_opportunities(db: &SqliteConnection, job: &mut Job) -> Result<()> {
         &format!(
             "UPDATE assignment_monitoring_work
         SET state='done',receipt='escalation_grouped',context=NULL
-        WHERE id IN (SELECT w.id {SIBLINGS})"
+        WHERE id IN (SELECT w.id {siblings_filter})"
         ),
         keys,
     )?;
@@ -404,17 +410,27 @@ impl Store {
         self.db.with_connection(|db| {
             let tx = db.transaction()?;
             let mut job = None;
+            let mut covered_delivery = false;
             loop {
-                let pending = tx.prepare("SELECT w.id,w.event_id,w.stage,w.context,r.policy_id,r.policy_revision,r.id,r.scheduled_at,w.action_id
+                let pending = tx.prepare(&format!("SELECT w.id,w.event_id,w.stage,w.context,r.policy_id,r.policy_revision,r.id,r.scheduled_at,w.action_id,
+                    w.receipt IS 'escalation_pending' AND EXISTS(SELECT 1 {COVERING_DEADLINE} AND n.state='delivered')
                     FROM assignment_monitoring_work w JOIN assignment_monitoring_events e ON e.id=w.event_id
-                    JOIN assignment_execution_runs r ON r.id=e.run_id WHERE w.state='pending' ORDER BY w.id LIMIT 1")?
-                    .query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?
+                    JOIN assignment_execution_runs r ON r.id=e.run_id WHERE w.state='pending'
+                    AND (w.receipt IS NOT 'escalation_pending'
+                        OR NOT EXISTS(SELECT 1 {COVERING_DEADLINE} AND n.state='pending'))
+                    ORDER BY w.id LIMIT 1"))?
+                    .query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get::<_,bool>(9)?)))?
                     .next().transpose()?;
-                let Some((id,event_id,stage,context,policy_id,policy_revision,run_id,scheduled_at,action_id)) = pending else { break; };
+                let Some((id,event_id,stage,context,policy_id,policy_revision,run_id,scheduled_at,action_id,covered)) = pending else { break; };
                 let Some((policy, condition_index)) = configuration(&tx,event_id)? else {
                     tx.execute("UPDATE assignment_monitoring_work SET state='cancelled',context=NULL,receipt='policy_changed' WHERE id=?1",[id])?;
                     continue;
                 };
+                if covered {
+                    tx.execute("UPDATE assignment_monitoring_work SET state='done',context=NULL,receipt='covered_by_deadline' WHERE id=?1",[id])?;
+                    covered_delivery = true;
+                    continue;
+                }
                 tx.execute("UPDATE assignment_monitoring_work SET state='running' WHERE id=?1",[id])?;
                 let mut claimed = Job { id, event_id, condition_index, policy, policy_id, policy_revision, run_id, scheduled_at, action_id,
                     stage: if stage == "evaluation" {Stage::Evaluation} else {Stage::Delivery},
@@ -425,6 +441,9 @@ impl Store {
                 break;
             }
             tx.commit()?;
+            if covered_delivery {
+                self.revision.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             Ok(job)
         })
     }

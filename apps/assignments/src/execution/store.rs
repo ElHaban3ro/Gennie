@@ -554,6 +554,7 @@ impl Store {
                 params![run,state,code,summary.map(|v|serde_json::to_string(&v)).transpose()?])?;
             if code=="observation_recorded" && let Some(plan) = &policy.assignment.document.monitoring {
                 templates::queue_observation(&tx,run,plan)?;
+                deadlines::detect_coincident(&tx,run,&at,plan)?;
             }
             tx.commit()?;
             Ok(())

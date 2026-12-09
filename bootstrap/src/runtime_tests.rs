@@ -1967,6 +1967,7 @@ fn execution_template_reuses_the_origin_receipt_after_ack_loss_and_reopen() {
             asked: true,
             text: question.into(),
             draft: None,
+            covered_events: Vec::new(),
         }),
     };
     backend.state.db.with_connection(|c| {
