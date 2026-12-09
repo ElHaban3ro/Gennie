@@ -16,18 +16,29 @@ pub(crate) fn thread(db: &Database, key: &str) -> Result<Option<String>> {
     })
 }
 pub(crate) fn activate(c: &SqliteConnection, key: &str, thread: &str) -> Result<()> {
+    activate_for(c, crate::assistants::DEFAULT_ASSISTANT_ID, key, thread)
+}
+
+pub(crate) fn activate_for(
+    c: &SqliteConnection,
+    assistant: &str,
+    key: &str,
+    thread: &str,
+) -> Result<()> {
     validate(key)?;
-    c.execute("INSERT INTO presence_conversations(provider,provider_thread_id,title) VALUES('codex',?1,'Chat externo') ON CONFLICT(provider,provider_thread_id) DO NOTHING",[thread])?;
+    let id = crate::assistants::ensure_session(c, assistant, "codex", thread, "Chat externo")?;
     // Una sesión eliminada solo puede reanudarse desde su canal original.
-    let id: i64 = c.query_row(
-        "SELECT c.id FROM presence_conversations c WHERE c.provider='codex'
-         AND c.provider_thread_id=?1 AND (c.deleted=0 OR EXISTS(
-             SELECT 1 FROM presence_channel_conversations r
-             WHERE r.conversation_id=c.id AND r.channel_key=?2
-         ))",
-        params![thread, key],
+    let available: bool = c.query_row(
+        "SELECT (deleted=0 OR EXISTS(SELECT 1 FROM presence_channel_conversations r
+         WHERE r.conversation_id=?1 AND r.channel_key=?2))
+         AND NOT EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=?1)
+         FROM presence_conversations WHERE id=?1",
+        params![id, key],
         |r| r.get(0),
     )?;
+    if !available {
+        return Err("El hilo no está disponible para este canal".into());
+    }
     c.execute("INSERT INTO presence_channel_conversations(channel_key,conversation_id) VALUES(?1,?2) ON CONFLICT(channel_key) DO NOTHING",params![key,id])?;
     let bound: i64 = c.query_row(
         "SELECT conversation_id FROM presence_channel_conversations WHERE channel_key=?1",

@@ -269,7 +269,7 @@ mod tests {
             db: db.clone(),
             revision: Arc::default(),
         };
-        let old = activate(&journal, "old");
+        let old = crate::history::legacy_fixture::activate(&db, "old");
         journal
             .append("codex", "old", "assistant", "Conservar á🦀")
             .unwrap();

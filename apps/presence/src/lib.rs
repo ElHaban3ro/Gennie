@@ -125,6 +125,10 @@ impl AppModule for PresenceModule {
                 version: 23,
                 sql: include_str!("../migrations/0023_live_channel_replies.sql"),
             },
+            Migration {
+                version: 24,
+                sql: include_str!("../migrations/0024_assistant_sessions.sql"),
+            },
         ]
     }
     fn start(&self, state: &AppState) -> Result<()> {

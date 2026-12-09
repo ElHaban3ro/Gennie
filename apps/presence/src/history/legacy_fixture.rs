@@ -1,5 +1,25 @@
-//! Lectura del esquema 0011–0018 solo para comparar fixtures anteriores a migrar.
+//! Preparación y lectura de fixtures anteriores a migrar el esquema de Presence.
 use super::*;
+pub(crate) fn activate(db: &Database, thread: &str) -> i64 {
+    db.with_connection(|c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "INSERT INTO presence_conversations(provider,provider_thread_id,title)
+             VALUES('codex',?1,'Nuevo chat')",
+            [thread],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO presence_current_conversation(id,conversation_id) VALUES(1,?1)
+             ON CONFLICT(id) DO UPDATE SET conversation_id=excluded.conversation_id",
+            [id],
+        )?;
+        tx.commit()?;
+        Ok(id)
+    })
+    .unwrap()
+}
+
 pub(crate) fn load(db: &Database, selected: Option<i64>) -> Result<Snapshot> {
     db.with_connection(|c|{
         let conversations=c.prepare("SELECT c.id,coalesce(c.local_title,c.provider_title,CASE WHEN c.provider IS NULL THEN c.title ELSE 'Nuevo chat' END),c.updated_at,(SELECT substr(h.text,1,512) FROM presence_history h WHERE h.conversation_id=c.id ORDER BY h.id DESC LIMIT 1) FROM presence_conversations c WHERE c.deleted=0 ORDER BY c.updated_at DESC,c.id DESC")?.query_map([],|r|Ok(Conversation{id:r.get(0)?,title:r.get(1)?,updated_at:r.get(2)?,last_message:r.get(3)?}))?.collect::<std::result::Result<Vec<_>,_>>()?;

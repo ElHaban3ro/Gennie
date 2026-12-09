@@ -2,6 +2,7 @@ use crate::Controller;
 use gennie_core::Result;
 use gennie_mcp::Tool;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 /// Conserva la imagen MCP separada de los metadatos también en consumidores con pestaña acotada.
 pub fn tool_output(method: &str, mut response: Value) -> Result<Value> {
@@ -351,16 +352,35 @@ pub fn contextual_tools(controller: Controller) -> Vec<gennie_mcp::ContextTool> 
         })
         .collect()
 }
+#[derive(Clone, Copy)]
+pub struct ChatPermissions {
+    pub automation: bool,
+    pub read_files: bool,
+    pub program: bool,
+}
+
+type ChatOrigin = Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>;
+type ChatPolicy = Arc<dyn Fn() -> Result<ChatPermissions> + Send + Sync>;
+
 /// Atribuye el ámbito desde el host, no desde argumentos suministrados por el modelo.
 pub fn scoped_contextual_tools(
     controller: Controller,
-    origin: std::sync::Arc<dyn Fn() -> Result<Option<String>> + Send + Sync>,
+    origin: ChatOrigin,
+) -> Vec<gennie_mcp::ContextTool> {
+    scoped_tools(controller, origin, None)
+}
+
+pub fn scoped_tools(
+    controller: Controller,
+    origin: ChatOrigin,
+    permissions: Option<ChatPolicy>,
 ) -> Vec<gennie_mcp::ContextTool> {
     tools(controller.clone())
         .into_iter()
         .map(|mut tool| {
             let controller = controller.clone();
             let origin = origin.clone();
+            let permissions = permissions.clone();
             let schema = tool.definition["inputSchema"].clone();
             let method = tool.definition["name"]
                 .as_str()
@@ -382,7 +402,8 @@ pub fn scoped_contextual_tools(
                 } else {
                     Some(origin()?.ok_or("No se pudo atribuir la llamada de navegador a un chat")?)
                 };
-                invoke(&controller, &method, &schema, value, context, scope)
+                let permissions = permissions.as_ref().map(|get| get()).transpose()?;
+                invoke(&controller, &method, &schema, value, context, Some((scope, permissions)))
             })
         })
         .collect()
@@ -393,10 +414,26 @@ fn invoke(
     validation: &Value,
     value: Value,
     context: gennie_mcp::CallContext,
-    scope: Option<String>,
+    scope: Option<(Option<String>, Option<ChatPermissions>)>,
 ) -> Result<Value> {
     context.check()?;
     validate(validation, &value)?;
+    let (scope, permissions) = scope.unwrap_or_default();
+    if let Some(permissions) = permissions {
+        if !permissions.automation {
+            return Err("El control de aplicaciones está desactivado para este asistente".into());
+        }
+        if method == "upload"
+            && value["files"]
+                .as_array()
+                .is_some_and(|files| !files.is_empty())
+            && !permissions.read_files
+        {
+            return Err(
+                "La subida requiere el permiso de lectura de archivos del asistente".into(),
+            );
+        }
+    }
     let has_target = value.get("target").is_some() || value.get("selector").is_some();
     if value.get("target").is_some() && value.get("selector").is_some() {
         return Err("Usa target o selector, no ambos".into());
@@ -499,7 +536,11 @@ fn invoke(
     let response = if method == "plugins" {
         controller.call_with_context(request, context)?
     } else {
-        controller.automate_with_context(request, context)?
+        controller.automate_with_policy(
+            request,
+            context,
+            permissions.is_none_or(|policy| policy.program),
+        )?
     };
     tool_output(method, response)
 }

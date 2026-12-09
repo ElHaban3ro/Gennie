@@ -30,13 +30,13 @@ fn migration_preserves_sessions_messages_deliveries_and_active_thread() {
     let module = crate::PresenceModule::default();
     db.migrate(module.name(), &module.migrations()[..11])
         .unwrap();
-    let first = activate(&db, "first");
+    let first = crate::history::legacy_fixture::activate(&db, "first");
     journal(&db)
         .append("codex", "first", "user", "Texto á🦀")
         .unwrap();
     crate::history::rename(&db, first, "Nombre de sesión").unwrap();
     crate::history::deliver_message(&db, first, "plugin:event:1", "Avance").unwrap();
-    let second = activate(&db, "second");
+    let second = crate::history::legacy_fixture::activate(&db, "second");
     journal(&db)
         .append("codex", "second", "assistant", "Respuesta")
         .unwrap();
@@ -188,7 +188,7 @@ fn failed_migration_rolls_back_identity_and_can_retry() {
     let module = crate::PresenceModule::default();
     db.migrate(module.name(), &module.migrations()[..11])
         .unwrap();
-    activate(&db, "original");
+    crate::history::legacy_fixture::activate(&db, "original");
     journal(&db)
         .append("codex", "original", "user", "Preservar")
         .unwrap();

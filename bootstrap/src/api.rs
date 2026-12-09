@@ -46,6 +46,19 @@ pub struct AssistantProfile {
     pub name: String,
     pub avatar_revision: Option<String>,
 }
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AssistantChat {
+    pub id: String,
+    pub name: String,
+    pub avatar_revision: Option<String>,
+    pub enabled: bool,
+    pub active_id: Option<String>,
+    pub active_session_started_at: Option<String>,
+    pub active_session_empty: bool,
+    pub active_chat_deleted: bool,
+    pub last_message: Option<String>,
+    pub updated_at: Option<String>,
+}
 #[derive(Clone, Debug)]
 pub struct ChatCursor {
     pub message_id: String,
@@ -101,6 +114,7 @@ pub struct ChatEntry {
     pub conversation_id: String,
     pub session_started_at: String,
     pub starts_session: bool,
+    pub external_channel: bool,
     pub quote: Option<ReplyQuote>,
     pub tools: Vec<ToolCall>,
     pub delegation: Option<DelegationCall>,
@@ -207,6 +221,8 @@ pub struct Snapshot {
     pub models: Vec<ModelInfo>,
     pub assistant_profile: Option<AssistantProfile>,
     pub history_revision: String,
+    pub assistant_chats: Vec<AssistantChat>,
+    pub reply_assistant_id: Option<String>,
     pub conversations: Vec<Conversation>,
     pub messages: Vec<Message>,
     pub selected_id: Option<String>,
@@ -253,7 +269,13 @@ pub fn select_conversation(id: Option<String>) -> Result<Snapshot, String> {
 }
 /// Lectura acotada independiente de la selección y del contexto del proveedor.
 pub fn load_chat_page(before: Option<ChatCursor>) -> Result<ChatPage, String> {
-    runtime::read_chat_page(before)
+    load_assistant_chat_page(None, before)
+}
+pub fn load_assistant_chat_page(
+    assistant: Option<String>,
+    before: Option<ChatCursor>,
+) -> Result<ChatPage, String> {
+    runtime::read_chat_page(assistant, before)
 }
 pub fn rename_assistant(name: String) -> Result<Snapshot, String> {
     runtime::request(Operation::RenameAssistant(name))
@@ -263,7 +285,13 @@ pub fn save_assistant_profile(name: String, avatar: Option<Vec<u8>>) -> Result<S
     runtime::request(Operation::SaveAssistantProfile(name, avatar))
 }
 pub fn load_assistant_avatar(revision: String) -> Result<Vec<u8>, String> {
-    runtime::read_assistant_avatar(revision)
+    load_employee_avatar(None, revision)
+}
+pub fn load_employee_avatar(
+    assistant: Option<String>,
+    revision: String,
+) -> Result<Vec<u8>, String> {
+    runtime::read_assistant_avatar(assistant, revision)
 }
 /// Prepara una previsualización local sin modificar datos ni abrir archivos.
 pub fn prepare_assistant_avatar(image: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -284,6 +312,22 @@ pub fn stop_response(turn_id: String) -> Result<(), String> {
 }
 pub fn new_chat() -> Result<Snapshot, String> {
     runtime::request(Operation::NewChat)
+}
+pub fn new_assistant_chat(assistant: String) -> Result<Snapshot, String> {
+    runtime::request(Operation::NewAssistantChat(assistant))
+}
+pub fn send_to_assistant(
+    assistant: String,
+    session: Option<String>,
+    text: String,
+    quote: Option<String>,
+) -> Result<Snapshot, String> {
+    runtime::request(Operation::SendToAssistant {
+        assistant,
+        session,
+        text,
+        quote,
+    })
 }
 pub fn connect() -> Result<Snapshot, String> {
     runtime::request(Operation::Connect)

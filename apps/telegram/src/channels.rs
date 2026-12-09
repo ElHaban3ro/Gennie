@@ -2,6 +2,14 @@
 use super::*;
 use gennie_db::params;
 
+fn profile_route(mut key: String, profile: Option<&str>) -> String {
+    if let Some(profile) = profile {
+        key.push(':');
+        key.push_str(profile);
+    }
+    key
+}
+
 #[derive(Clone, Debug)]
 pub struct Request {
     pub channel_key: String,
@@ -194,7 +202,7 @@ impl Store {
     pub(crate) fn menu_request(&self, bot: i64, user: i64) -> Result<Request> {
         self.0.with_connection(|db| {
             let tx = db.transaction()?;
-            let profile_id = tx.query_row(
+            let profile_id: Option<String> = tx.query_row(
                 "SELECT profile_id FROM telegram_users WHERE bot_id=?1 AND user_id=?2 AND access='approved'",
                 params![bot, user], |row| row.get(0),
             )?;
@@ -203,7 +211,7 @@ impl Store {
                 "SELECT coalesce(max(id),0) FROM telegram_updates WHERE bot_id=?1 AND user_id=?2 AND chat_id=?2 AND topic_id=0 AND reset=1",
                 params![bot, user], |row| row.get(0),
             )?;
-            let channel_key = format!("telegram:{bot}:{user}:{user}:0:{generation}");
+            let channel_key = profile_route(format!("telegram:{bot}:{user}:{user}:0:{generation}"), profile_id.as_deref());
             // 0 indica que el aviso del chat no responde a un mensaje de Telegram.
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?3,0,0) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=0", params![channel_key,bot,user])?;
             tx.commit()?;
@@ -226,7 +234,7 @@ impl Store {
             let allowed:bool=tx.query_row("SELECT access='approved' FROM telegram_users WHERE bot_id=?1 AND user_id=?2",params![bot,job.user_id],|r|r.get(0))?;
             if !allowed {return Err("El acceso de Telegram fue retirado".into());}
             let generation:i64=tx.query_row("SELECT coalesce(max(id),0) FROM telegram_updates WHERE bot_id=?1 AND user_id=?2 AND chat_id=?3 AND topic_id=?4 AND reset=1 AND id<?5",params![bot,job.user_id,job.chat_id,job.topic_id,job.id],|r|r.get(0))?;
-            let key=format!("telegram:{bot}:{}:{}:{}:{generation}",job.user_id,job.chat_id,job.topic_id);
+            let key=profile_route(format!("telegram:{bot}:{}:{}:{}:{generation}",job.user_id,job.chat_id,job.topic_id),job.profile_id.as_deref());
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=excluded.reply_to_message_id",params![key,bot,job.user_id,job.chat_id,job.topic_id,job.message_id])?;
             tx.commit()?;
             Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),images:vec![],attachment_context:None})

@@ -21,6 +21,7 @@ pub(crate) enum Operation {
     Live(bool),
     Select(Option<String>),
     ReadChatPage(
+        Option<String>,
         Option<ChatCursor>,
         Sender<std::result::Result<ChatPage, String>>,
     ),
@@ -28,13 +29,24 @@ pub(crate) enum Operation {
     ProposalRequest(String, Sender<std::result::Result<String, String>>),
     RenameAssistant(String),
     SaveAssistantProfile(String, Option<Vec<u8>>),
-    ReadAssistantAvatar(String, Sender<std::result::Result<Vec<u8>, String>>),
+    ReadAssistantAvatar(
+        Option<String>,
+        String,
+        Sender<std::result::Result<Vec<u8>, String>>,
+    ),
     SaveAssignment(Option<String>, Option<u32>, String, String),
     DeleteAssignment(String, u32),
     PrepareAssignmentPlugin(String, u32),
     Send(String),
     SendReply(String, String),
     NewChat,
+    NewAssistantChat(String),
+    SendToAssistant {
+        assistant: String,
+        session: Option<String>,
+        text: String,
+        quote: Option<String>,
+    },
     Connect,
     OpenBrowser,
     Rename(String, String),
@@ -124,18 +136,23 @@ pub(crate) fn start(
                             .map_err(|e| e.to_string());
                         let _ = reply.send(result);
                     }
-                    Ok((Operation::ReadChatPage(before, reply), _)) => {
-                        let _ = reply
-                            .send(chat_page(&backend.state.db, before).map_err(|e| e.to_string()));
+                    Ok((Operation::ReadChatPage(assistant, before, reply), _)) => {
+                        let result = match assistant {
+                            Some(id) => assistant_chat_page(&backend.state.db, &id, before),
+                            None => chat_page(&backend.state.db, before),
+                        };
+                        let _ = reply.send(result.map_err(|e| e.to_string()));
                     }
-                    Ok((Operation::ReadAssistantAvatar(revision, reply), _)) => {
+                    Ok((Operation::ReadAssistantAvatar(assistant, revision, reply), _)) => {
                         let result = revision
                             .parse::<i64>()
                             .map_err(|_| "Revisión de imagen inválida".into())
                             .and_then(|revision| {
                                 gennie_employees::avatar::load(
                                     &backend.state.db,
-                                    assistants::DEFAULT_ASSISTANT_ID,
+                                    assistant
+                                        .as_deref()
+                                        .unwrap_or(assistants::DEFAULT_ASSISTANT_ID),
                                     revision,
                                 )
                             });
@@ -147,9 +164,17 @@ pub(crate) fn start(
                             backend.snapshot.error_recorded = false;
                             backend.snapshot.confirmation = None;
                         }
+                        let scoped_chat = matches!(
+                            operation,
+                            Operation::NewAssistantChat(_) | Operation::SendToAssistant { .. }
+                        );
                         let result = backend.apply(operation).and_then(|()| backend.refresh());
                         if let Err(e) = &result {
-                            backend.record_error(e.to_string(), false, false);
+                            if scoped_chat {
+                                backend.snapshot.error = Some(e.to_string());
+                            } else {
+                                backend.record_error(e.to_string(), false, false);
+                            }
                         }
                         backend.publish();
                         let _ = reply.send(
@@ -193,7 +218,10 @@ pub(crate) fn request(op: Operation) -> std::result::Result<Snapshot, String> {
         .map_err(|_| "El backend está ocupado o se está cerrando")?;
     result.recv().map_err(|_| "El backend dejó de responder")?
 }
-pub(crate) fn read_chat_page(before: Option<ChatCursor>) -> std::result::Result<ChatPage, String> {
+pub(crate) fn read_chat_page(
+    assistant: Option<String>,
+    before: Option<ChatCursor>,
+) -> std::result::Result<ChatPage, String> {
     let sender = HANDLE
         .lock()
         .map_err(|_| "Estado inválido")?
@@ -204,12 +232,15 @@ pub(crate) fn read_chat_page(before: Option<ChatCursor>) -> std::result::Result<
     let (reply, result) = mpsc::channel();
     let (unused, _) = mpsc::channel();
     sender
-        .try_send((Operation::ReadChatPage(before, reply), unused))
+        .try_send((Operation::ReadChatPage(assistant, before, reply), unused))
         .map_err(|_| "El backend está ocupado o se está cerrando")?;
     result.recv().map_err(|_| "El backend dejó de responder")?
 }
 
-pub(crate) fn read_assistant_avatar(revision: String) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn read_assistant_avatar(
+    assistant: Option<String>,
+    revision: String,
+) -> std::result::Result<Vec<u8>, String> {
     let sender = HANDLE
         .lock()
         .map_err(|_| "Estado inválido")?
@@ -220,7 +251,10 @@ pub(crate) fn read_assistant_avatar(revision: String) -> std::result::Result<Vec
     let (reply, result) = mpsc::channel();
     let (unused, _) = mpsc::channel();
     sender
-        .try_send((Operation::ReadAssistantAvatar(revision, reply), unused))
+        .try_send((
+            Operation::ReadAssistantAvatar(assistant, revision, reply),
+            unused,
+        ))
         .map_err(|_| "El backend está ocupado o se está cerrando")?;
     result.recv().map_err(|_| "El backend dejó de responder")?
 }
@@ -233,6 +267,23 @@ fn message_interruption(value: gennie_llm::ReplyInterruption) -> MessageInterrup
 }
 
 fn chat_page(db: &Database, before: Option<ChatCursor>) -> Result<ChatPage> {
+    assistant_chat_page(db, assistants::DEFAULT_ASSISTANT_ID, before)
+}
+
+fn assistant_employee(db: &Database, id: &str) -> Result<gennie_employees::Profile> {
+    let profile = gennie_employees::load_by_id(db, id)?;
+    if profile.role != gennie_employees::Role::Bot.as_str() {
+        return Err("El empleado no tiene el rol de asistente".into());
+    }
+    Ok(profile)
+}
+
+fn assistant_chat_page(
+    db: &Database,
+    assistant: &str,
+    before: Option<ChatCursor>,
+) -> Result<ChatPage> {
+    assistant_employee(db, assistant)?;
     let cursor = before
         .map(|value| -> Result<assistants::Cursor> {
             Ok(assistants::Cursor {
@@ -241,13 +292,7 @@ fn chat_page(db: &Database, before: Option<ChatCursor>) -> Result<ChatPage> {
             })
         })
         .transpose()?;
-    let page = assistants::page(
-        db,
-        assistants::DEFAULT_ASSISTANT_ID,
-        cursor.as_ref(),
-        60,
-        24_000,
-    )?;
+    let page = assistants::page_for_employee(db, assistant, cursor.as_ref(), 60, 24_000)?;
     Ok(ChatPage {
         messages: page
             .messages
@@ -295,6 +340,7 @@ fn chat_page(db: &Database, before: Option<ChatCursor>) -> Result<ChatPage> {
                 conversation_id: entry.conversation_id.to_string(),
                 session_started_at: entry.session_started_at,
                 starts_session: entry.starts_session,
+                external_channel: entry.external_channel,
                 quote: entry.quote.map(|q| ReplyQuote {
                     source_message_id: q.source_message_id.map(|id| id.to_string()),
                     speaker: q.speaker,
@@ -530,6 +576,25 @@ impl gennie_plugins::BuildJournal for PluginJournal {
         self.llm.controller()?.delegations().accept(update)
     }
 }
+pub(crate) fn conversation_settings(db: &Database, thread: &str) -> Result<gennie_llm::Settings> {
+    let conversation = history::conversation_for_thread(db, thread)?;
+    let origin = gennie_presence::delegation::origin(db, conversation)?
+        .ok_or("La sesión ya no está disponible")?;
+    gennie_employees::runtime_settings_by_id(db, &origin.bot_id)
+}
+
+fn tool_settings(
+    db: &Database,
+    invocation: &Mutex<Option<String>>,
+) -> Result<gennie_llm::Settings> {
+    let thread = invocation
+        .lock()
+        .map_err(|_| "Contexto emisor inválido")?
+        .clone()
+        .ok_or("La herramienta requiere un turno activo")?;
+    conversation_settings(db, &thread)
+}
+
 fn configure_browser_permissions(
     browser: &gennie_browser::Controller,
     settings: Option<&gennie_llm::Settings>,
@@ -740,8 +805,14 @@ impl Backend {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                     let settings = telegram_settings(&telegram_db, request.profile_id.as_deref())?;
-                    telegram_llm.reply_in_channel_with_media(
-                        &request.channel_key,
+                    telegram_llm.reply_in_channel_for(
+                        (
+                            &request.channel_key,
+                            request
+                                .profile_id
+                                .as_deref()
+                                .unwrap_or(assistants::DEFAULT_ASSISTANT_ID),
+                        ),
                         &request.text,
                         &request.images,
                         request.attachment_context.as_deref(),
@@ -772,8 +843,14 @@ impl Backend {
                     return Err("La conversación de Gennie todavía no está disponible".into());
                 }
                 let settings = telegram_settings(&telegram_live_db, request.profile_id.as_deref())?;
-                telegram_live_llm.live_in_channel(
-                    &request.channel_key,
+                telegram_live_llm.live_in_channel_for(
+                    (
+                        &request.channel_key,
+                        request
+                            .profile_id
+                            .as_deref()
+                            .unwrap_or(assistants::DEFAULT_ASSISTANT_ID),
+                    ),
                     offer,
                     &settings,
                     stop,
@@ -885,7 +962,18 @@ impl Backend {
             }
             if active.contains("browser") {
                 let invocation = llm.invocation_context();
-                let mut browser_tools = gennie_browser::scoped_contextual_tools(
+                let permissions_invocation = invocation.clone();
+                let permissions_db = state.db.clone();
+                let permissions = Arc::new(move || {
+                    let settings = tool_settings(&permissions_db, &permissions_invocation)?;
+                    let automation = settings.local_actions && settings.run_commands;
+                    Ok(gennie_browser::ChatPermissions {
+                        automation,
+                        read_files: settings.read_files,
+                        program: automation && settings.read_files && settings.write_files,
+                    })
+                });
+                let mut browser_tools = gennie_browser::scoped_tools(
                     browser.clone(),
                     Arc::new(move || {
                         Ok(invocation
@@ -894,6 +982,7 @@ impl Backend {
                             .as_ref()
                             .map(|thread| format!("chat:{thread}")))
                     }),
+                    Some(permissions.clone()),
                 );
                 let release_browser = browser.clone();
                 llm.configure_invocation_finished(Arc::new(move |thread| {
@@ -908,9 +997,13 @@ impl Backend {
                             );
                             let plugins = plugins.clone();
                             let schema = tool.definition["inputSchema"].clone();
+                            let permissions = permissions.clone();
                             tool.call = Box::new(move |args, context| {
                                 if args["action"] == "delete" {
                                     gennie_browser::validate_arguments(&schema, &args)?;
+                                    if !permissions()?.automation {
+                                        return Err("El control de aplicaciones está desactivado para este asistente".into());
+                                    }
                                     return plugins.request_with_context(args, context);
                                 }
                                 let response = previous(args.clone(), context)?;
@@ -941,7 +1034,25 @@ impl Backend {
                         )
                     });
                 }
-                tools.register(plugin_tools)?;
+                let plugin_db = state.db.clone();
+                let invocation = llm.invocation_context();
+                tools.register(plugin_tools.into_iter().map(|tool| {
+                    let db = plugin_db.clone();
+                    let invocation = invocation.clone();
+                    gennie_mcp::ContextTool {
+                        definition: tool.definition,
+                        call: Box::new(move |args, context| {
+                            // El controlador conserva la validación cuando no hay un turno conversacional.
+                            if let Some(thread) = invocation.lock().map_err(|_| "Contexto emisor inválido")?.clone() {
+                                let settings = conversation_settings(&db, &thread)?;
+                                if !settings.local_actions || !settings.run_commands {
+                                    return Err("El control de aplicaciones está desactivado para este asistente".into());
+                                }
+                            }
+                            (tool.call)(args, context)
+                        }),
+                    }
+                }))?;
             }
             let server = gennie_mcp::Server::start(tools, Path::new(helper))?;
             llm.configure_tools(server.launch())?;
@@ -1058,6 +1169,37 @@ impl Backend {
             )?,
         })
     }
+    fn refresh_assistant_chats(&mut self) -> Result<()> {
+        let db = &self.state.db;
+        let mut active: std::collections::HashMap<_, _> =
+            assistants::active_sessions(db)?.into_iter().collect();
+        let mut activity: std::collections::HashMap<_, _> = assistants::latest_activity(db)?
+            .into_iter()
+            .map(|(id, time, text)| (id, (time, text)))
+            .collect();
+        self.snapshot.assistant_chats = gennie_employees::appearance::list_assistants(db)?
+            .into_iter()
+            .map(|(employee, enabled)| {
+                let session = active.remove(&employee.id);
+                let current = session.as_ref().filter(|s| !s.deleted);
+                let (time, message) = activity.remove(&employee.id).unzip();
+                AssistantChat {
+                    id: employee.id,
+                    name: employee.name,
+                    enabled,
+                    avatar_revision: employee.avatar_revision.map(|v| v.to_string()),
+                    active_id: current.map(|s| s.id.to_string()),
+                    active_session_started_at: current.map(|s| s.started_at.clone()),
+                    active_session_empty: current.is_some_and(|s| s.empty),
+                    active_chat_deleted: session.is_some_and(|s| s.deleted),
+                    last_message: message,
+                    updated_at: time,
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
     fn refresh(&mut self) -> Result<()> {
         let revision = self.revision.load(std::sync::atomic::Ordering::Acquire);
         let profile =
@@ -1068,6 +1210,7 @@ impl Backend {
             avatar_revision: profile.avatar_revision.map(|v| v.to_string()),
         });
         self.snapshot.history_revision = revision.to_string();
+        self.refresh_assistant_chats()?;
         let selected = self
             .snapshot
             .selected_id
@@ -1212,7 +1355,9 @@ impl Backend {
                 serde_json::json!({"profile":employees::load_by_id(&self.state.db, &id)?})
             }
             Request::Create { profile } => {
-                serde_json::json!({"profile":employees::create(&self.state.db, &profile)?})
+                let created = employees::create(&self.state.db, &profile)?;
+                self.refresh_assistant_chats()?;
+                serde_json::json!({"profile":created})
             }
             Request::Remove { id, revision } => {
                 if self.telegram.profile_in_use(&id)? {
@@ -1221,13 +1366,12 @@ impl Backend {
                     );
                 }
                 employees::remove(&self.state.db, &id, revision)?;
+                self.refresh_assistant_chats()?;
                 serde_json::json!({"removed":id})
             }
             Request::Save { profile, avatar } => {
-                if avatar.is_some() && profile.id != employees::Role::Bot.id() {
-                    return Err(
-                        "La edición de imagen está disponible para el asistente principal".into(),
-                    );
+                if avatar.is_some() && profile.role != employees::Role::Bot.as_str() {
+                    return Err("La edición de imagen está disponible para los asistentes".into());
                 }
                 let avatar = avatar
                     .as_deref()
@@ -1245,7 +1389,7 @@ impl Backend {
                         }
                     })?
                 } else {
-                    employees::save(&self.state.db, &profile)?
+                    employees::save_with_avatar(&self.state.db, &profile, avatar.as_deref())?
                 };
                 self.refresh()?;
                 serde_json::json!({"profile":saved})
@@ -1454,6 +1598,15 @@ impl Backend {
         Ok(serde_json::to_string(&result)?)
     }
     fn submit_message(&mut self, text: String, reply_to: Option<i64>) -> Result<()> {
+        self.submit_for(None, text, reply_to)
+    }
+
+    fn submit_for(
+        &mut self,
+        assistant: Option<String>,
+        text: String,
+        reply_to: Option<i64>,
+    ) -> Result<()> {
         if text.trim().is_empty() {
             return Err("Escribe un mensaje".into());
         }
@@ -1470,7 +1623,14 @@ impl Backend {
                 && settings.provider == "inworld"
                 && settings.inworld_model == "inworld-tts-2"
         });
-        let id = controller.speak_turn_for_voice(&text, reply_to, expressive.then_some(true))?;
+        let id = controller.speak_for_assistant(
+            assistant.clone(),
+            &text,
+            reply_to,
+            expressive.then_some(true),
+        )?;
+        self.snapshot.reply_assistant_id =
+            Some(assistant.unwrap_or_else(|| assistants::DEFAULT_ASSISTANT_ID.into()));
         self.voice_rewrite = expressive;
         self.voice_suppressed = false;
         self.snapshot.turn = Some(TurnProgress {
@@ -1616,23 +1776,57 @@ impl Backend {
             }
             Operation::Send(text) => self.submit_message(text, None)?,
             Operation::SendReply(text, id) => self.submit_message(text, Some(id.parse()?))?,
-            Operation::NewChat => {
+            Operation::SendToAssistant {
+                assistant,
+                session,
+                text,
+                quote,
+            } => {
+                if !assistant_employee(&self.state.db, &assistant)?.enabled {
+                    return Err("El asistente está desactivado".into());
+                }
+                let active = assistants::active_session(&self.state.db, &assistant)?;
+                if active.as_ref().is_some_and(|s| s.deleted) {
+                    return Err(
+                        "Inicia un chat nuevo para continuar después de borrar el anterior".into(),
+                    );
+                }
+                if active.map(|s| s.id.to_string()) != session {
+                    return Err("La sesión activa cambió. Revisa el destino antes de enviar".into());
+                }
+                self.submit_for(
+                    Some(assistant),
+                    text,
+                    quote.map(|id| id.parse()).transpose()?,
+                )?;
+            }
+            operation @ (Operation::NewChat | Operation::NewAssistantChat(_)) => {
                 if self.snapshot.turn.is_some() {
                     return Err("Gennie aún está terminando la respuesta".into());
                 }
-                self.llm
-                    .as_ref()
-                    .ok_or("Conversación desactivada")?
-                    .new_chat()?;
+                let controller = self.llm.as_ref().ok_or("Conversación desactivada")?;
+                let assistant = if let Operation::NewAssistantChat(assistant) = operation {
+                    if !assistant_employee(&self.state.db, &assistant)?.enabled {
+                        return Err("El asistente está desactivado".into());
+                    }
+                    controller.new_chat_for(assistant.clone())?;
+                    assistant
+                } else {
+                    controller.new_chat()?;
+                    assistants::DEFAULT_ASSISTANT_ID.into()
+                };
+                self.snapshot.reply_assistant_id = Some(assistant);
                 self.snapshot.reply.clear();
                 self.speech_queue.clear();
                 self.narration.clear();
             }
-            Operation::Connect => self
-                .llm
-                .as_ref()
-                .ok_or("Conversación desactivada")?
-                .connect()?,
+            Operation::Connect => {
+                self.llm
+                    .as_ref()
+                    .ok_or("Conversación desactivada")?
+                    .connect()?;
+                self.snapshot.reply_assistant_id = Some(assistants::DEFAULT_ASSISTANT_ID.into());
+            }
             Operation::OpenBrowser => self.browser.open()?,
             Operation::RenameAssistant(name) => {
                 gennie_employees::avatar::save_profile(
@@ -1676,6 +1870,7 @@ impl Backend {
                 self.snapshot.selected_id = None;
                 self.snapshot.reply.clear();
                 self.snapshot.acknowledged_text = None;
+                self.snapshot.reply_assistant_id = None;
                 self.snapshot.reply_interruption = None;
                 self.snapshot.voice_debug_messages.clear();
                 self.last_completed = None;
@@ -1817,7 +2012,23 @@ impl Backend {
     fn record_error(&mut self, text: String, provider_error: bool, active: bool) {
         self.snapshot.error = Some(text.clone());
         self.snapshot.error_recorded = false;
-        let target = if active {
+        let scoped = active
+            && self
+                .snapshot
+                .reply_assistant_id
+                .as_deref()
+                .is_some_and(|id| id != assistants::DEFAULT_ASSISTANT_ID);
+        let target = if scoped {
+            let assistant = self
+                .snapshot
+                .reply_assistant_id
+                .as_deref()
+                .expect("ámbito comprobado");
+            let Ok(Some(session)) = assistants::active_session(&self.state.db, assistant) else {
+                return;
+            };
+            Some(session.id)
+        } else if active {
             history::load_recent(&self.state.db, None)
                 .ok()
                 .and_then(|h| h.active_id)
@@ -2071,7 +2282,14 @@ impl Backend {
                         refresh_history |= self.observe_speech(&id, event, &mut errors);
                     }
                     NewChatReady => {
-                        self.snapshot.selected_id = None;
+                        if self
+                            .snapshot
+                            .reply_assistant_id
+                            .as_deref()
+                            .is_none_or(|id| id == assistants::DEFAULT_ASSISTANT_ID)
+                        {
+                            self.snapshot.selected_id = None;
+                        }
                         self.snapshot.confirmation = Some("Nuevo chat preparado".into());
                         refresh_history = true;
                     }

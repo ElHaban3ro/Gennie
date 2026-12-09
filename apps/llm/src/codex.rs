@@ -251,16 +251,39 @@ pub(crate) fn load_thread(db: &Database) -> Result<Option<String>> {
 pub(crate) fn save_thread(db: &Database, thread_id: &str) -> Result<()> {
     save_recorded_thread(db, thread_id, None, None)
 }
+
+#[cfg(test)]
 fn save_recorded_thread(
     db: &Database,
     thread_id: &str,
     title: Option<&str>,
     journal: Option<&dyn ConversationJournal>,
 ) -> Result<()> {
+    save_assistant_thread(
+        db,
+        gennie_employees::Role::Bot.id(),
+        thread_id,
+        title,
+        journal,
+    )
+}
+fn save_assistant_thread(
+    db: &Database,
+    assistant: &str,
+    thread_id: &str,
+    title: Option<&str>,
+    journal: Option<&dyn ConversationJournal>,
+) -> Result<()> {
     db.with_connection(|connection| {
         let tx = connection.transaction()?;
-        if let Some(journal) = journal { journal.activate(&tx, "codex", thread_id, title)?; }
-        tx.execute("INSERT INTO codex_conversation(id,thread_id) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')", [thread_id])?;
+        if let Some(journal) = journal {
+            journal.activate_assistant(&tx, assistant, thread_id, title)?;
+        } else if assistant != gennie_employees::Role::Bot.id() {
+            return Err("Diario de chat ausente".into());
+        }
+        if assistant == gennie_employees::Role::Bot.id() {
+            tx.execute("INSERT INTO codex_conversation(id,thread_id) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET thread_id=excluded.thread_id,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')", [thread_id])?;
+        }
         tx.commit()?;
         Ok(())
     })?;
@@ -299,9 +322,11 @@ enum ConnectionMode {
     Channel {
         db: Database,
         key: String,
+        assistant: String,
     },
     Conversation {
         db: Database,
+        assistant: String,
         new_chat: bool,
     },
     Builder {
@@ -335,7 +360,7 @@ impl Session {
         settings: &Settings,
         journal: Arc<dyn ConversationJournal>,
         tools: Option<gennie_mcp::Launch>,
-        key: &str,
+        (key, assistant): (&str, &str),
         ticket: crate::turn::Ticket,
     ) -> Result<Self> {
         Self::connect_scoped(
@@ -347,6 +372,7 @@ impl Session {
             ConnectionMode::Channel {
                 db: db.clone(),
                 key: key.into(),
+                assistant: assistant.into(),
             },
             Some(ticket),
         )
@@ -356,7 +382,7 @@ impl Session {
         db: &Database,
         process: ProcessHandle,
         settings: &Settings,
-        new_chat: bool,
+        (assistant, new_chat): (&str, bool),
         journal: Option<Arc<dyn ConversationJournal>>,
         tools: Option<gennie_mcp::Launch>,
         ticket: Option<crate::turn::Ticket>,
@@ -369,6 +395,7 @@ impl Session {
             tools,
             ConnectionMode::Conversation {
                 db: db.clone(),
+                assistant: assistant.into(),
                 new_chat,
             },
             ticket,
@@ -423,6 +450,7 @@ impl Session {
             tools,
             ConnectionMode::Conversation {
                 db: db.clone(),
+                assistant: gennie_employees::Role::Bot.id().into(),
                 new_chat,
             },
             None,
@@ -797,11 +825,21 @@ impl Session {
         session.journal = journal;
         session.authenticate_model(settings)?;
         let saved = match &mode {
-            ConnectionMode::Conversation { db, new_chat } => {
+            ConnectionMode::Conversation {
+                db,
+                assistant,
+                new_chat,
+            } => {
                 if *new_chat {
                     None
-                } else {
+                } else if assistant == gennie_employees::Role::Bot.id() {
                     load_thread(db)?
+                } else {
+                    session
+                        .journal
+                        .as_ref()
+                        .ok_or("Diario de chat ausente")?
+                        .active_thread(assistant)?
                 }
             }
             ConnectionMode::Channel { key, .. } => session
@@ -829,13 +867,14 @@ impl Session {
         {
             return Err("El proveedor reanudó una conversación distinta".into());
         }
-        if let ConnectionMode::Conversation { db, .. } = &mode {
+        if let ConnectionMode::Conversation { db, assistant, .. } = &mode {
             if saved.is_none() {
                 session.persist_new_thread(thread_id)?;
             }
             session.observe(|| {
-                save_recorded_thread(
+                save_assistant_thread(
                     db,
+                    assistant,
                     thread_id,
                     thread
                         .pointer("/thread/name")
@@ -844,7 +883,7 @@ impl Session {
                 )
             })?;
         }
-        if let ConnectionMode::Channel { db, key } = &mode {
+        if let ConnectionMode::Channel { db, key, assistant } = &mode {
             if saved.is_none() {
                 session.persist_new_thread(thread_id)?;
             }
@@ -855,7 +894,7 @@ impl Session {
                         .journal
                         .as_ref()
                         .ok_or("Diario de canal ausente")?
-                        .activate_channel(&tx, key, thread_id)?;
+                        .activate_channel_for(&tx, assistant, key, thread_id)?;
                     tx.commit()?;
                     Ok(())
                 })
@@ -968,7 +1007,12 @@ impl Session {
         tools.validate_inventory(&self.response(13, HANDSHAKE_TIMEOUT)?)
     }
 
+    #[cfg(test)]
     pub fn new_chat(&mut self, db: &Database) -> Result<()> {
+        self.new_chat_for(db, gennie_employees::Role::Bot.id())
+    }
+
+    pub fn new_chat_for(&mut self, db: &Database, assistant: &str) -> Result<()> {
         self.send(
             json!({"jsonrpc":"2.0","id":6,"method":"thread/start","params":{
                 "cwd":self.cwd,
@@ -987,8 +1031,9 @@ impl Session {
             return Err("El proveedor no creó un chat distinto".into());
         }
         self.persist_new_thread(thread_id)?;
-        save_recorded_thread(
+        save_assistant_thread(
             db,
+            assistant,
             thread_id,
             thread
                 .pointer("/thread/name")
@@ -2906,7 +2951,16 @@ done
             Ok(())
         })
         .unwrap();
-        assert!(save_recorded_thread(&db, "new", None, Some(&FailingJournal)).is_err());
+        assert!(
+            save_assistant_thread(
+                &db,
+                gennie_employees::Role::Bot.id(),
+                "new",
+                None,
+                Some(&FailingJournal)
+            )
+            .is_err()
+        );
         assert_eq!(load_thread(&db).unwrap().as_deref(), Some("old"));
         db.with_connection(|connection| {
             assert_eq!(

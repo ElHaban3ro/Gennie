@@ -160,7 +160,6 @@ pub(crate) fn step_with_guide(
     if closing() {
         return Ok(false);
     }
-    let bot = employees::load(db, employees::Role::Bot)?;
     let store = Store(db.clone());
     let Some((update, ready)) = store.next()? else {
         return Ok(false);
@@ -173,7 +172,15 @@ pub(crate) fn step_with_guide(
         store.discard(&update)?;
         return Ok(true);
     };
+    let Ok(bot) = employees::load_by_id(db, &update.origin.bot_id) else {
+        store.discard(&update)?;
+        return Ok(true);
+    };
     if update.guidance.is_some() && update.state == "succeeded" {
+        if !bot.enabled {
+            store.discard(&update)?;
+            return Ok(true);
+        }
         let deliver = guidance::step(&store, &update, &context, &bot, guide, render, closing)?;
         if deliver && !closing() {
             checked_delivery(&store, &update, journal, guide)?;
@@ -183,10 +190,11 @@ pub(crate) fn step_with_guide(
     let mut duration = None;
     let result = prompt(&update, &context)
         .and_then(|input| {
+            let settings = employees::runtime_settings_by_id(db, &bot.id)?;
             store.reserve(&update, &bot)?;
             let started = std::time::Instant::now();
             let value = render(
-                &bot.settings(),
+                &settings,
                 INSTRUCTIONS,
                 &input,
                 crate::codex::ScopedOutput::Message,

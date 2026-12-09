@@ -258,7 +258,7 @@ fn migration_0019_preserves_history_rolls_back_and_reopens_an_interrupted_fragme
         db: db.clone(),
         revision: Arc::default(),
     };
-    activate(&journal, "active");
+    history::legacy_fixture::activate(&db, "active");
     journal
         .append("codex", "active", "user", "Conservar á🦀")
         .unwrap();
@@ -591,7 +591,7 @@ fn migration_and_reopen_preserve_history_and_receipts_and_retain_bound_evidence(
         db: db.clone(),
         revision: Arc::default(),
     };
-    let conversation = activate(&journal, "old");
+    let conversation = history::legacy_fixture::activate(&db, "old");
     journal
         .append("codex", "old", "assistant", "Historial íntegro á🦀")
         .unwrap();

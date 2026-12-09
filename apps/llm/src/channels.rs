@@ -48,6 +48,25 @@ impl LlmModule {
         settings: &Settings,
         stopping: Arc<AtomicBool>,
     ) -> Result<String> {
+        self.reply_in_channel_for(
+            (key, employees::Role::Bot.id()),
+            text,
+            images,
+            attachment_context,
+            settings,
+            stopping,
+        )
+    }
+
+    pub fn reply_in_channel_for(
+        &self,
+        scope: (&str, &str),
+        text: &str,
+        images: &[String],
+        attachment_context: Option<&str>,
+        settings: &Settings,
+        stopping: Arc<AtomicBool>,
+    ) -> Result<String> {
         if attachment_context.is_some_and(|s| s.len() > 65536) {
             return Err("Metadatos de adjuntos demasiado grandes".into());
         }
@@ -58,7 +77,7 @@ impl LlmModule {
         {
             return Err("Imágenes de entrada inválidas o demasiado grandes".into());
         }
-        self.with_channel(key, settings, stopping, |session| {
+        self.with_channel(scope, settings, stopping, |session| {
             let mut messages = Vec::new();
             session.speak_stream_reply_with_media(
                 text,
@@ -89,7 +108,24 @@ impl LlmModule {
         stopping: Arc<AtomicBool>,
         peer: &mut impl FnMut(Option<&str>) -> Result<bool>,
     ) -> Result<()> {
-        self.with_channel(key, settings, stopping.clone(), |session| {
+        self.live_in_channel_for(
+            (key, employees::Role::Bot.id()),
+            offer,
+            settings,
+            stopping,
+            peer,
+        )
+    }
+
+    pub fn live_in_channel_for(
+        &self,
+        scope: (&str, &str),
+        offer: &str,
+        settings: &Settings,
+        stopping: Arc<AtomicBool>,
+        peer: &mut impl FnMut(Option<&str>) -> Result<bool>,
+    ) -> Result<()> {
+        self.with_channel(scope, settings, stopping.clone(), |session| {
             peer(None)?;
             if stopping.load(Ordering::Acquire) {
                 return Ok(());
@@ -101,7 +137,7 @@ impl LlmModule {
 
     fn with_channel<T>(
         &self,
-        key: &str,
+        scope: (&str, &str),
         settings: &Settings,
         stopping: Arc<AtomicBool>,
         run: impl FnOnce(&mut codex::Session) -> Result<T>,
@@ -133,7 +169,7 @@ impl LlmModule {
             settings,
             journal,
             tools,
-            key,
+            scope,
             turn::Ticket::channel(context),
         )?;
         let thread = session.thread_id().to_owned();

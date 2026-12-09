@@ -52,9 +52,13 @@ pub(crate) fn scope_desktop_capture(
             let key = gennie_presence::channels::key_for_thread(&db, &thread)?;
             let settings = if let Some(key) = &key {
                 let profile = telegram.channel_profile(key)?;
-                crate::runtime::telegram_settings(&db, profile.as_deref())?
+                let assigned = crate::runtime::telegram_settings(&db, profile.as_deref())?;
+                let mut owner = crate::runtime::conversation_settings(&db, &thread)?;
+                owner.local_actions &= assigned.local_actions;
+                owner.run_commands &= assigned.run_commands;
+                owner
             } else {
-                gennie_employees::runtime_settings(&db, gennie_employees::Role::Bot)?
+                crate::runtime::conversation_settings(&db, &thread)?
             };
             if !settings.local_actions || !settings.run_commands {
                 return Err(
@@ -93,9 +97,10 @@ pub(crate) fn tools(
             .ok_or("Esta operación requiere el chat de Telegram de origen")?;
         let profile = control.channel_profile(&key)?;
         let settings = crate::runtime::telegram_settings(&db, profile.as_deref())?;
+        let owner = crate::runtime::conversation_settings(&db, &thread)?;
         Ok(gennie_telegram::tools::Channel {
             key,
-            read_files: settings.read_files,
+            read_files: settings.read_files && owner.read_files,
         })
     });
     gennie_telegram::tools::contextual_tools(

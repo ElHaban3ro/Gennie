@@ -144,14 +144,18 @@ fn step(
         receiver.0.store.discard(&update)?;
         return Ok(true);
     };
-    let bot = employees::load(&receiver.0.store.0, employees::Role::Bot)?;
+    let Ok(bot) = employees::load_by_id(&receiver.0.store.0, &update.origin.bot_id) else {
+        receiver.0.store.discard(&update)?;
+        return Ok(true);
+    };
     let mut duration_ms = None;
     let (text, failure) = if update.needs_model() {
         match prompt(&update, &context)
             .and_then(|prompt| {
+                let settings = employees::runtime_settings_by_id(&receiver.0.store.0, &bot.id)?;
                 receiver.0.store.reserve_render(&update, &bot)?;
                 let started = std::time::Instant::now();
-                let result = render(&bot.settings(), &prompt, &update);
+                let result = render(&settings, &prompt, &update);
                 duration_ms =
                     Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
                 result

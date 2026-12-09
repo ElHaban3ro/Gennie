@@ -239,8 +239,6 @@ impl Integration {
         stop: Arc<AtomicBool>,
         approved_profile: impl Fn() -> Result<Option<String>>,
     ) -> Result<()> {
-        let mut request = request.clone();
-        request.profile_id = approved_profile()?;
         let still_approved = || -> Result<()> {
             if approved_profile()? != request.profile_id {
                 return Err("Cambió el perfil de Telegram. Inicia una nueva sesión Live".into());
@@ -248,7 +246,8 @@ impl Integration {
             Ok(())
         };
         let mut next_poll = Instant::now();
-        (self.connect)(&request, offer, stop.clone(), &mut |answer| {
+        still_approved()?;
+        (self.connect)(request, offer, stop.clone(), &mut |answer| {
             if let Some(sdp) = answer {
                 if !valid_sdp(sdp) {
                     return Err("Respuesta WebRTC inválida".into());

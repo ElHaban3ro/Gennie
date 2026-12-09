@@ -24,7 +24,9 @@ impl Origin {
     pub fn validate(&self) -> Result<()> {
         if self.conversation_id <= 0
             || self.epoch <= 0
-            || self.bot_id != employees::Role::Bot.id()
+            || self.bot_id.is_empty()
+            || self.bot_id.len() > 100
+            || self.bot_id.chars().any(char::is_control)
             || self
                 .provider_thread
                 .as_ref()

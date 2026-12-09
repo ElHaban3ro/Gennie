@@ -36,7 +36,7 @@ pub(crate) fn prepare(
     }
     db.with_connection(|c| {
         let tx=c.transaction()?;
-        let (conversation,epoch):(i64,i64)=tx.query_row("SELECT c.id,c.delivery_epoch FROM presence_conversations c JOIN presence_assistant_conversations s ON s.conversation_id=c.id WHERE c.provider=?1 AND c.provider_thread_id=?2 AND s.assistant_id='gennie' AND (EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=c.id) OR EXISTS(SELECT 1 FROM presence_channel_conversations r WHERE r.conversation_id=c.id))",params![provider,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
+        let (conversation,epoch):(i64,i64)=tx.query_row("SELECT c.id,c.delivery_epoch FROM presence_conversations c JOIN presence_assistant_conversations s ON s.conversation_id=c.id WHERE c.provider=?1 AND c.provider_thread_id=?2 AND (EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=c.id) OR EXISTS(SELECT 1 FROM presence_channel_conversations r WHERE r.conversation_id=c.id))",params![provider,thread],|r|Ok((r.get(0)?,r.get(1)?)))?;
         // El worker de conversación es serial. Una reserva previa no confirmada
         // pertenece a un envío interrumpido, incluso si falló guardar su incertidumbre.
         tx.execute("UPDATE presence_provider_inputs SET state='uncertain' WHERE conversation_id=?1 AND delivery_epoch=?2 AND provider=?3 AND provider_thread=?4 AND state='reserved'",params![conversation,epoch,provider,thread])?;

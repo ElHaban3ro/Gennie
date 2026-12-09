@@ -413,7 +413,7 @@ fn migration_backfills_only_attributed_messages_and_file_recovery_preserves_rece
         db: db.clone(),
         revision: Arc::new(AtomicU64::new(0)),
     };
-    let conversation = activate(&j, "current");
+    let conversation = crate::history::legacy_fixture::activate(&db, "current");
     j.append(
         "codex",
         "current",

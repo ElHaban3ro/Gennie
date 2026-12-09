@@ -536,6 +536,177 @@ fn new_chat_reuses_empty_active_chat_and_returns_from_reading_after_reopen() {
 }
 
 #[test]
+fn assistant_history_combines_channels_without_sharing_context_between_employees() {
+    use gennie_employees as employees;
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    let db = &backend.state.db;
+    let mut profile = employees::load(db, employees::Role::Bot).unwrap();
+    profile.name = "Asistente alterno".into();
+    let alternate = employees::create(db, &profile).unwrap();
+    let journal = PresenceModule::default().conversation_journal(db.clone());
+    let activate = |assistant, thread, channel| {
+        db.with_connection(|c| {
+            let tx = c.transaction()?;
+            if let Some(channel) = channel {
+                journal.activate_channel_for(&tx, assistant, channel, thread)?;
+            } else {
+                journal.activate_assistant(&tx, assistant, thread, None)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    };
+
+    let primary = assistants::DEFAULT_ASSISTANT_ID;
+    activate(primary, "principal-local", None).unwrap();
+    activate(primary, "principal-telegram", Some("telegram:principal")).unwrap();
+    activate(&alternate.id, "alterno-local", None).unwrap();
+    activate(&alternate.id, "alterno-telegram", Some("telegram:alterno")).unwrap();
+    assert!(activate(primary, "alterno-telegram", Some("telegram:principal")).is_err());
+    for (thread, text) in [
+        ("principal-local", "Local principal"),
+        ("principal-telegram", "Telegram principal"),
+        ("alterno-local", "Local alterno"),
+        ("alterno-telegram", "Telegram alterno"),
+    ] {
+        journal.prepare_user("codex", thread, text, None).unwrap();
+    }
+    let primary_id = assistants::active_session(db, primary).unwrap().unwrap().id;
+    let old_id = assistants::active_session(db, &alternate.id)
+        .unwrap()
+        .unwrap()
+        .id;
+    let local = assistant_chat_page(db, &alternate.id, None).unwrap();
+    assert_eq!(
+        local
+            .messages
+            .iter()
+            .map(|m| m.message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Local alterno", "Telegram alterno"]
+    );
+    assert!(local.messages.iter().all(|m| m.starts_session));
+    let original = local.messages[0].id.parse().unwrap();
+    let cross = assistant_chat_page(db, primary, None).unwrap();
+    assert_eq!(
+        cross
+            .messages
+            .iter()
+            .map(|m| m.message.text.as_str())
+            .collect::<Vec<_>>(),
+        ["Local principal", "Telegram principal"]
+    );
+    assert!(
+        assistant_chat_page(
+            db,
+            &alternate.id,
+            Some(ChatCursor {
+                message_id: cross.messages[0].id.clone(),
+                created_at: cross.messages[0].message.created_at.clone(),
+            })
+        )
+        .is_err()
+    );
+
+    activate(&alternate.id, "alterno-nuevo", None).unwrap();
+    assert_eq!(
+        assistants::active_session(db, primary).unwrap().unwrap().id,
+        primary_id
+    );
+    let current = assistants::active_session(db, &alternate.id)
+        .unwrap()
+        .unwrap();
+    assert!(current.empty);
+    assert_ne!(current.id, old_id);
+    assert!(
+        journal
+            .prepare_user(
+                "codex",
+                "alterno-nuevo",
+                "Cita ajena",
+                Some(cross.messages[0].id.parse().unwrap())
+            )
+            .is_err()
+    );
+    journal
+        .prepare_user("codex", "alterno-nuevo", "Continúa aquí", Some(original))
+        .unwrap();
+
+    let origin = gennie_presence::delegation::origin(db, current.id)
+        .unwrap()
+        .unwrap();
+    origin.validate().unwrap();
+    assert_eq!(origin.bot_id, alternate.id);
+    backend.refresh().unwrap();
+    assert_eq!(backend.snapshot.assistant_chats.len(), 2);
+    assert_eq!(
+        backend.snapshot.assistant_chats[1].active_id.as_deref(),
+        Some(current.id.to_string().as_str())
+    );
+    assert!(
+        backend
+            .apply(Operation::SendToAssistant {
+                assistant: alternate.id.clone(),
+                session: Some(old_id.to_string()),
+                text: "Destino viejo".into(),
+                quote: None,
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("sesión activa cambió")
+    );
+    let db = &backend.state.db;
+    db.with_connection(|c| {
+        let tx = c.transaction()?;
+        journal.activate_assistant(&tx, &alternate.id, "alterno-vacio", None)?;
+        tx.execute("UPDATE modules SET active=1 WHERE name='llm'", [])?;
+        tx.commit()?;
+        Ok(())
+    })
+    .unwrap();
+    let empty_id = assistants::active_session(db, &alternate.id)
+        .unwrap()
+        .unwrap()
+        .id
+        .to_string();
+    drop(backend);
+
+    let mut reopened = fixture.open();
+    let page = assistant_chat_page(&reopened.state.db, &alternate.id, None).unwrap();
+    assert_eq!(page.messages.len(), 3);
+    assert_eq!(
+        page.messages[2].quote.as_ref().unwrap().text,
+        "Local alterno"
+    );
+    assert_eq!(
+        reopened.snapshot.assistant_chats[1].active_id.as_deref(),
+        Some(empty_id.as_str())
+    );
+    reopened
+        .apply(Operation::NewAssistantChat(alternate.id.clone()))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while reopened.snapshot.confirmation.is_none() && std::time::Instant::now() < deadline {
+        reopened.tick();
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        reopened.snapshot.confirmation.as_deref(),
+        Some("Nuevo chat preparado")
+    );
+    assert_eq!(
+        reopened.snapshot.assistant_chats[1].active_id.as_deref(),
+        Some(empty_id.as_str())
+    );
+    assert_eq!(
+        reopened.snapshot.assistant_chats[0].active_id.as_deref(),
+        Some(primary_id.to_string().as_str())
+    );
+}
+
+#[test]
 fn coordinator_preserves_read_selection_mutations_and_shutdown_across_reopen() {
     let fixture = Fixture::new();
     fixture.seed_selection();

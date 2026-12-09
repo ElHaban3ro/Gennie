@@ -71,6 +71,36 @@ pub trait ConversationJournal: Send + Sync {
         Err("El diario no admite canales".into())
     }
 
+    fn active_thread(&self, _assistant: &str) -> Result<Option<String>> {
+        Err("El diario no admite sesiones por asistente".into())
+    }
+
+    fn activate_assistant(
+        &self,
+        connection: &gennie_db::SqliteConnection,
+        assistant: &str,
+        thread: &str,
+        title: Option<&str>,
+    ) -> Result<()> {
+        if assistant != employees::Role::Bot.id() {
+            return Err("El diario no admite sesiones por asistente".into());
+        }
+        self.activate(connection, "codex", thread, title)
+    }
+
+    fn activate_channel_for(
+        &self,
+        connection: &gennie_db::SqliteConnection,
+        assistant: &str,
+        key: &str,
+        thread: &str,
+    ) -> Result<()> {
+        if assistant != employees::Role::Bot.id() {
+            return Err("El diario no admite sesiones por asistente".into());
+        }
+        self.activate_channel(connection, key, thread)
+    }
+
     fn delegation_origin(&self, _conversation: i64) -> Result<Option<delegation::Origin>> {
         Err("El diario no admite delegaciones".into())
     }
@@ -280,8 +310,14 @@ pub type RealtimeTransport = Box<
 enum Command {
     Connect,
     Live(RealtimeTransport),
-    Speak(String, Option<i64>, turn::Ticket, Option<bool>),
-    NewChat,
+    Speak(
+        String,
+        Option<i64>,
+        turn::Ticket,
+        Option<bool>,
+        Option<String>,
+    ),
+    NewChat(Option<String>),
     SaveSettings(Settings),
     SaveEmployee(
         employees::Profile,
@@ -582,6 +618,7 @@ impl LlmModule {
             .name("llm-conversation".into())
             .spawn(move || {
                 let mut session = None;
+                let mut session_profile: Option<(String, Settings)> = None;
                 while let Ok(command) = commands.recv() {
                     if worker_stopping.load(Ordering::SeqCst) {
                         break;
@@ -636,8 +673,17 @@ impl LlmModule {
                         let _ = reply.send(result.map_err(|e| e.to_string()));
                         continue;
                     }
+                    let assistant = match &command {
+                        Command::Speak(_, _, _, _, assistant) | Command::NewChat(assistant) => assistant.as_deref(),
+                        _ => None,
+                    }.unwrap_or(employees::Role::Bot.id()).to_owned();
+                    if session_profile.as_ref().is_some_and(|(id, _)| *id != assistant) {
+                        session = None;
+                        worker_process.kill();
+                        session_profile = None;
+                    }
                     let ticket = match &command {
-                        Command::Speak(_, _, ticket, _) => Some(ticket.clone()),
+                        Command::Speak(_, _, ticket, _, _) => Some(ticket.clone()),
                         _ => None,
                     };
                     let emit_connection = |connecting: bool| {
@@ -665,10 +711,34 @@ impl LlmModule {
                         if let Some(ticket) = &ticket {
                             ticket.context.check()?;
                         }
-                        if matches!(&command, Command::NewChat)
-                            && reuse_empty_chat(&db, journal.as_deref())?
-                        {
-                            return Ok(Some(Event::NewChatReady));
+                        let current = if assistant == employees::Role::Bot.id() {
+                            current
+                        } else {
+                            let profile = employees::load_by_id(&db, &assistant)?;
+                            if profile.role != employees::Role::Bot.as_str() {
+                                return Err("El empleado ya no es un asistente".into());
+                            }
+                            employees::runtime_settings_by_id(&db, &assistant)?
+                        };
+                        if matches!(&command, Command::NewChat(_)) {
+                            let empty = if assistant == employees::Role::Bot.id() {
+                                reuse_empty_chat(&db, journal.as_deref())?
+                            } else {
+                                let journal = journal.as_deref().ok_or("Diario de chat ausente")?;
+                                match journal.active_thread(&assistant)? {
+                                    Some(thread) => journal.is_empty("codex", &thread)?,
+                                    None => false,
+                                }
+                            };
+                            if empty {
+                                return Ok(Some(Event::NewChatReady));
+                            }
+                        }
+                        let profile = (assistant.clone(), current.clone());
+                        if session_profile.as_ref() != Some(&profile) {
+                            session = None;
+                            worker_process.kill();
+                            session_profile = Some(profile);
                         }
                         if session.is_none() {
                             emit_connection(true);
@@ -687,29 +757,19 @@ impl LlmModule {
                             };
                             session = Some(if let Some(scripted) = scripted {
                                 scripted
-                            } else if matches!(&command, Command::NewChat) {
-                                codex::Session::connect_recorded_for_turn(
-                                    &db,
-                                    worker_process.clone(),
-                                    &current,
-                                    true,
-                                    journal.clone(),
-                                    tools.clone(),
-                                    ticket.clone(),
-                                )?
                             } else {
                                 codex::Session::connect_recorded_for_turn(
                                     &db,
                                     worker_process.clone(),
                                     &current,
-                                    false,
+                                    (&assistant, matches!(&command, Command::NewChat(_))),
                                     journal.clone(),
                                     tools.clone(),
                                     ticket.clone(),
                                 )?
                             });
                             emit_connection(false);
-                            if matches!(&command, Command::NewChat) {
+                            if matches!(&command, Command::NewChat(_)) {
                                 return Ok(Some(Event::NewChatReady));
                             }
                         }
@@ -728,7 +788,7 @@ impl LlmModule {
                                 result?;
                                 Ok(None)
                             }
-                            Command::Speak(text, reply_to, ticket, spoken_style) => {
+                            Command::Speak(text, reply_to, ticket, spoken_style, _) => {
                                 let mut inline = spoken::InlineVoice::default();
                                 let mut last_unadapted = None;
                                 session
@@ -810,8 +870,8 @@ impl LlmModule {
                                 }
                                 Ok(None)
                             }
-                            Command::NewChat => {
-                                session.as_mut().expect("sesión creada").new_chat(&db)?;
+                            Command::NewChat(_) => {
+                                session.as_mut().expect("sesión creada").new_chat_for(&db, &assistant)?;
                                 Ok(Some(Event::NewChatReady))
                             }
                             Command::Connect
@@ -963,7 +1023,10 @@ impl Controller {
         self.submit(Command::Connect)
     }
     pub fn new_chat(&self) -> Result<()> {
-        self.submit(Command::NewChat)
+        self.submit(Command::NewChat(None))
+    }
+    pub fn new_chat_for(&self, assistant: String) -> Result<()> {
+        self.submit(Command::NewChat(Some(assistant)))
     }
     pub fn settings(&self) -> Settings {
         self.settings
@@ -1010,6 +1073,15 @@ impl Controller {
         reply_to: Option<i64>,
         spoken_style: Option<bool>,
     ) -> Result<String> {
+        self.speak_for_assistant(None, text, reply_to, spoken_style)
+    }
+    pub fn speak_for_assistant(
+        &self,
+        assistant: Option<String>,
+        text: &str,
+        reply_to: Option<i64>,
+        spoken_style: Option<bool>,
+    ) -> Result<String> {
         if text.trim().is_empty()
             || text.chars().count() > 1200
             || reply_to.is_some_and(|id| id <= 0)
@@ -1027,11 +1099,8 @@ impl Controller {
             }
         };
         let id = ticket.id.clone();
-        if self
-            .sender
-            .try_send(Command::Speak(text.into(), reply_to, ticket, spoken_style))
-            .is_err()
-        {
+        let command = Command::Speak(text.into(), reply_to, ticket, spoken_style, assistant);
+        if self.sender.try_send(command).is_err() {
             self.turns.finish(&id);
             self.pending.store(false, Ordering::SeqCst);
             return Err("No se pudo enviar el mensaje".into());
@@ -1132,7 +1201,7 @@ mod tests {
             .sender
             .clone();
         for _ in 0..10 {
-            sender.send(Command::NewChat).unwrap();
+            sender.send(Command::NewChat(None)).unwrap();
             let event = controller
                 .events
                 .lock()
@@ -1524,7 +1593,7 @@ mod reply_input_tests {
                 controller.speak(text).unwrap();
             }
             match commands.recv().unwrap() {
-                Command::Speak(saved, source, _, _) => {
+                Command::Speak(saved, source, _, _, _) => {
                     assert_eq!(saved, text);
                     assert_eq!(source, if quoted { Some(42) } else { None });
                 }

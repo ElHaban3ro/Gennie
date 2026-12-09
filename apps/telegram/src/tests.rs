@@ -1158,7 +1158,7 @@ fn voice_and_audio_use_the_same_channel_with_full_transcript_and_one_download() 
         );
         assert_eq!(
             requests[0].channel_key,
-            format!("telegram:{BOT}:{ALICE}:{ALICE}:9:0")
+            format!("telegram:{BOT}:{ALICE}:{ALICE}:9:0:configured-profile")
         );
         drop(requests);
         store.0.with_connection(|c| {
@@ -2003,7 +2003,7 @@ fn menu_voice_reuses_the_approved_private_chat_without_creating_a_telegram_messa
     let menu = store.menu_request(BOT, ALICE).unwrap();
     assert_eq!(
         menu.channel_key,
-        format!("telegram:{BOT}:{ALICE}:{ALICE}:0:{}", reset.id)
+        format!("telegram:{BOT}:{ALICE}:{ALICE}:0:{}:dedicado", reset.id)
     );
     assert_eq!(menu.profile_id.as_deref(), Some("dedicado"));
     assert!(store.claim(BOT, true).unwrap().is_none());

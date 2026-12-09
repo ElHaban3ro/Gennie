@@ -31,6 +31,38 @@ pub fn user_turn_for_thread(db: &Database, thread: &str) -> Result<UserTurn> {
     db.with_connection(|c|Ok(c.query_row("SELECT h.id,c.id,c.delivery_epoch,substr(h.text,1,4000),length(h.text)>4000,h.created_at FROM presence_history h JOIN presence_conversations c ON c.id=h.conversation_id WHERE (EXISTS(SELECT 1 FROM presence_current_conversation a WHERE a.conversation_id=c.id) OR EXISTS(SELECT 1 FROM presence_channel_conversations r WHERE r.conversation_id=c.id)) AND c.provider='codex' AND c.provider_thread_id=?1 AND c.deleted=0 AND h.speaker='user' ORDER BY h.id DESC LIMIT 1",[thread],|r|Ok(UserTurn{message_id:r.get(0)?,conversation_id:r.get(1)?,epoch:r.get(2)?,text:r.get(3)?,truncated:r.get(4)?,created_at:r.get(5)?}))?))
 }
 
+impl Journal {
+    fn activate_local(
+        &self,
+        c: &SqliteConnection,
+        assistant: &str,
+        provider: &str,
+        thread: &str,
+        title: Option<&str>,
+    ) -> Result<()> {
+        let id = crate::assistants::ensure_session(c, assistant, provider, thread, "Nuevo chat")?;
+        let channel: bool = c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM presence_channel_conversations WHERE conversation_id=?1)",
+            [id],
+            |r| r.get(0),
+        )?;
+        if channel {
+            return Err("La sesión pertenece a otro canal".into());
+        }
+        c.execute(
+            "INSERT INTO presence_current_conversation(assistant_id,id,conversation_id)
+             VALUES(?1,CASE WHEN ?1='gennie' THEN 1 END,?2)
+             ON CONFLICT(assistant_id) DO UPDATE SET conversation_id=excluded.conversation_id",
+            params![assistant, id],
+        )?;
+        if let Some(title) = title {
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            c.execute("UPDATE presence_conversations SET provider_title=NULLIF(?2,'') WHERE id=?1 AND deleted=0",params![id,title])?;
+        }
+        Ok(())
+    }
+}
+
 impl gennie_llm::ConversationJournal for Journal {
     fn channel_thread(&self, key: &str) -> Result<Option<String>> {
         crate::channels::thread(&self.db, key)
@@ -164,15 +196,45 @@ impl gennie_llm::ConversationJournal for Journal {
         thread_id: &str,
         title: Option<&str>,
     ) -> Result<()> {
-        connection.execute("INSERT INTO presence_conversations(provider,provider_thread_id,title) VALUES(?1,?2,'Nuevo chat') ON CONFLICT(provider,provider_thread_id) DO NOTHING", params![provider,thread_id])?;
-        connection.execute("INSERT INTO presence_current_conversation(id,conversation_id) SELECT 1,id FROM presence_conversations WHERE provider=?1 AND provider_thread_id=?2 ON CONFLICT(id) DO UPDATE SET conversation_id=excluded.conversation_id", params![provider,thread_id])?;
-        if let Some(title) = title {
-            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
-            let title = if title.is_empty() { None } else { Some(title) };
-            connection.execute("UPDATE presence_conversations SET provider_title=?3 WHERE provider=?1 AND provider_thread_id=?2 AND deleted=0",params![provider,thread_id,title])?;
-        }
-        Ok(())
+        self.activate_local(
+            connection,
+            crate::assistants::DEFAULT_ASSISTANT_ID,
+            provider,
+            thread_id,
+            title,
+        )
     }
+
+    fn activate_assistant(
+        &self,
+        connection: &SqliteConnection,
+        assistant: &str,
+        thread: &str,
+        title: Option<&str>,
+    ) -> Result<()> {
+        self.activate_local(connection, assistant, "codex", thread, title)
+    }
+
+    fn active_thread(&self, assistant: &str) -> Result<Option<String>> {
+        self.db.with_connection(|c| {
+            let mut q = c.prepare(
+                "SELECT c.provider_thread_id FROM presence_current_conversation a
+                 JOIN presence_conversations c ON c.id=a.conversation_id WHERE a.assistant_id=?1",
+            )?;
+            Ok(q.query_map([assistant], |r| r.get(0))?.next().transpose()?)
+        })
+    }
+
+    fn activate_channel_for(
+        &self,
+        c: &SqliteConnection,
+        assistant: &str,
+        key: &str,
+        thread: &str,
+    ) -> Result<()> {
+        crate::channels::activate_for(c, assistant, key, thread)
+    }
+
     fn append(&self, provider: &str, thread_id: &str, speaker: &str, text: &str) -> Result<()> {
         if text.trim().is_empty() {
             return Ok(());

@@ -8,6 +8,8 @@ impl Store {
         update.validate()?;
         let document = serde_json::to_string(update)?;
         let origin = serde_json::to_string(&update.origin)?;
+        // La FK histórica identifica al servicio que procesa el inbox. El documento conserva el asistente emisor.
+        let inbox_owner = employees::Role::Bot.id();
         self.0.with_connection(|c| {
             let tx=c.transaction()?;
             let existing={let mut s=tx.prepare("SELECT document FROM llm_delegation_updates WHERE event_key=?1")?;s.query_map([&update.event_key],|r|r.get::<_,String>(0))?.next().transpose()?};
@@ -17,8 +19,8 @@ impl Store {
             }
             let count:i64=tx.query_row("SELECT (SELECT count(*) FROM llm_delegation_updates WHERE state IN ('pending','rendering','ready'))+(SELECT count(*) FROM llm_execution_notices WHERE state IN ('pending','rendering','ready'))",[],|r|r.get(0))?;
             if count>=512 { return Err("Hay demasiadas actualizaciones pendientes del bot".into()); }
-            tx.execute("INSERT OR IGNORE INTO llm_delegations(id,request_id,bot_id,source_id,origin,job_id,plugin_id,objective) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![update.delegation_id,update.request_id,update.origin.bot_id,update.source_id,origin,update.job_id,update.plugin_id,update.objective])?;
-            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM llm_delegations WHERE id=?1 AND request_id=?2 AND bot_id=?3 AND source_id=?4 AND origin=?5 AND job_id=?6 AND plugin_id=?7 AND objective=?8)",params![update.delegation_id,update.request_id,update.origin.bot_id,update.source_id,origin,update.job_id,update.plugin_id,update.objective],|r|r.get(0))?;
+            tx.execute("INSERT OR IGNORE INTO llm_delegations(id,request_id,bot_id,source_id,origin,job_id,plugin_id,objective) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",params![update.delegation_id,update.request_id,inbox_owner,update.source_id,origin,update.job_id,update.plugin_id,update.objective])?;
+            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM llm_delegations WHERE id=?1 AND request_id=?2 AND bot_id=?3 AND source_id=?4 AND origin=?5 AND job_id=?6 AND plugin_id=?7 AND objective=?8)",params![update.delegation_id,update.request_id,inbox_owner,update.source_id,origin,update.job_id,update.plugin_id,update.objective],|r|r.get(0))?;
             if !valid { return Err("La delegación ya pertenece a otro origen o solicitud".into()); }
             let newer:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM llm_delegation_updates WHERE delegation_id=?1 AND sequence>?2)",params![update.delegation_id,update.sequence],|r|r.get(0))?;
             tx.execute("UPDATE llm_delegation_updates SET state='superseded',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE delegation_id=?1 AND sequence<?2 AND state IN ('pending','ready')",params![update.delegation_id,update.sequence])?;

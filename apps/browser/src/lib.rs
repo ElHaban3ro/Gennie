@@ -13,7 +13,8 @@ use std::{
     },
 };
 pub use tools::{
-    contextual_tools, scoped_contextual_tools, tool_output, tools, validate as validate_arguments,
+    ChatPermissions, contextual_tools, scoped_contextual_tools, scoped_tools, tool_output, tools,
+    validate as validate_arguments,
 };
 
 /// Transportes de consulta implementados por Gennie, sin pasos de escritura del plugin.
@@ -178,6 +179,14 @@ impl Controller {
         request: Value,
         context: gennie_mcp::CallContext,
     ) -> Result<Value> {
+        self.automate_with_policy(request, context, true)
+    }
+    fn automate_with_policy(
+        &self,
+        request: Value,
+        context: gennie_mcp::CallContext,
+        allow_program: bool,
+    ) -> Result<Value> {
         context.check()?;
         if !self.inner.automation_allowed.load(Ordering::Acquire) {
             return Err(
@@ -195,7 +204,7 @@ impl Controller {
                     .into(),
             );
         }
-        self.call_with_context(request, context)
+        self.call_inner(request, context, allow_program)
     }
     /// Invoca la misma función verificada que MCP, con los permisos del navegador.
     /// Es bloqueante: consumir desde un worker, nunca desde el hilo visual.
@@ -218,7 +227,7 @@ impl Controller {
         request: Value,
         context: gennie_mcp::CallContext,
     ) -> Result<Value> {
-        self.call_inner(request, context)
+        self.call_inner(request, context, true)
     }
     /// Libera el ámbito de un turno sin arrancar el navegador si no se utilizó.
     pub fn release_scope(&self, scope: &str) -> Result<()> {
@@ -467,13 +476,18 @@ impl Controller {
         }
         Ok(count)
     }
-    fn call_inner(&self, mut request: Value, context: gennie_mcp::CallContext) -> Result<Value> {
+    fn call_inner(
+        &self,
+        mut request: Value,
+        context: gennie_mcp::CallContext,
+        allow_program: bool,
+    ) -> Result<Value> {
         let context = context.with_shutdown(self.inner.stopping.clone());
         context.check()?;
         if let Some(object) = request.as_object_mut() {
             object.insert(
                 "program_allowed".into(),
-                json!(self.inner.program_allowed.load(Ordering::Acquire)),
+                json!(allow_program && self.inner.program_allowed.load(Ordering::Acquire)),
             );
         }
         let mut guard = loop {

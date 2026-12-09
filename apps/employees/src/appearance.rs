@@ -26,6 +26,18 @@ pub fn load(db: &Database, id: &str) -> Result<Assistant> {
     })
 }
 
+pub fn list_assistants(db: &Database) -> Result<Vec<(Assistant, bool)>> {
+    db.with_connection(|c| {
+        let mut query = c.prepare(
+            "SELECT id,name,updated_at,CASE WHEN avatar_png IS NULL THEN NULL ELSE avatar_revision END,enabled
+             FROM employees WHERE role='bot' ORDER BY id<>'gennie',name COLLATE NOCASE,id",
+        )?;
+        Ok(query.query_map([], |row| Ok((Assistant {
+            id: row.get(0)?, name: row.get(1)?, updated_at: row.get(2)?, avatar_revision: row.get(3)?,
+        }, row.get(4)?)))?.collect::<std::result::Result<_, _>>()?)
+    })
+}
+
 pub(crate) fn validate_name(name: &str) -> Result<&str> {
     if name.contains(['\n', '\r']) {
         return Err("El nombre del asistente debe ocupar una sola línea".into());

@@ -11,13 +11,15 @@ impl Store {
     pub(crate) fn accept(&self, update: &Update) -> Result<()> {
         update.validate()?;
         let document = serde_json::to_string(update)?;
+        // La FK histórica identifica al servicio que procesa el inbox. El documento conserva el asistente emisor.
+        let inbox_owner = employees::Role::Bot.id();
         self.0.with_connection(|c| {
             let tx=c.transaction()?;
             let existing={let mut q=tx.prepare("SELECT document FROM llm_execution_notices WHERE event_key=?1")?;q.query_map([&update.event_key],|r|r.get::<_,String>(0))?.next().transpose()?};
             if let Some(existing)=existing {return if existing==document {Ok(())}else{Err("El aviso ya pertenece a otro resultado u origen".into())};}
             let count:i64=tx.query_row("SELECT (SELECT count(*) FROM llm_execution_notices WHERE state IN ('pending','rendering','ready'))+(SELECT count(*) FROM llm_delegation_updates WHERE state IN ('pending','rendering','ready'))",[],|r|r.get(0))?;
             if count>=512 {return Err("Hay demasiados avisos pendientes del bot".into());}
-            tx.execute("INSERT INTO llm_execution_notices(event_key,bot_id,document) VALUES(?1,?2,?3)",params![update.event_key,update.origin.bot_id,document])?;
+            tx.execute("INSERT INTO llm_execution_notices(event_key,bot_id,document) VALUES(?1,?2,?3)",params![update.event_key,inbox_owner,document])?;
             tx.commit()?;Ok(())
         })
     }

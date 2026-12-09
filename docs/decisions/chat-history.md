@@ -4,6 +4,13 @@
 
 2026-10-24. Gennie conserva y consulta su historial local. La sidebar no lee los archivos grandes de Codex ni requiere conectar con el proveedor para mostrar mensajes guardados.
 
+
+## Historial continuo por asistente en el dashboard web
+
+El dashboard y su búsqueda muestran una entrada por empleado con rol de asistente. El lector reúne sus sesiones visibles en orden cronológico, marca el primer mensaje de cada sesión y representa la sesión local activa cuando está vacía. Las acciones de renombrar y eliminar una sesión se ofrecen en el separador. «Nuevo chat» abre un contexto del proveedor para el asistente elegido y reutiliza una sesión local que aún sigue vacía. Leer mensajes de otro canal o citar un mensaje de otra sesión del mismo asistente no cambia el destino del envío.
+
+Presence conserva un puntero local por asistente y valida la propiedad de la sesión y de los cursores. El worker LLM reutiliza el proceso del proveedor para comandos consecutivos del mismo perfil y reanuda el hilo correspondiente tras cambiar de perfil. Telegram conserva su ámbito por bot, usuario, chat, tema y generación. Añade el ID del empleado en las rutas dedicadas para aislar los cambios de perfil. Las atribuciones históricas permanecen como estaban registradas. Esta vista no mezcla los contextos del proveedor.
+
 ## Avisos de sistema en el lector — 2026-10-25
 
 Los errores de operaciones locales, conversación, dictado y voz se registran desde el coordinador como mensajes `system` mediante presence, antes de publicar el snapshot. Los eventos asíncronos pertenecen al chat activo; los fallos de acciones locales al chat seleccionado. Se conserva la selección de lectura. Los errores que ya guardó el worker de conversación se reconocen por el último mensaje de ese chat y no se duplican al recibir Failed; Disconnected actualiza únicamente el estado de conexión. Dos fallos locales iguales en momentos distintos conservan ambas ocurrencias.
