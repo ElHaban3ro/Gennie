@@ -1,4 +1,5 @@
 mod access;
+mod auth;
 mod bridge;
 mod logos;
 
@@ -33,6 +34,8 @@ struct Server {
     authority: String,
     origin: String,
     access: Access,
+    auth: gennie_auth::Auth,
+    auth_work: std::sync::Arc<tokio::sync::Semaphore>,
     commands: mpsc::Sender<Option<Work>>,
     history: mpsc::Sender<Option<Work>>,
 }
@@ -77,16 +80,18 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
     let worker = tokio::task::spawn_blocking(move || {
         let start = bridge::initialize();
         let started = start.is_ok();
-        let _ = ready.send(start);
+        let received = ready.send(start).is_ok();
         if started {
-            while let Some(Some(work)) = queue.blocking_recv() {
-                let _ = work.reply.send(bridge::dispatch(work.command));
+            if received {
+                while let Some(Some(work)) = queue.blocking_recv() {
+                    let _ = work.reply.send(bridge::dispatch(work.command));
+                }
             }
             api::shutdown()?;
         }
         Ok::<_, String>(())
     });
-    startup
+    let auth = startup
         .await
         .map_err(|_| "El coordinador no pudo arrancar")??;
     let (history, mut reads) = mpsc::channel::<Option<Work>>(8);
@@ -102,17 +107,12 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
         authority,
         origin,
         access,
+        auth,
+        auth_work: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         commands: commands.clone(),
         history: history.clone(),
     };
-    let router = Router::new()
-        .route(
-            "/api/command",
-            post(command).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
-        )
-        .fallback(get(asset_response))
-        .layer(middleware::from_fn_with_state(state.clone(), local_request))
-        .with_state(state);
+    let router = router(state);
     // Al cerrar el listener se drenan las lecturas antes de que el worker cierre SQLite.
     let result = tokio::select! {
         result = async { axum::serve(listener, router).await } => result.map_err(|error| error.to_string()),
@@ -128,41 +128,35 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
     result
 }
 
-async fn local_request(State(state): State<Server>, request: Request, next: Next) -> Response {
-    if request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        != Some(&state.authority)
+fn router(state: Server) -> Router {
+    Router::new()
+        .merge(auth::routes())
+        .route(
+            "/api/command",
+            post(command).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
+        )
+        .fallback(get(asset_response))
+        .layer(middleware::from_fn_with_state(state.clone(), local_request))
+        .with_state(state)
+}
+
+async fn local_request(State(state): State<Server>, mut request: Request, next: Next) -> Response {
+    let mut response = match auth::check_request(
+        &state,
+        request.method(),
+        request.uri().path(),
+        request.headers(),
+    )
+    .await
     {
-        return StatusCode::MISDIRECTED_REQUEST.into_response();
-    }
-    if request.uri().path() == "/api/command" {
-        let headers = request.headers();
-        let origin = headers
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok());
-        if origin != Some(state.origin.as_str()) {
-            return error(
-                StatusCode::FORBIDDEN,
-                "La petición debe provenir del dashboard local.",
-            );
+        Ok(session) => {
+            if let Some(session) = session {
+                request.extensions_mut().insert(session);
+            }
+            next.run(request).await
         }
-        if let Err(message) = state.access.authorize(headers) {
-            return error(StatusCode::FORBIDDEN, message);
-        }
-        if headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            != Some("application/json")
-        {
-            return error(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "La petición debe ser JSON.",
-            );
-        }
-    }
-    let mut response = next.run(request).await;
+        Err(response) => response,
+    };
     for (name, value) in [
         ("content-security-policy", POLICY),
         ("x-content-type-options", "nosniff"),
@@ -224,8 +218,7 @@ async fn asset_response(State(state): State<Server>, uri: Uri) -> Response {
         "/" => "index.html",
         path => path.trim_start_matches('/'),
     };
-    let asset: Option<&'static [u8]> = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
-    let Some(asset) = asset else {
+    let Some(asset) = embedded_asset(path) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let content_type = match path.rsplit('.').next() {
@@ -242,4 +235,8 @@ async fn asset_response(State(state): State<Server>, uri: Uri) -> Response {
         Body::from(asset)
     };
     ([(header::CONTENT_TYPE, content_type)], body).into_response()
+}
+
+fn embedded_asset(path: &str) -> Option<&'static [u8]> {
+    include!(concat!(env!("OUT_DIR"), "/assets.rs"))
 }

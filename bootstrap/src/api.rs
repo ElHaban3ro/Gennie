@@ -262,6 +262,10 @@ pub fn initialize(env_file: String, helper_path: String) -> Result<Snapshot, Str
 pub fn initialize_web(env_file: String, helper_path: String) -> Result<Snapshot, String> {
     runtime::start(env_file, helper_path, false)
 }
+/// Compone el acceso del dashboard con la misma conexión del coordinador.
+pub fn web_auth() -> Result<gennie_auth::Auth, String> {
+    runtime::web_auth()
+}
 pub fn snapshot() -> Result<Arc<Snapshot>, String> {
     runtime::snapshot()
 }

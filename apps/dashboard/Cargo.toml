@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+gennie-auth.workspace = true
 gennie-backend.workspace = true
 gennie-core.workspace = true
 gennie-mcp.workspace = true

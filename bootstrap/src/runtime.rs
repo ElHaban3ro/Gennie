@@ -207,6 +207,17 @@ pub(crate) fn request(op: Operation) -> std::result::Result<Snapshot, String> {
         .map_err(|_| "El backend está ocupado o se está cerrando")?;
     result.recv().map_err(|_| "El backend dejó de responder")?
 }
+pub(crate) fn web_auth() -> std::result::Result<gennie_auth::Auth, String> {
+    let db = HANDLE
+        .lock()
+        .map_err(|_| "Estado inválido")?
+        .as_ref()
+        .ok_or("El backend no está iniciado")?
+        .db
+        .clone();
+    gennie_auth::Auth::open(db).map_err(|error| error.to_string())
+}
+
 pub(crate) fn read_chat_page(
     assistant: Option<String>,
     before: Option<ChatCursor>,

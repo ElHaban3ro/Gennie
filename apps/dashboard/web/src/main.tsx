@@ -5,7 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import {
   ArrowRight, ArrowUpRight, Boxes, Check, ChevronRight, CircleAlert, ClipboardList, Command as CommandIcon,
-  Ellipsis, Eye, Globe2, Inbox, LayoutDashboard, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, Users, X,
+  Ellipsis, Eye, Globe2, Inbox, LayoutDashboard, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, UserRound, Users, X,
 } from "lucide-react"
 import { Tooltip } from "radix-ui"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -15,7 +15,7 @@ import { CommandDialog, CommandEmpty, CommandGroup, CommandInput, CommandItem, C
 import { Input } from "@/components/ui/input"
 import { Skeleton } from "@/components/ui/skeleton"
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { request, type Assignment, type Conversation, type DashboardAction, type Snapshot } from "./bridge"
+import { request, type Assignment, type Conversation, type DashboardAction, type LocalSession, type Snapshot } from "./bridge"
 import { AssignmentDetails, AssignmentTable, connectionTone, Empty, Overview, Status } from "./overview"
 import { Chat } from "./chat"
 import { ProactivityActivity } from "./proactivity-activity"
@@ -25,6 +25,9 @@ import { AssignmentEditor, AssignmentRecords } from "./assignment-editor"
 import { ActionMenu, type RowAction } from "./row-actions"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
+import { AccessGate, GennieMark } from "./auth"
+import { UsersPage } from "./users"
+import { AccountPage } from "./account"
 
 const pages = {
   overview: { label: "Resumen", title: "Resumen", icon: LayoutDashboard },
@@ -32,16 +35,19 @@ const pages = {
   assignments: { label: "Encargos", title: "Encargos", icon: ClipboardList },
   plugins: { label: "Plugins", title: "Plugins", icon: Boxes },
   employees: { label: "Empleados", title: "Empleados", icon: Users },
+  users: { label: "Usuarios", title: "Usuarios", icon: Users },
   settings: { label: "Ajustes", title: "Ajustes", icon: Settings2 },
+  account: { label: "Mi cuenta", title: "Mi cuenta", icon: UserRound },
 }
 type Page = keyof typeof pages
-const navigation = Object.keys(pages) as Page[]
+const workspacePages: Page[] = ["overview", "chats", "assignments", "plugins", "employees"]
 const mac = /Mac/.test(navigator.platform)
 
 type Notification = { kind: "error" | "success"; message: string }
 const notificationDuration = 8_000
 
-function App() {
+function App({ session, onSession }: { session: LocalSession; onSession: (session: LocalSession | null) => void }) {
+  const navigation: Page[] = [...workspacePages, ...(session.is_admin ? ["users" as const] : []), "settings", "account"]
   const [page, setPage] = useState<Page>("overview")
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [notification, setNotification] = useState<Notification | null>(null)
@@ -213,7 +219,7 @@ function App() {
     <aside className="flex h-full min-h-0 flex-col border-r bg-card">
       <div className="flex h-13 shrink-0 items-center justify-center border-b md:justify-start md:px-3.5">
         <Button variant="ghost" className="h-9 justify-start gap-2.5 px-1.5 hover:bg-transparent" onClick={() => navigate("overview")} aria-label="Gennie, resumen">
-          <span className="grid size-7 place-items-center rounded-full border border-highlight bg-accent text-base font-bold tracking-tight text-primary">G</span>
+          <GennieMark />
           <span className="hidden font-sans text-lg font-[760] tracking-[-0.026em] md:block">Gennie<span className="text-primary">.</span></span>
         </Button>
       </div>
@@ -226,11 +232,13 @@ function App() {
           </Button>
           <div className="mt-5 grid gap-0.5">
             <p className="subtle mb-1.5 hidden px-2 text-[10px] font-semibold tracking-[0.12em] uppercase md:block">Espacio de trabajo</p>
-            {navigation.slice(0, 5).map(id => <NavItem key={id} id={id} selected={page === id} onClick={() => navigate(id)} />)}
+            {workspacePages.map(id => <NavItem key={id} id={id} selected={page === id} onClick={() => navigate(id)} />)}
           </div>
         </div>
         <div className="shrink-0 border-t px-2.5 py-2">
+          {session.is_admin && <NavItem id="users" selected={page === "users"} onClick={() => navigate("users")} />}
           <NavItem id="settings" selected={page === "settings"} onClick={() => navigate("settings")} />
+          <NavItem id="account" selected={page === "account"} onClick={() => navigate("account")} />
         </div>
       </nav>
     </aside>
@@ -260,13 +268,15 @@ function App() {
         </div>
       </header>
       <main ref={main} className="workspace min-h-0 flex-1 overflow-auto" id="main">
-        <div className="mx-auto max-w-390 px-4 pt-6 pb-8 md:px-6">
+        <div className={`mx-auto px-4 pt-6 pb-8 md:px-6 ${page === "users" ? "w-full" : "max-w-390"}`}>
           <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <h1 className="page-title">{title}</h1>
             {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-full border bg-card px-2.5 py-1">{snapshot.timezone}</span>}
             {page === "chats" && snapshot?.assignments_enabled && <ProactivityActivity timezone={snapshot.timezone} />}
           </div>
-          {!snapshot && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
+          {page === "users" && session.is_admin && <UsersPage />}
+          {page === "account" && <AccountPage session={session} onSession={onSession} />}
+          {!snapshot && page !== "users" && page !== "account" && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
           {snapshot && <>
             {page === "overview" && <Overview assignmentActions={assignmentActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
               onAssignments={() => navigate("assignments")} onChats={() => navigate("chats")} onSettings={() => navigate("settings")}
@@ -373,4 +383,4 @@ function NavItem({ id, selected, onClick }: { id: Page; selected: boolean; onCli
   </Button>
 }
 
-createRoot(document.getElementById("root")!).render(<App />)
+createRoot(document.getElementById("root")!).render(<AccessGate>{(session, onSession) => <App session={session} onSession={onSession} />}</AccessGate>)

@@ -278,7 +278,7 @@ impl From<Cursor> for ChatCursor {
     }
 }
 
-pub(super) fn initialize() -> Result<(), String> {
+pub(super) fn initialize() -> Result<gennie_auth::Auth, String> {
     let env = std::env::var("GENNIE_ENV").unwrap_or_else(|_| {
         if Path::new(".env").is_file() {
             ".env".into()
@@ -296,7 +296,9 @@ pub(super) fn initialize() -> Result<(), String> {
         env!("CARGO_PKG_VERSION")
     );
     api::initialize_web(env, helper)?;
-    Ok(())
+    api::web_auth().inspect_err(|_| {
+        let _ = api::shutdown();
+    })
 }
 
 pub(super) fn dispatch(command: Command) -> Result<Value, String> {

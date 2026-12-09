@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+gennie-auth.workspace = true
 base64.workspace = true
 gennie-live.workspace = true
 gennie-tools.workspace = true

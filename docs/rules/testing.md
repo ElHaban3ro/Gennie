@@ -5,7 +5,7 @@
 La sonda web arranca con Transcripción y Live activos y un micrófono ficticio guardado. Comprueba que el dashboard no expone captura local y rechaza sus operaciones HTTP anteriores, conservando la configuración de Telegram y la narración.
 
 - Formato: `cargo fmt --all -- --check`. Pruebas: `cargo test --workspace --locked`. Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
-- Arrancar con base y puerto temporales. Comprobar recursos, rechazo de orígenes ajenos, acceso directo en loopback, acceso opcional con token, respuestas JSON y cierre con Ctrl+C.
+- Arrancar con base y puerto temporales. Comprobar recursos públicos, rechazo de Host y origen ajenos, bloqueo sin sesión y antes del cambio obligatorio, revocación, edición de perfil, alta de usuarios, restricciones por cuenta, reapertura y credencial temporal adicional. `node scripts/probes/dashboard_web.mjs --auth-only` limita la sonda a ese recorrido.
 - En navegador, verificar navegación, edición de empleados, creación, edición y eliminación de encargos, eliminación de plugins y confirmación del borrado de conversaciones.
 - Confirmar que los fallos conservan formularios y que los cambios de narración muestran recibo del backend. Separar la inspección de controles de las sondas reales de micrófono, modelos y proveedor.
 

@@ -1,10 +1,11 @@
 # Arquitectura vigente
 
-Gennie ejecuta un dashboard web local y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. La interfaz HTTP está limitada a loopback. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
+Gennie ejecuta un dashboard web local y el backend local en Rust. El coordinador conserva SQLite y los módulos existentes. La interfaz HTTP está limitada a loopback y el espacio de trabajo exige iniciar sesión. [Mapa de módulos](modules.md) y [reglas](../rules/modules.md).
 
 ```text
 apps/dashboard → API Rust (bootstrap/src/api.rs) → runtime.rs
-bootstrap → assignments, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, tools, transcription, tts
+bootstrap → assignments, auth, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, tools, transcription, tts
+auth → db
 browser → core, db, mcp
 plugins → browser, core, db, employees, llm, mcp
 proactivity → core

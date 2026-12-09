@@ -5,7 +5,8 @@
 | gennie-configs | Ajustes generales, modos e integraciones |
 | gennie-employees | Catálogo, nombre, avatar, configuración y permisos por empleado |
 | gennie-live | Interacción hablada local y transporte de GPT Live |
-| apps/dashboard | Servidor web en loopback con resumen, historial, catálogos y ajustes |
+| apps/dashboard | Servidor web en loopback con autenticación, resumen, historial, catálogos y ajustes |
+| gennie-auth | Cuentas locales, edición de perfil, alta por el administrador y sesiones con SQLite compartida |
 | gennie-config | Config/Secrets, .env y validación |
 | gennie-db | Una conexión SQLite compartida, transacciones y migraciones verificadas |
 | gennie-core | AppModule, AppState y Shutdown; independiente de apps/frontend |

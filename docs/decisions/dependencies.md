@@ -136,3 +136,7 @@ Telegram pasa a depender explícitamente de `ring` 0.17.14 para volver a verific
 
 
 - El frontend usa las fuentes Geist de Fontsource, componentes del [registro ShadCN para Vite](https://ui.shadcn.com/docs/installation/vite), React, Tailwind, Lucide y el renderizador Markdown. Los manifiestos y lockfiles fijan las versiones. Vite y Node se usan durante la compilación. El binario distribuye sus recursos estáticos.
+
+## Autenticación local del dashboard
+
+`bcrypt` **0.19.3**, MIT, usa hash y verificación sin truncar con coste 12, como Metra. La edición 2024 y los requisitos publicados de las nuevas dependencias transitivas son compatibles con Rust 1.92. El lockfile fija también `blowfish` 0.10.0, `cipher` 0.5.2, `inout` 0.2.6 y `byteorder` 1.5.1. Gennie conserva `ring` para generar y resumir tokens de sesión. Fuentes consultadas el 9 de diciembre de 2026. [Registro](https://crates.io/crates/bcrypt/0.19.3) · [Mantenedor](https://github.com/Keats/rust-bcrypt/releases/tag/v0.19.3) · [Avisos RustSec](https://rustsec.org/packages/bcrypt.html).

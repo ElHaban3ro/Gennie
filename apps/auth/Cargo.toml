@@ -1,0 +1,12 @@
+[package]
+name = "gennie-auth"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gennie-db.workspace = true
+base64.workspace = true
+bcrypt.workspace = true
+ring.workspace = true

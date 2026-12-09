@@ -2,7 +2,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { get } from "node:http";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -10,7 +12,10 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 
 const root = path.resolve(import.meta.dirname, "../..");
-const binary = path.resolve(process.argv[2] ?? path.join(root, "target/debug/gennie"));
+const authOnly = process.argv.includes("--auth-only");
+const binary = path.resolve(process.argv.slice(2).find(value => value !== "--auth-only") ?? path.join(root, "target/debug/gennie"));
+const password = "contraseña de prueba Gennie";
+const updatedAdminPassword = "nueva contraseña de administrador";
 const browserRoot = process.env.GENNIE_DASHBOARD_TEST_BROWSER ?? path.join(homedir(), "Library/Application Support/Gennie/browser");
 process.env.PLAYWRIGHT_BROWSERS_PATH ??= path.join(browserRoot, "browsers");
 const { chromium } = createRequire(path.join(browserRoot, "runtime-patchright-1.64.2/package.json"))("patchright");
@@ -68,68 +73,226 @@ db.commit()
 `, path.join(root, "apps/configs/migrations/0001_modules.sql"));
 }
 
-try {
-  await writeFile(config, `GENNIE_DATABASE_PATH=${database}\n`, { mode: 0o600 });
-  seed();
-  assert.equal((await start()).hash, "");
-  await stop();
+function post(url, route, body, extra = {}) {
+  return fetch(new URL(route, url), {
+    method: "POST", headers: { "Content-Type": "application/json", Origin: url.origin, ...extra },
+    body: JSON.stringify(body),
+  });
+}
+
+function sessionCookie(response) {
+  const cookie = response.headers.get("set-cookie");
+  assert.match(cookie ?? "", /^gennie_session=[A-Za-z0-9_-]{43}; Path=\/; HttpOnly; SameSite=Strict$/);
+  return cookie.split(";")[0];
+}
+
+async function signIn(page, credential, username = "admin") {
+  await page.getByLabel("Usuario", { exact: true }).fill(username);
+  await page.getByLabel("Contraseña", { exact: true }).fill(credential);
+  await page.getByRole("button", { name: "Entrar", exact: true }).click();
+}
+
+async function verifyAccess(url, page) {
+  const command = (action, extra) => post(url, "/api/command", action, extra);
+  const snapshot = { action: "snapshot" };
+  const login = credentials => post(url, "/api/auth/login", credentials);
+  const status = extra => post(url, "/api/auth/session", {}, extra);
+  const wrongHost = await new Promise((resolve, reject) => {
+    get(url, { headers: { Host: "example.invalid" } }, response => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on("error", reject);
+  });
+  assert.equal(wrongHost, 421);
+  const index = await fetch(url);
+  assert.equal(index.status, 200);
+  assert.equal(index.headers.get("cache-control"), "no-store");
+  const assets = [...(await index.text()).matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g)];
+  assert.ok(assets.length >= 2);
+  for (const [, asset] of assets) assert.equal((await fetch(new URL(asset, url))).status, 200);
+  assert.equal((await fetch(new URL("/assets/no-existe.js", url))).status, 401);
+  assert.equal((await fetch(new URL("/ruta-futura", url))).status, 401);
+  assert.equal((await fetch(new URL("/api/command", url))).status, 401);
+  assert.equal((await command(snapshot)).status, 401);
+  assert.equal((await command(snapshot, { Origin: "http://localhost:32100" })).status, 403);
+  assert.equal((await fetch(new URL("/api/command", url), {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(snapshot),
+  })).status, 403);
+  assert.equal((await status()).status, 401);
+  assert.equal((await post(url, "/api/auth/password", {}, { Origin: "http://localhost:32100" })).status, 403);
+  assert.equal((await post(url, "/api/auth/password", {})).status, 401);
+  assert.equal((await post(url, "/api/auth/logout", {})).status, 401);
+
+  const firstCredentials = { username: "admin", password: "1234" };
+  const restricted = await login(firstCredentials);
+  assert.equal(restricted.status, 200);
+  assert.deepEqual((await restricted.json()).data, { username: "admin", display_name: null, is_admin: true, must_change_password: true });
+  const oldCookie = { Cookie: sessionCookie(restricted) };
+  for (const action of ["snapshot", "history", "assistant_avatar", "source_logo", "employees", "plugins", "save_general", "send"]) {
+    assert.equal((await command({ action }, oldCookie)).status, 403, action);
+  }
+
+  await page.goto(url.href);
+  await signIn(page, "incorrecta", "usuario-inexistente");
+  await page.getByRole("alert").getByText("El usuario o la contraseña son incorrectos.").waitFor();
+  await signIn(page, "1234");
+  await page.getByRole("heading", { name: "Cambiar contraseña", exact: true }).waitFor();
+  assert.equal(await page.getByRole("navigation").count(), 0);
+  assert.equal(await page.getByText(/71 bytes|al menos 12 caracteres/).count(), 0);
+  assert.equal((await post(url, "/api/auth/users", {}, oldCookie)).status, 403);
+  assert.equal((await post(url, "/api/auth/profile", { username: "otro", display_name: "" }, oldCookie)).status, 403);
+  await page.reload();
+  await page.getByRole("heading", { name: "Cambiar contraseña", exact: true }).waitFor();
+  await page.getByLabel("Contraseña actual", { exact: true }).fill("1234");
+  await page.getByLabel("Nueva contraseña", { exact: true }).fill(password);
+  await page.getByLabel("Confirmar nueva contraseña", { exact: true }).fill("otra contraseña de prueba");
+  await page.getByRole("button", { name: "Cambiar y entrar", exact: true }).click();
+  await page.getByRole("alert").getByText("Las contraseñas nuevas deben coincidir.").waitFor();
+  await page.getByLabel("Confirmar nueva contraseña", { exact: true }).fill(password);
+  await page.getByRole("button", { name: "Cambiar y entrar", exact: true }).click();
+  const overview = page.getByRole("heading", { name: "Resumen", exact: true });
+  await overview.waitFor();
+
+  assert.equal((await command(snapshot, oldCookie)).status, 401);
+  assert.equal((await login(firstCredentials)).status, 401);
+  const authenticated = await login({ username: "ADMIN", password });
+  const headers = { Cookie: sessionCookie(authenticated) };
+  assert.equal((await command(snapshot, { ...headers, "Content-Type": "text/plain" })).status, 415);
+  assert.equal((await command(snapshot, headers)).status, 200);
+  assert.equal((await command({ action: "delete_all_chats", confirmed: false }, headers)).status, 422);
+  assert.equal((await post(url, "/api/auth/logout", {}, headers)).status, 200);
+  assert.equal((await command(snapshot, headers)).status, 401);
+  const expired = await login({ username: "admin", password });
+  const expiredCookie = sessionCookie(expired);
+  const expiredHash = createHash("sha256").update(expiredCookie.split("=")[1]).digest("hex");
   sqlite(`
 import sqlite3, sys
-db = sqlite3.connect(sys.argv[1])
-db.execute("UPDATE modules SET active=1 WHERE name IN ('transcription', 'live')")
-db.execute("UPDATE transcription_preferences SET enabled=1,microphone_name='Entrada ficticia desconectada'")
-db.execute("UPDATE system_modes SET live='local'")
-db.execute("""INSERT INTO employees(id,name,role,provider,revision,enabled,model,effort,personality,instructions,read_files,write_files,run_commands,local_actions)
-              SELECT 'asistente_prueba','Asistente alterno',role,provider,1,1,model,effort,'','',0,0,0,0 FROM employees WHERE id='gennie'""")
-db.execute("INSERT INTO presence_history_scopes(id) VALUES('asistente_prueba')")
-for day, letter in enumerate("ABCD", 1):
-    date = f"2026-11-{day:02}T12:00:00.000Z"
-    cur = db.execute("INSERT INTO presence_conversations(title,created_at,updated_at) VALUES(?,?,?)", (f"Conversación de prueba {letter}", date, date))
-    for message in range(1, 9):
-        db.execute("INSERT INTO presence_history(conversation_id,speaker,text,created_at) VALUES(?, 'user', ?, ?)",
-                   (cur.lastrowid, f"Mensaje {letter}{message}", date))
-    if letter == "C":
-        db.execute("INSERT INTO presence_channel_conversations(channel_key,conversation_id) VALUES('telegram:ficticio',?)", (cur.lastrowid,))
-cur = db.execute("INSERT INTO presence_conversations(title) VALUES('Sesión del otro asistente')")
-db.execute("UPDATE presence_assistant_conversations SET assistant_id='asistente_prueba' WHERE conversation_id=?", (cur.lastrowid,))
-db.execute("INSERT INTO presence_history(conversation_id,speaker,text) VALUES(?,'user','Mensaje del alterno')", (cur.lastrowid,))
-db.commit()
-`);
-  const url = await start();
-  assert.equal(url.hash, "");
-  const endpoint = new URL("/api/command", url);
-  const headers = { "Content-Type": "application/json", Origin: url.origin };
-  const command = async (body, requestHeaders = headers) => {
-    const response = await fetch(endpoint, { method: "POST", headers: requestHeaders, body: JSON.stringify(body) });
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("UPDATE auth_sessions SET expires_at='2000-01-01T00:00:00.000Z' WHERE token_hash=?", (bytes.fromhex(sys.argv[2]),))
+`, expiredHash);
+  assert.equal((await command(snapshot, { Cookie: expiredCookie })).status, 401);
+  assert.equal(await page.evaluate(() => document.cookie.includes("gennie_session")), false);
+
+  await page.getByRole("button", { name: "Mi cuenta", exact: true }).click();
+  await page.getByRole("heading", { name: "Mi cuenta", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Cerrar sesión", exact: true }).click();
+  await page.getByRole("heading", { name: "Iniciar sesión", exact: true }).waitFor();
+  await page.reload();
+  await signIn(page, password);
+  await overview.waitFor();
+
+  return async body => {
+    const response = await post(url, "/api/command", body, {
+      Cookie: (await page.context().cookies(url.href)).map(cookie => `${cookie.name}=${cookie.value}`).join("; "),
+    });
     return { status: response.status, result: await response.json() };
   };
-  assert.equal((await command({ action: "snapshot" }, { ...headers, Origin: "http://localhost:32100" })).status, 403);
-  assert.equal((await command({ action: "snapshot" }, { "Content-Type": "application/json" })).status, 403);
-  assert.equal((await command({ action: "snapshot" }, { ...headers, "Content-Type": "text/plain" })).status, 415);
-  assert.equal((await command({ action: "snapshot" })).status, 200);
-  assert.equal((await command({ action: "delete_all_chats", confirmed: false })).status, 422);
-  assert.equal((await command({ action: "snapshot" })).result.data.conversations.length, 5);
+}
+
+async function verifyAccounts(url, page) {
+  const navigation = page.getByRole("navigation", { name: "Navegación principal" });
+  const profile = navigation.getByRole("button", { name: "Mi cuenta", exact: true });
+  const users = navigation.getByRole("button", { name: "Usuarios", exact: true });
+  await profile.click();
+  await page.getByRole("heading", { name: "Mi cuenta", exact: true }).waitFor();
+  assert.equal(await profile.getAttribute("aria-current"), "page");
+  await page.getByLabel("Usuario", { exact: true }).fill("fernando");
+  await page.getByLabel("Nombre visible").fill("Fernando");
+  await page.getByRole("button", { name: "Guardar perfil", exact: true }).click();
+  await page.getByRole("status").getByText("Perfil actualizado.").waitFor();
+  await page.getByRole("button", { name: "Cambiar contraseña", exact: true }).click();
+  const security = page.getByRole("dialog", { name: "Cambiar contraseña", exact: true });
+  await security.getByLabel("Contraseña actual", { exact: true }).fill(password);
+  await security.getByLabel("Nueva contraseña", { exact: true }).fill(updatedAdminPassword);
+  await security.getByLabel("Confirmar nueva contraseña", { exact: true }).fill(updatedAdminPassword);
+  await security.getByRole("button", { name: "Guardar contraseña", exact: true }).click();
+  await security.waitFor({ state: "hidden" });
+  await page.getByRole("status").getByText("Contraseña actualizada.").waitFor();
+  assert.equal(await profile.getAttribute("aria-current"), "page");
+  assert.equal(await page.getByLabel("Usuario", { exact: true }).inputValue(), "fernando");
+  await users.click();
+  await page.getByRole("heading", { name: "Usuarios", exact: true }).waitFor();
+  await page.getByText("Administrador", { exact: true }).waitFor();
+  const addUser = page.getByRole("button", { name: "Añadir usuario", exact: true });
+  assert.equal(await addUser.evaluate(button => {
+    const list = button.closest('[data-slot="card"]');
+    const content = list.parentElement;
+    const padding = getComputedStyle(content);
+    const available = content.clientWidth - parseFloat(padding.paddingLeft) - parseFloat(padding.paddingRight);
+    return Math.abs(list.getBoundingClientRect().width - available) <= 1;
+  }), true);
+  await addUser.click();
+  const dialog = page.getByRole("dialog", { name: "Añadir usuario", exact: true });
+  const create = dialog.getByRole("button", { name: "Crear usuario", exact: true });
+  const temporary = "secreto temporal de prueba";
+  await dialog.getByLabel("Usuario", { exact: true }).fill("FERNANDO");
+  await dialog.getByLabel("Nombre visible").fill("María");
+  await dialog.getByLabel("Contraseña inicial").fill(temporary);
+  await create.click();
+  await dialog.getByRole("alert").getByText("Ese usuario ya existe.").waitFor();
+  await dialog.getByLabel("Usuario", { exact: true }).fill("maria");
+  await create.click();
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByText("María", { exact: true }).waitFor();
+  await page.getByText("Contraseña pendiente", { exact: true }).waitFor();
+
+  const member = await browser.newPage();
+  try {
+    await member.goto(url.href);
+    await signIn(member, temporary, "maria");
+    await member.getByRole("heading", { name: "Cambiar contraseña", exact: true }).waitFor();
+    await member.getByLabel("Contraseña actual", { exact: true }).fill(temporary);
+    await member.getByLabel("Nueva contraseña", { exact: true }).fill(password);
+    await member.getByLabel("Confirmar nueva contraseña", { exact: true }).fill(password);
+    await member.getByRole("button", { name: "Cambiar y entrar", exact: true }).click();
+    await member.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
+    assert.equal(await member.getByRole("button", { name: "Usuarios", exact: true }).count(), 0);
+    const headers = {
+      Cookie: (await member.context().cookies(url.href)).map(cookie => `${cookie.name}=${cookie.value}`).join("; "),
+    };
+    assert.equal((await post(url, "/api/auth/users", {}, headers)).status, 403);
+    assert.equal((await post(url, "/api/auth/create-user", { username: "otro", display_name: "", password }, headers)).status, 403);
+    assert.equal((await post(url, "/api/auth/profile", { username: "FERNANDO", display_name: "" }, headers)).status, 409);
+    await member.getByRole("button", { name: "Mi cuenta", exact: true }).click();
+    assert.equal(await member.getByLabel("Nombre visible").inputValue(), "María");
+    await member.getByLabel("Nombre visible").fill("María Pérez");
+    await member.getByRole("button", { name: "Guardar perfil", exact: true }).click();
+    await member.getByRole("status").getByText("Perfil actualizado.").waitFor();
+  } finally {
+    await member.close();
+  }
+}
+
+async function verifyOptionalToken() {
+  const url = await start(true);
+  const token = new URLSearchParams(url.hash.slice(1)).get("access");
+  assert.match(token ?? "", /^[a-f0-9]{64}$/);
+  const snapshot = { action: "snapshot" };
+  assert.equal((await post(url, "/api/command", snapshot)).status, 403);
+  assert.equal((await post(url, "/api/command", snapshot, { "X-Gennie-Access": token })).status, 401);
+  assert.equal((await post(url, "/api/auth/login", { username: "fernando", password })).status, 403);
+
+  const page = await browser.newPage();
+  await page.goto(url.href);
+  await signIn(page, updatedAdminPassword, "fernando");
+  await page.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
+  assert.equal(new URL(page.url()).hash, "");
+  await page.reload();
+  await page.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Usuarios", exact: true }).click();
+  await page.getByText("María Pérez", { exact: true }).waitFor();
+  await page.getByText("Fernando", { exact: true }).waitFor();
+  const failedLogin = () => post(url, "/api/auth/login", { username: "fernando", password: "incorrecta" }, { "X-Gennie-Access": token });
+  for (let attempt = 0; attempt < 5; attempt++) assert.equal((await failedLogin()).status, 401);
+  assert.equal((await failedLogin()).status, 429);
+}
+
+async function verifyWorkspace(page, endpoint, command) {
   const source = await command({ action: "plugin_change", change: {
     action: "mcp_save", expected_revision: 0,
     specification: { id: "fixture", name: "Fuente de prueba", connection: { type: "stdio", command: "/usr/bin/false", args: [], env_vars: [] }, timeout_seconds: 2 },
   } });
   assert.equal(source.status, 200, JSON.stringify(source.result));
-
-  browser = await chromium.launch({ headless: true, executablePath: process.env.GENNIE_DASHBOARD_TEST_CHROMIUM });
-  const page = await browser.newPage();
-  page.setDefaultTimeout(6_000);
-  const errors = [];
-  page.on("pageerror", error => errors.push(error.message));
-  // Una credencial antigua de esa pestaña no se envía en el modo local.
-  await page.addInitScript(origin => {
-    if (location.origin === origin) sessionStorage.setItem("gennie-web-access", "credencial-anterior");
-  }, url.origin);
-  const firstSnapshot = page.waitForResponse(response =>
-    response.url() === endpoint.href && response.request().postDataJSON()?.action === "snapshot");
-  await page.goto(url.href);
-  assert.equal((await firstSnapshot).request().headers()["x-gennie-access"], undefined);
-  await page.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
-  assert.equal(new URL(page.url()).hash, "");
   const nav = page.getByRole("navigation", { name: "Navegación principal" });
   // Una fuente MCP sin respuesta no debe retener la primera página de mensajes.
   const fixtureScript = path.join(directory, "mcp-wait.mjs");
@@ -838,31 +1001,61 @@ print("OK")
   assert.equal(current.assignments.length, 0);
   assert.equal((await command({ action: "plugins" })).result.data.mcp_sources.length, 0);
   assert.equal((await command({ action: "employees" })).result.data.profiles.some(p => p.name.startsWith("Empleado ")), false);
+}
+
+try {
+  await writeFile(config, `GENNIE_DATABASE_PATH=${database}\n`, { mode: 0o600 });
+  seed();
+  assert.equal((await start()).hash, "");
   await stop();
-
-  const protectedUrl = await start(true);
-  const token = new URLSearchParams(protectedUrl.hash.slice(1)).get("access");
-  assert.match(token ?? "", /^[a-f0-9]{64}$/);
-  const protectedEndpoint = new URL("/api/command", protectedUrl);
-  const protectedSnapshot = (extra = {}) => fetch(protectedEndpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Origin: protectedUrl.origin, ...extra },
-    body: JSON.stringify({ action: "snapshot" }),
-  });
-  assert.equal((await protectedSnapshot()).status, 403);
-  assert.equal((await protectedSnapshot({ "X-Gennie-Access": "incorrecta" })).status, 403);
-  assert.equal((await protectedSnapshot({ "X-Gennie-Access": token })).status, 200);
-
-  const protectedPage = await browser.newPage();
-  await protectedPage.goto(protectedUrl.href);
-  const settingsButton = protectedPage.getByRole("button", { name: "Ajustes", exact: true });
-  await settingsButton.click();
-  await protectedPage.getByRole("tablist", { name: "Secciones de ajustes" }).waitFor();
-  assert.equal(new URL(protectedPage.url()).hash, "");
-  await protectedPage.reload();
-  await settingsButton.click();
-  await protectedPage.getByRole("tablist", { name: "Secciones de ajustes" }).waitFor();
-  console.log("OK: acceso local directo, token opcional y menús por fila con botón, clic derecho y teclado. Empleados, encargos, fuentes MCP, ajustes y chats verificados. Catálogo web, modelos, Telegram y Live con datos simulados.");
+  // Recrea una instalación anterior en la base temporal antes de sembrar sus datos.
+  sqlite(`
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("ALTER TABLE auth_users DROP COLUMN display_name; DELETE FROM _soc_migrations_auth WHERE version=2;")
+db.execute("UPDATE modules SET active=1 WHERE name IN ('transcription', 'live')")
+db.execute("UPDATE transcription_preferences SET enabled=1,microphone_name='Entrada ficticia desconectada'")
+db.execute("UPDATE system_modes SET live='local'")
+db.execute("""INSERT INTO employees(id,name,role,provider,revision,enabled,model,effort,personality,instructions,read_files,write_files,run_commands,local_actions)
+              SELECT 'asistente_prueba','Asistente alterno',role,provider,1,1,model,effort,'','',0,0,0,0 FROM employees WHERE id='gennie'""")
+db.execute("INSERT INTO presence_history_scopes(id) VALUES('asistente_prueba')")
+for day, letter in enumerate("ABCD", 1):
+    date = f"2026-11-{day:02}T12:00:00.000Z"
+    cur = db.execute("INSERT INTO presence_conversations(title,created_at,updated_at) VALUES(?,?,?)", (f"Conversación de prueba {letter}", date, date))
+    for message in range(1, 9):
+        db.execute("INSERT INTO presence_history(conversation_id,speaker,text,created_at) VALUES(?, 'user', ?, ?)",
+                   (cur.lastrowid, f"Mensaje {letter}{message}", date))
+    if letter == "C":
+        db.execute("INSERT INTO presence_channel_conversations(channel_key,conversation_id) VALUES('telegram:ficticio',?)", (cur.lastrowid,))
+cur = db.execute("INSERT INTO presence_conversations(title) VALUES('Sesión del otro asistente')")
+db.execute("UPDATE presence_assistant_conversations SET assistant_id='asistente_prueba' WHERE conversation_id=?", (cur.lastrowid,))
+db.execute("INSERT INTO presence_history(conversation_id,speaker,text) VALUES(?,'user','Mensaje del alterno')", (cur.lastrowid,))
+db.commit()
+`);
+  const url = await start();
+  browser = await chromium.launch({ headless: true, executablePath: process.env.GENNIE_DASHBOARD_TEST_CHROMIUM });
+  const page = await browser.newPage();
+  page.setDefaultTimeout(6_000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  const command = await verifyAccess(url, page);
+  const migrated = await command({ action: "snapshot" });
+  assert.equal(migrated.result.data.conversations.length, 5);
+  const previousMessages = sqlite(`
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print("|".join(row[0] for row in db.execute("SELECT text FROM presence_history ORDER BY id")))
+`).trim().split("|");
+  const expected = ["A", "B", "C", "D"].flatMap(letter =>
+    Array.from({ length: 8 }, (_, index) => `Mensaje ${letter}${index + 1}`));
+  assert.deepEqual(previousMessages, [...expected, "Mensaje del alterno"]);
+  if (!authOnly) await verifyWorkspace(page, new URL("/api/command", url), command);
+  await verifyAccounts(url, page);
+  assert.deepEqual(errors, []);
+  await stop();
+  await verifyOptionalToken();
+  console.log("OK: autenticación, migración de perfil, creación y permisos de usuarios, cambio obligatorio, reapertura y token adicional.");
+  if (!authOnly) console.log("OK: menús por fila, empleados, encargos, fuentes MCP, ajustes y chats.");
 } finally {
   try { await browser?.close(); }
   finally {

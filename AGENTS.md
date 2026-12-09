@@ -7,6 +7,7 @@ Gennie es un asistente personal con dashboard web local y backend Rust, configur
 - `kernel/config`: carga y valida Config; Secrets separado, sin Debug ni inclusión en AppState.
 - `kernel/db`: única conexión SQLite compartida, transacciones y migraciones inmutables.
 - `kernel/core`: AppModule, AppState y señal de apagado. Kernel nunca importa apps ni contracts.
+- `apps/auth`: cuentas locales, perfiles, alta por el administrador, cambio obligatorio de la contraseña inicial, sesiones y migraciones SQLite propias. Bootstrap inyecta la conexión existente y el dashboard aplica la política a todas las rutas HTTP. Ver [acceso](docs/decisions/dashboard-auth.md).
 - `apps/dashboard`: interfaz web con resumen, navegación, historial, conversación y ajustes. Consume la API Rust de bootstrap. La TUI queda fuera del workspace.
 - `kernel/mcp`: biblioteca de protocolo, contexto de cancelación y transporte local; cada app aporta sus herramientas contextuales para IO, sin tablas ni módulo MCP monolítico. Ver D-045.
 - `apps/browser`: navegador Patchright/Chromium visible o headless bajo demanda, perfil persistente exclusivo, recetas web, diario propio de intentos en la SQLite compartida y herramientas MCP sobre la misma instancia; sin HTTP/CDP ni perfil personal. Ver D-026, D-027 y D-044.

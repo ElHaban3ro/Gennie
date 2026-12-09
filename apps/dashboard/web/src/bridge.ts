@@ -158,15 +158,80 @@ function accessToken(): string | null {
 
 const access = accessToken()
 
+export const sessionEnded = "gennie-session-ended"
+
+export type LocalProfile = { username: string; display_name: string }
+export type LocalSession = Omit<LocalProfile, "display_name"> & {
+  display_name: string | null
+  is_admin: boolean
+  must_change_password: boolean
+}
+
+type AuthRequests = {
+  login: { input: { username: string; password: string }; result: LocalSession }
+  session: { input: Record<string, never>; result: LocalSession }
+  password: { input: { current_password: string; new_password: string }; result: LocalSession }
+  logout: { input: Record<string, never>; result: null }
+  profile: { input: LocalProfile; result: LocalSession }
+  users: { input: Record<string, never>; result: LocalSession[] }
+  "create-user": { input: LocalProfile & { password: string }; result: LocalSession }
+}
+
+export class RequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
+let sessionGeneration = 0
+let sessionMutation: Promise<unknown> | undefined
+
+export function advanceSession() {
+  sessionGeneration += 1
+}
+
+export async function authRequest<K extends keyof AuthRequests>(
+  action: K, input: AuthRequests[K]["input"],
+): Promise<AuthRequests[K]["result"]> {
+  const response = post<AuthRequests[K]["result"]>(`/api/auth/${action}`, input)
+  if (action !== "password" && action !== "logout") return response
+
+  const mutation = response.then(result => {
+    advanceSession()
+    return result
+  })
+  sessionMutation = mutation
+  try {
+    return await mutation
+  } finally {
+    if (sessionMutation === mutation) sessionMutation = undefined
+  }
+}
+
 export async function request<T>(command: Request, signal?: AbortSignal): Promise<T> {
+  const generation = sessionGeneration
+  try {
+    return await post<T>("/api/command", command, signal)
+  } catch (error) {
+    if (error instanceof RequestError && error.status === 401) {
+      // El sondeo puede llegar con la cookie anterior mientras se confirma el cambio.
+      await sessionMutation?.catch(() => undefined)
+      if (generation === sessionGeneration) window.dispatchEvent(new Event(sessionEnded))
+      else if (command.action === "snapshot") return post<T>("/api/command", command, signal)
+    }
+    throw error
+  }
+}
+
+async function post<T>(path: string, body: object, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   if (access) headers["X-Gennie-Access"] = access
   let response: Response
   try {
-    response = await fetch("/api/command", {
+    response = await fetch(path, {
       method: "POST",
       headers,
-      body: JSON.stringify(command),
+      body: JSON.stringify(body),
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(47_000)]) : AbortSignal.timeout(47_000),
     })
   } catch (error) {
@@ -175,8 +240,8 @@ export async function request<T>(command: Request, signal?: AbortSignal): Promis
     }
     throw new Error("No se pudo conectar con Gennie. Comprueba que sigue en ejecución.")
   }
-  if (response.status === 413) throw new Error("La operación supera el tamaño admitido.")
-  const result = await response.json() as { data?: T; error?: string }
-  if (!response.ok) throw new Error(result.error ?? "Gennie no pudo completar la operación.")
-  return result.data as T
+  if (response.status === 413) throw new RequestError(413, "La operación supera el tamaño admitido.")
+  const result = await response.json().catch(() => null) as { data?: T; error?: string } | null
+  if (!response.ok) throw new RequestError(response.status, result?.error ?? "Gennie no pudo completar la operación.")
+  return result?.data as T
 }

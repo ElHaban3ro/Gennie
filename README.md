@@ -11,7 +11,7 @@ Gennie es un asistente personal que sirve un dashboard web en tu equipo. Puedes 
 
 ## Primer arranque
 
-Necesitas Rust 1.92 o posterior y npm con Node.js 20.19 o 22.12 en adelante para compilar. Cargo compila y empaqueta la interfaz. El ejecutable sirve el dashboard en 127.0.0.1:4173 e imprime la URL local. Abre ese enlace en tu navegador. Para usar el chat, instala Codex CLI e inicia sesión con `codex login`.
+Necesitas Rust 1.92 o posterior y npm con Node.js 20.19 o 22.12 en adelante para compilar. Cargo compila y empaqueta la interfaz. El ejecutable sirve el dashboard en 127.0.0.1:4173 e imprime la URL local. Abre ese enlace en tu navegador. Ingresa con el usuario `admin` y la contraseña inicial `1234`. Gennie te pedirá cambiarla antes de abrir el dashboard. En **Mi cuenta** puedes cambiar tu usuario, nombre visible o contraseña y cerrar sesión. La cuenta administradora puede añadir usuarios desde **Usuarios**. Para usar el chat, instala Codex CLI e inicia sesión con `codex login`.
 
 ```sh
 cargo run --locked
