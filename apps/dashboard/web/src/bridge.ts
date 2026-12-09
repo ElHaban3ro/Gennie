@@ -90,7 +90,8 @@ export type McpSource = { id: string; revision: number; label?: string; name?: s
 export type PluginCatalogue = {
   catalogue_status?: string
   plugins?: Plugin[]
-  jobs?: { id: string | number; plugin_id: string; origin?: string; state: string; hidden?: boolean }[]
+  jobs?: { id: string | number; plugin_id: string; origin?: string; state: string; hidden?: boolean;
+    web_pending?: { attempts?: { id: number; state: string; source_revision: number; candidate_id: string | null; active: boolean }[] } }[]
   mcp_sources?: (McpSource & { server?: McpSource })[]
 }
 export type Employee = {

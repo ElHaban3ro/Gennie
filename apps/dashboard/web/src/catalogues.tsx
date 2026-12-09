@@ -198,6 +198,19 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
                 if (job.state === "waiting_user") {
                   actions.push({ label: "Abrir acceso web", icon: Globe2, disabled: pending, run: () => void change({ action: "connect", job_id }, false).catch(() => {}) })
                 }
+                for (const attempt of job.web_pending?.attempts ?? []) {
+                  if (attempt.candidate_id !== `job_${job_id}` || attempt.state !== "uncertain" || attempt.active) continue
+                  const identity = { plugin_id: job.plugin_id, attempt_id: attempt.id, expected_revision: attempt.source_revision }
+                  actions.push({ label: `Resolver intento web ${attempt.id}`, icon: ClipboardCheck, disabled: pending, run: () =>
+                    operation("Resolver intento web", "web_reconcile", { resolution: "" }, identity) })
+                  actions.push({ label: `Cerrar intento ${attempt.id} sin confirmación`, icon: Square, disabled: pending, confirm: {
+                    description: "El resultado quedará registrado como desconocido. La construcción podrá continuar por otras vías autorizadas.",
+                    run: async () => {
+                      await change({ ...identity, action: "web_close_unconfirmed" })
+                      return true
+                    },
+                  } })
+                }
                 actions.push({ label: "Revisar mensaje", icon: ClipboardList, disabled: pending, run: () =>
                   operation("Revisar mensaje del constructor", "review_builder_message", { message_id: 0, resolution: "" }, { job_id }) })
                 if (job.state === "cancelled") {
