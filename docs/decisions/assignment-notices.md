@@ -28,6 +28,18 @@ Antes de inferencia reserva configuración/revisión, fecha y estado. Guarda dur
 
 Presence revalida conversación/bot/época/hilo al confirmar mensaje assistant, referencia y recibo del inbox en una sola transacción prestada. Borrar y reabrir la sesión invalida resultados viejos sin resucitar contenido. La entrega no copia literalmente el texto de un helper ni convierte datos de una herramienta en instrucciones. El bot principal permanece obligatorio/habilitado por contrato; apagar el módulo de conversación es el control real de lifecycle.
 
+## Plantillas locales de seguimiento
+
+El plan `monitoring` v1 puede autorizar `notify_template` con destino `chat`. La plantilla predeterminada es un aviso. `template_style=question` habilita una pregunta fija para cambios observados en un campo, vencimientos, campos vacíos e inactividad. Los fallos de verificación que pausan la revisión y los intentos que requieren comprobación se registran como avisos operativos. El texto se construye con el título y los hechos locales, con fechas en la zona acordada.
+
+Encargos guarda la plantilla y su clave en la migración 0014 junto al hallazgo o al resultado operativo. Cada clave identifica una novedad, aunque un intento registre varias. El Runner usa el receptor de avisos del bot. LLM guarda el recibo final junto con el mensaje de Presence y devuelve el mismo recibo si Encargos repite la confirmación tras reabrir. El recorrido es local y omite la cola de valoración y redacción. Las novedades anteriores a la migración conservan su historial.
+
+La transacción de entrega comprueba la vigencia de la política, si el vencimiento o hallazgo de contenido sigue observado y si la conversación de origen conserva su época. El historial de origen conserva la referencia al intento y la novedad, y distingue si se hizo una pregunta. El detalle del intento registra la plantilla pendiente, entregada o descartada. La incorporación al contexto del proveedor se hace con el siguiente envío explícito según D-033.
+
+## Escalamiento de una novedad
+
+Encargos confirma la elección `escalate` junto con el trabajo de entrega al buzón del bot. Bootstrap pasa la referencia y el contexto consentido de la novedad, con un límite de 24 KiB para la carga. LLM reserva el procesamiento por clave de novedad y retira el contexto de la fuente de la fila del buzón al tomarla. La pertenencia al plan vigente se comprueba antes del turno y al guardar el mensaje. El turno usa la sesión técnica del bot y hasta doce mensajes del chat autorizado dentro del límite de 8.000 caracteres. Usa el esquema `Message` y se ejecuta sin herramientas. La pérdida de un acuse del buzón permite repetir el traspaso local sin otra consulta al Guía ni otro turno del bot. Un escalamiento interrumpido mientras se redacta queda registrado sin repetir la llamada.
+
 ## Interfaz
 
 ChatEntry.execution mantiene identidad/revisión/run_id y estado original como metadatos distintos de delegation o de una llamada MCP de ese turno. Debajo de la burbuja se muestra estado del host y «Ver ejecución del encargo», conservando materiales, tipografía y navegación. Una sesión distinta de la activa conserva la leyenda de procedencia. No se atribuye al mensaje una ejecución nueva ni se deduce evidencia a partir de lo que escribió el modelo.

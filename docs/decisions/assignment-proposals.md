@@ -28,6 +28,8 @@ La ficha presenta propuestas de Gennie. Revisar muestra motivo/beneficio, pregun
 
 Aplicar actualiza documento/revisión y registra resolución en una transacción. Un fallo del recibo revierte el plan; repetir no vuelve a aplicar. Descartar conserva el plan; cancelar descarta borradores y libera la revisión. Una clasificación en curso debe terminar antes de resolver. Aceptar no construye plugins, activa ejecuciones ni envía avisos.
 
+Para los seguimientos v1, el bot guarda los compromisos aceptados y vincula el método del plan base antes de abrir una revisión de ampliación. Los borradores usan el mismo contrato del documento y la misma resolución humana. Mientras el borrador espera, el ejecutor puede programar el plan base con su revisión vigente. Aplicar una ampliación cambia la revisión y exige volver a configurar su ejecución. [Activación v1](assignment-execution.md#seguimiento-con-contrato-v1).
+
 Los diálogos mantienen título/acciones fuera del scroll, borradores tras error, bloqueo durante guardado y foco/desplazamiento del error, con base tonal y tipografía existentes. La barra lateral no cambia. [D-036](proposal-history.md) sustituye el límite inicial de veinte revisiones por páginas y archivo humano por familia; conserva borradores y recibos.
 
 ## Evidencia y pendientes
@@ -41,3 +43,7 @@ El refinamiento natural se incorpora en [D-035](proposal-refinements.md), sin he
 ## Seguimiento nativo: aplicación técnica ficticia
 
 El [recorrido 69224db6](../verification/native-assignment-edit.md) verifica en el release normal diferencias de un borrador precargado, Escape sin resolver, aplicación explícita con un único cambio de descripción/revisión y recibo, y consulta posterior sin acciones para reaplicar. Otra base verifica creación/edición básica. Producto sin cambios, modelos/guía/Runner apagados, datos personales intactos. No es valoración humana de calidad o nueva muestra del modelo. El fallo de serialización del primer informe y la recuperación de su estado completo se conservan con alcance explícito; segundo cierre del driver correcto. Goal activo.
+
+## Propuestas de alcance de seguimiento
+
+Si el plan permite `propose_action`, el Guía puede señalar una novedad para revisión humana. Encargos registra una pregunta en Propuestas con el ámbito y chat de la revisión que observó la novedad. La pregunta queda enlazada desde Actividad. Una propuesta que introduce una función o amplía sus parámetros requiere resolución humana antes de incorporarla al catálogo de acciones aprobadas. [Acciones delegadas](assignment-execution.md#acciones-delegadas-por-encargos)

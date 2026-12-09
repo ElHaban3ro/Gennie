@@ -58,6 +58,18 @@ La migración 0010 de presence añade `title_generation_attempted` (booleano, de
 
 La política contextual `follow_up` es metadato opcional del documento de assignments. No necesita una migración ni tabla adicional; su ausencia se omite al serializar para conservar la idempotencia anterior. No es un historial de observaciones ni prueba de ejecución. Su edición comparte validación, transacción y control de revisión del encargo.
 
+Encargos 0012 guarda los candidatos de vencimiento y su recibo local. Las observaciones actualizan sus candidatos en la misma transacción que el intento. La evaluación usa la revisión vigente y la vigencia de la evidencia. 0012 crea una tabla vacía y conserva las migraciones y los datos anteriores. [Calendario de vencimientos](../decisions/assignment-execution.md#vencimientos-locales).
+
+Encargos 0013 añade los hallazgos de contenido e inactividad. Su unicidad usa la primera lectura confirmada de la secuencia, la identidad proyectada y la condición. El límite de confirmación se actualiza junto al progreso, sin duplicar el hallazgo ni guardar el texto de la fuente. Las migraciones anteriores quedan intactas. [Reglas locales de contenido](../decisions/assignment-execution.md#texto-vacío-e-inactividad-observada).
+
+Encargos 0014 guarda las plantillas junto a sus hallazgos o intentos operativos y permite varios recibos por intento. LLM usa su recibo existente y confirma el mensaje de Presence en la misma transacción. Bootstrap inyecta la comprobación de Encargos con la conexión prestada de esa transacción. Repetir una entrega recupera el recibo confirmado. [Entrega de plantillas](../decisions/assignment-notices.md#plantillas-locales-de-seguimiento).
+
+Encargos 0015 añade metadatos opcionales al recibo de valoración de una novedad. La confirmación guarda proveedor, modelo, estado y uso reportado y elimina el contexto de trabajo en la misma transacción. El detalle de Actividad conserva el recibo textual anterior y proyecta los metadatos cuando están disponibles. [Contrato de elección](../decisions/proactivity.md#contrato-de-elección-para-encargos).
+
+D2 usa las tablas vigentes. Una elección confirma el recibo y, si corresponde, la plantilla o el trabajo de escalamiento en la misma transacción. El traspaso al buzón es idempotente por novedad. Al reservar el turno, LLM retira el contexto de fuente de su documento durable y conserva la referencia para confirmar o recuperar el recibo. Una valoración o turno en curso recuperados no vuelven a consultar al proveedor. [Escalamiento](../decisions/assignment-notices.md#escalamiento-de-una-novedad).
+
+D3 guarda los campos autorizados del Guía en el JSON del plan. El catálogo de Empleados conserva proveedor y modelo. Un proveedor que figure en un plan anterior sigue siendo un límite de consentimiento. La retirada del permiso confirma juntas las nuevas revisiones de encargo y política. Limpia el contexto de trabajos invalidados y conserva la referencia confirmada, el calendario y los vencimientos locales pendientes. El buzón valida la política y la época de la sesión mediante una conexión prestada al aceptar un escalamiento. [Autorización del Guía](../decisions/proactivity.md#autorización-y-retirada-por-encargo).
+
 
 En el renombrado a assignments, AppModule conserva `migration_namespace() = "events"` para que `_soc_migrations_events` mantenga los checksums y fechas originales; solo es identidad histórica de migraciones. La tabla de datos vigente es assignments y el registro de módulos usa assignments. La migración 0001 permanece inmutable y 0002 hace ALTER TABLE sin copiar ni reescribir documentos/IDs/revisiones/claves. Bootstrap transfiere la selección activa/inactiva desde modules.events a modules.assignments en una transacción; si ya hay selección nueva, la conserva y retira la fila antigua. Ante una tabla de destino en conflicto la migración falla con rollback, sin borrar datos. No abrir simultáneamente un binario anterior sobre esa DB migrada; downgrade no soportado.
 
@@ -182,3 +194,11 @@ La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisi
 ## Mensajes conversacionales de canal
 
 Presence 0023 añade `live_channel_reply` con valor inicial cero. El diario lo activa en la misma transacción que guarda una respuesta completa y correlacionada del canal. Los cierres registrados en Presence 0022 conservan su elegibilidad histórica y los mensajes intermedios históricos quedan fuera de la entrega. Telegram reutiliza su cursor y el recibo por mensaje/parte para evitar duplicados.
+
+## Presupuesto y acciones de seguimiento
+
+Assignments 0016 reserva un intento por novedad y tipo y limita el recuento diario UTC por instancia. Conserva tokens reportados y omisiones sin guardar otro cuerpo de la fuente. La reserva del escalamiento comparte la transacción de reserva del bot mediante el puerto inyectado por bootstrap.
+
+Assignments 0017 conserva la referencia de la acción en el trabajo de entrega y el identificador del intento de Plugins o de la propuesta. La selección y la cola se confirman juntas. La reserva precede al efecto. Recuperar una reserva de acción interrumpida deja el trabajo incierto. La ejecución y la revisión externa conservan sus diarios en Plugins. [Acciones delegadas](../decisions/assignment-execution.md#acciones-delegadas-por-encargos)
+
+Una fuente incremental guarda su cursor en `assignment_monitoring_progress` junto con las novedades y el recibo de lectura. Los planes creados antes de la ampliación del JSON conservan su referencia comparable. Un corte de conexión o una confirmación fallida conserva el último cursor confirmado. El receptor externo de WhatsApp Business tiene su propia base fuera de Gennie y responde al webhook después de guardar sus mensajes. [Conector de WhatsApp Business](../../scripts/connectors/README.md#whatsapp-business-platform)

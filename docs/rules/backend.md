@@ -80,7 +80,7 @@ input_required/invalid_arguments devuelve executed=false y metadatos del campo/r
 
 El límite de mensajes de app-server debe admitir una respuesta MCP válida encapsulada como JSON: deriva del máximo MCP (doble más margen de sobre), separado del límite de texto conversacional. Un resultado válido de herramientas no se rechaza por el antiguo límite arbitrario de 1 MB. Esto no habilita respuestas ilimitadas ni sustituye excludeTurns al reanudar.
 
-Proactivity expone clasificación bajo demanda por OpenRouter con Jev u OpenAI Decisions. El secreto se inyecta fuera de AppState; no hay observadores, consultas al inicio ni efectos automáticos. El cliente es bloqueante y debe llamarse fuera del hilo visual.
+Proactivity expone decisiones bajo demanda con Jev por OpenRouter y OpenAI directo. Bootstrap inyecta las credenciales fuera de AppState. Encargos reserva las valoraciones autorizadas y bootstrap comprueba su vigencia antes de enviarlas al cliente bloqueante. El cliente se llama fuera del hilo visual. [Contrato y autorización](../decisions/proactivity.md#autorización-y-retirada-por-encargo).
 
 Los presupuestos de ejecución de plugins deben permitir recorridos largos: navegador 15 min, puente MCP 15 min 15 s y cliente 15 min 30 s, derivados de MAX_TOOL_EXECUTION_SECS del transporte. Son límites de una operación, no de construcción. La composición aplica los permisos guardados al navegador antes de recuperar un trabajo, sin depender de que Flutter solicite primero un snapshot.
 

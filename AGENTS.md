@@ -1,6 +1,6 @@
 # Gennie — instrucciones del checkout
 
-Gennie es un asistente personal con dashboard web local y backend Rust, configuración y SQLite. Conserva los modos Nemotron para dictado, Codex para conversación y Kokoro o Inworld para narración. La presencia flotante, la cara y los globos fueron retirados y no deben replicarse. El dashboard sirve HTTP únicamente en loopback; no hay correo integrado. El canal opcional de Telegram administra acceso local para usuarios de chats privados. Proactivity permite clasificación remota explícita mediante OpenRouter. Antes de modificar código, identifica las áreas afectadas y lee los archivos de reglas correspondientes. Los enlaces de este índice son instrucciones de lectura, no sustituyen su contenido.
+Gennie es un asistente personal con dashboard web local y backend Rust, configuración y SQLite. Conserva los modos Nemotron para dictado, Codex para conversación y Kokoro o Inworld para narración. La presencia flotante, la cara y los globos fueron retirados y no deben replicarse. El dashboard sirve HTTP únicamente en loopback; no hay correo integrado. El canal opcional de Telegram administra acceso local para usuarios de chats privados. Proactivity permite clasificación remota explícita con OpenAI directo y OpenRouter. Antes de modificar código, identifica las áreas afectadas y lee los archivos de reglas correspondientes. Los enlaces de este índice son instrucciones de lectura, no sustituyen su contenido.
 
 ## Mapa e invariantes
 - El nombre visible de la aplicación se escribe **Gennie**, siempre con G mayúscula. Mantén en minúscula los identificadores técnicos, crates, comandos, rutas y nombres de archivo existentes.
@@ -16,7 +16,7 @@ Gennie es un asistente personal con dashboard web local y backend Rust, configur
 - `apps/presence`: datos de historial, fragmentos terminales con estado explícito (D-047), preparación de respuestas y narración; conserva sus migraciones SQL históricas, sin interfaz ni ventanas.
 - `apps/transcription`: dictado y transcripción local de archivos, preferencias propias, descarga verificada de Nemotron y procesos hijos de audio/inferencia; dictado con descarga por inactividad.
 - `apps/telegram`: sondeo HTTPS saliente, aprobación local, historial por chat privado y tema, diario propio, entrada de texto/adjuntos, catálogo privado de archivos y entrega de medios con recibos mediante la misma integración conversacional de bootstrap; transcripción local inyectada y bytes fuera de SQLite. Ver [Telegram](docs/decisions/telegram.md).
-- `apps/proactivity`: cliente de decisiones OpenRouter bajo demanda para Jev y OpenAI; sin observadores ni rutinas automáticas.
+- `apps/proactivity`: decisiones bajo demanda con OpenAI directo y Jev por OpenRouter; sin observadores ni rutinas automáticas.
 - `apps/configs`: modos de conversación, transcripción y voz en vivo, ajustes generales de modelos e integraciones. Conserva la carga de entorno y secretos en `kernel/config`.
 - `apps/employees`: catálogo, nombres, avatares, instrucciones, modelos por perfil y permisos efectivos. Los perfiles base mantienen su ID y las instancias adicionales se crean o se retiran por revisión.
 - `apps/live`: interacción hablada local con dictado y narración y transporte de audio para el modo Codex. El adaptador de protocolo realtime pertenece a la conexión Codex de llm.

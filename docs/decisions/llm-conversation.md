@@ -1,5 +1,13 @@
 # D-021 — Conversación de voz de Gennie
 
+## Proveedores de conversación y construcción
+
+El Asistente y el Constructor eligen proveedor, modelo y esfuerzo desde su ficha de Empleados. El perfil conserva Codex con ChatGPT y admite OpenAI directo y OpenRouter por Responses. Las tres rutas usan el ciclo de herramientas del app-server de Codex y los mismos permisos efectivos de Gennie. OpenRouter usa las herramientas web de Gennie por MCP y tiene desactivada la búsqueda nativa de Codex. La voz en tiempo real de Codex usa su opción ChatGPT. [Configuración de app-server](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server) · [OpenRouter con Codex](https://openrouter.ai/blog/tutorials/codex-cli-openrouter/)
+
+La selección por perfil configura el endpoint y la credencial en el proceso hijo. Los hilos de un proveedor se reanudan con el mismo proveedor. Si el motor rechaza la reanudación al cambiarlo, Gennie abre otro hilo y conserva el historial local de la sesión anterior. El Constructor retoma el candidato y el punto de continuación existentes en un hilo del nuevo proveedor. El diario de intentos conserva la protección contra repeticiones de efectos inciertos.
+
+La sonda del dashboard guardó OpenAI directo para el Asistente y OpenRouter para el Constructor con sus modelos, conservando los permisos. Con el app-server instalado y respuestas locales simuladas se comprobó el modelo y la credencial de cada ruta, la reanudación con el mismo proveedor y la separación del historial al cambiarlo. La suite general pasó 703 pruebas Rust. Pasaron Clippy y la compilación del dashboard. [Sonda de Responses](../../apps/llm/src/provider_routing_tests.rs)
+
 Actualización del 26 de octubre: el navegador propio dispone de API MCP/Playwright y no necesita Computer Use. Las instrucciones de creación, reanudación y nuevo chat reciben inventario de herramientas y permisos calculado para esa sesión. Las peticiones de lectura incluyen iniciativa para cambiar de búsqueda/descarga a Gennie Web y, ante un fallo concreto de su API, a otro navegador mediante control local disponible. No se requiere una orden literal adicional de usar el ordenador para continuar el mismo objetivo autorizado. Se conservan los permisos, la red de comandos desactivada y la distinción entre abrir un enlace y comprobar su contenido. Ver [D-026](browser.md) para la prueba real del modelo con MCP simulado y sus límites.
 
 > Contexto histórico: la UI descrita aquí fue retirada al migrar a Flutter. La cara, presencia flotante, globos y sus sondas no forman parte del producto vigente. Para arquitectura y verificación actuales, consultar los documentos de arquitectura y reglas del índice. Las migraciones y los datos conservan su historia.

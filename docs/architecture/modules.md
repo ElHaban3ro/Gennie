@@ -12,14 +12,14 @@
 | gennie-presence | Datos de historial, ConversationJournal, preparación de respuestas y narración; sin ventanas |
 | gennie-transcription | Preferencias, atajo, micrófono, archivos de audio, descarga verificada y helpers Nemotron |
 | gennie-telegram | Recepción HTTPS saliente de texto/adjuntos, catálogo privado de archivos, MCP contextual, usuarios aprobados, contexto por chat/tema y diario de entregas |
-| gennie-proactivity | Cliente de decisiones OpenRouter bajo demanda para Jev y OpenAI, sin rutinas automáticas |
+| gennie-proactivity | Decisiones bajo demanda con OpenAI directo y Jev por OpenRouter, sin rutinas automáticas |
 | gennie-llm | Preferencias, worker de conversación, proceso Codex app-server, thread_id y cliente directo de OpenAI Responses |
 | gennie-tts | Preferencias y worker de voz: Kokoro local o Inworld remoto; audio no persistido |
 | gennie-tools | Captura local del escritorio por MCP y almacenamiento temporal privado. [Diseño](../decisions/desktop-capture.md) |
 | gennie-mcp | Biblioteca MCP reutilizable, registro/contexto de cancelación y transporte privado sin datos de negocio |
 | gennie-browser | Contexto Patchright persistente y proceso Node propios; apertura desde la API Rust y 24 herramientas MCP comparten el controlador; referencias, imágenes, HTTP de sesión, artifacts y recetas verificadas; diario SQLite de intentos web (D-044) |
 | gennie-plugins | Constructor Codex aislado bajo demanda, candidatos y trabajos/outbox entregados al bot para el chat de origen; sin scheduler |
-| gennie-assignments | Planes, propuestas y políticas de ejecución local explícita, calendario/diario y herramientas de registro; resultados por el bot elegidos por el usuario |
+| gennie-assignments | Planes, propuestas, políticas, progreso de lecturas, presupuestos y cola durable de novedades y acciones delegadas |
 | bootstrap / gennie_backend | Composición, API Rust, runtime serial y secuencia de cierre |
 | gennie (binario) | Dashboard y entradas de helpers de audio/inferencia y MCP |
 
@@ -38,6 +38,8 @@ Dictado envía frases finalizadas al modo de conversación de llm. La selección
 La interfaz flotante y el escritorio y sus sondas visuales se retiraron. La documentación de esa etapa registra evidencia histórica.
 
 Encargos separa objetivo, referencia de método y autorización. Bootstrap inyecta un proveedor del catálogo web a Store; la resolución técnica es calculada, sin dependencia de crates entre assignments/browser ni modificaciones a permisos. Plugins expone sus hitos persistidos también en la ficha.
+
+Encargos posee el contrato de observación y las tablas de progreso, novedades y cola (0011). Bootstrap adapta las lecturas web y MCP al contrato. El Runner confirma el avance de la observación y sus novedades junto al intento. La valoración del Guía y las entregas se procesan en un worker separado que termina antes de cerrar SQLite. [Lecturas durables](../decisions/assignment-execution.md#referencia-cursor-y-cola).
 
 
 
@@ -71,6 +73,8 @@ D-033: Presence posee recibos/cola de contexto por mensaje; el diario inyectado 
 
 D-034: Proactivity prepara una consulta con su configuración capturada; bootstrap adapta Guide/permiso para el worker de bot. Assignments posee opción contextual, contexto de política, consulta de actividad y retirada local; LLM posee recibos/consejo/decisión y solo el bot puede emitir mensajes. Orden opcional de lifecycle proactivity→llm, sin import entre esos crates o activar módulos. Entrega lista revalida permiso sin preparar modelo; contexto/errores/datos nunca cruzan SQL de propietario. FRB mantiene su forma y no se crean workers o AppModules.
 
+Encargos v1 reserva las novedades semánticas en su worker de seguimiento. Bootstrap ofrece a Proactivity las opciones permitidas y adapta la entrega al buzón de LLM. Las plantillas conservan su ruta local y los escalamientos usan el turno aislado del bot con el chat de origen. [Decisiones sobre novedades](../decisions/proactivity.md#decisiones-sobre-novedades).
+
 D-035: Presence posee la lectura acotada de la última entrada real del usuario de la sesión activa; bootstrap adapta origen/intervención de la invocación MCP. Assignments posee versiones, extractos de auditoría, propuestas y aplicación humana, sin importar Presence/LLM. Refinar no hereda guía ni ejecuta; no cambia FRB ni crea workers.
 
 D-042: Presence posee build_messages y su SQL de atribución; LLM define BotMessage junto a Origin. Bootstrap implementa BuildJournal::messages y Plugins proyecta bot_presentation en la API JSON de trabajos. La TUI presenta esa sección o estados fijos; no el informe técnico del helper. Sin migración, nuevo worker, dependencia inversa o activación de modelos durante lectura. Ver [mensajes del constructor](../decisions/builder-messages.md).
@@ -82,3 +86,5 @@ D-044: Browser posee attempts/web_execution y browser_web_attempts (0001), con D
 D-045: kernel/mcp observa EOF con un lector por conexión unido y el helper multiplexa entrada/socket/salida. LLM acepta contexto en su cliente MCP sin inferencia; Plugins lo enlaza bajo mutex. Browser combina consumidor/cierre propio, retira el runtime con IO incierto y conserva su diario. Bootstrap/constructor registran variantes contextuales; no hay tablas, workers de negocio o API Rust nuevos. Tool tradicional no se vuelve preemptible por conversión. Ver [cancelación de transportes](../decisions/transport-cancellation.md).
 
 D-047 añade llm::turn como módulo interno y una petición Rust stop_response por identidad. Bootstrap filtra eventos y detiene narración propia; Presence confirma el fragmento sellado y su estado en 0019; La TUI integra el control en el compositor actual. El cierre de módulo sigue drenando el worker antes de SQLite. Sin nuevo AppModule ni cambios en la barra general. Ver [Detener respuesta](../decisions/chat-cancellation.md).
+
+El seguimiento v1 conserva en Assignments el progreso por fuente, la evaluación reservada, los límites de inferencia y el recibo del trabajo delegado. Bootstrap enlaza el contrato de lectura de Plugins, las decisiones de Proactivity y el turno aislado de LLM. Plugins valida el contrato y conserva el recibo de la función externa. El Guía selecciona por referencia y el ejecutor recupera los parámetros aprobados de la revisión vigente. [Seguimiento y acciones](../decisions/assignment-execution.md#seguimiento-con-contrato-v1)

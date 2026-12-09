@@ -46,7 +46,7 @@ Estado actual: interfaz de terminal Rust; ver [arquitectura](../architecture/ove
 
 Requisitos confirmados tienen prioridad sobre supuestos gráficos delegados. Las propuestas históricas no se convierten en autorizaciones de publicación ni acciones externas.
 
-- [Proactividad bajo demanda](proactivity.md): cliente de decisiones de OpenRouter sin rutinas automáticas.
+- [Proactividad bajo demanda](proactivity.md): contrato de elección con OpenAI directo y Jev por OpenRouter.
 
 - [Ejecución local de Encargos D-031](assignment-execution.md): calendario, activación explícita desde chat o interfaz, diario y recuperación sin repetir efectos inciertos.
 

@@ -18,7 +18,7 @@ transcription / llm / tts → core, db
 core → config, db
 ```
 
-Dashboard sirve los recursos compilados y una ruta HTTP en loopback con una política de acceso separada. Una cola acotada comunica el servidor con un worker que llama a la API Rust de bootstrap. El coordinador serializa operaciones, publica el estado y consulta los controladores. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
+Dashboard sirve los recursos compilados y una ruta HTTP en loopback con una política de acceso separada. Usa colas acotadas para las operaciones generales y para el lector de historial. El lector llama a la API Rust de bootstrap sobre la conexión SQLite compartida y finaliza antes del cierre del backend. El coordinador serializa operaciones, publica el estado y consulta los controladores. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
 
 `apps/presence` conserva historial, preparación de respuestas y narración. Su diario se inyecta al worker LLM mediante `ConversationJournal`; activación local y de proveedor comparten transacción. Mensajes finalizados se guardan antes de confirmarse. Leer otro chat no cambia el activo. [D-024](../decisions/chat-history.md).
 
@@ -38,7 +38,7 @@ Desarrollo con `cargo run`. Distribución con `cargo build --release --locked`. 
 
 [Plugins web D-027](../decisions/web-plugins.md): browser guarda recetas HTTP/DOM y bloques JavaScript programables, permite verificar y reutilizar funciones desde MCP/Rust y abre headless bajo demanda. El login se solicita solo si la operación lo necesita y la sesión existente no basta. El constructor aislado y los mensajes al chat de origen están implementados; el constructor no ejecuta horarios. Esa función pertenece a Assignments bajo D-031; [plan del constructor](../plans/web-plugins.md).
 
-Proactivity añade un cliente de decisiones de OpenRouter bajo demanda, con modelos Jev y OpenAI seleccionados por el llamador. La clave es opcional, separada de AppState; arrancar no consulta la red ni observa encargos.
+Proactivity proporciona decisiones bajo demanda con Jev por OpenRouter y OpenAI directo. Bootstrap inyecta las credenciales fuera de AppState y conecta al Guía con la cola de Encargos. El worker local decide qué novedades guarda, avisa con plantilla o escala al buzón del bot. [Decisiones sobre novedades](../decisions/proactivity.md#decisiones-sobre-novedades).
 
 
 [Fuentes MCP externas D-028](../decisions/mcp-plugins.md): backend de configuración/permisos/catálogo en Plugins y cliente stdio/HTTP bajo demanda de LLM, sin inferencia ni conversación del usuario. La tabla 0006 conserva los trabajos anteriores; las fuentes se conectan bajo demanda. plugin_mcp_catalog/plugin_mcp_run permiten uso por el bot bajo permisos guardados. Dashboard integra conexión, permisos y ficha en Plugins. El diario conserva los resultados inciertos para revisión humana. Los límites vigentes de interacción nativa, semántica y equivalencias entre fuentes están en la [auditoría del plan](../verification/plan-audit.md).

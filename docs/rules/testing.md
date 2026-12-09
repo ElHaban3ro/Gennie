@@ -13,6 +13,8 @@ La sonda `node scripts/probes/dashboard_web.mjs` usa el binario de desarrollo co
 
 El recorrido del historial usa SQLite temporal con dos asistentes, cuatro sesiones del asistente principal y una de Telegram. Comprueba la lectura aislada por empleado, la carga anterior al subir, el punto de lectura, el separador de sesión vacía y el destino del envío. La creación de sesión y el acuse de envío del compositor se simulan en el navegador. La prueba Rust del coordinador comprueba propiedad, cursores, cita, destino obsoleto y reapertura con el diario real.
 
+La sonda deja en espera la conexión de una fuente MCP ficticia y exige que Chromium muestre el historial reciente antes de liberar esa operación. Usa una base propia y un proceso stdio local.
+
 La sonda web también verifica la miniatura y el logo grande de un plugin con una imagen controlada. En macOS comprueba el icono real de Notas con datos temporales y sin abrir la app. Las pruebas del resolver cubren la normalización del origen y la selección del icono anunciado.
 
 Para Gennie Web, la sonda comprueba la visibilidad según la disponibilidad del navegador, el tooltip del equipo de apertura, la altura del botón en varios anchos y las respuestas de error y éxito mediante el comando simulado. Comprueba cierre manual y automático del aviso, que el sondeo no vuelva a mostrar el mensaje persistido y que otro intento fallido sí lo muestre.
@@ -770,6 +772,8 @@ La espera de construcción se verifica con estado pendiente, retorno por interve
 ## Telegram como entrada al mismo Gennie
 
 Telegram integrado: probar perfil predeterminado idéntico al bot, entrada literal, mismo diario/contexto, aislamiento de hilos por usuario/tema, chat local activo intacto y cancelación al esperar otro turno. Verificar encolado/cursor atómicos, división UTF-16 de informes completos, bloqueo de usuario e incertidumbre sin reenvíos. Mantener separadas estas pruebas controladas de una campaña real por Telegram.
+
+Para confirmar el cierre de recordatorios por voz, reproducir el texto afirmativo sin una herramienta terminada, la afirmación solo en el bloque hablado, la lectura y el clic sin comprobación. El recibo de una ejecución web con poscondición satisfecha conserva la confirmación. En el aviso contextual, el modelo simulado formula la pregunta directa y el diario debe conservar el contexto con un cierre que permita posponer.
 
 La regresión de Telegram debe ejecutar el bucle receptor y el diario de Presence con la generación bloqueada tras confirmar un mensaje intermedio. Comprobar que ese envío libera la generación, que ambos mensajes llegan en orden y una sola vez al tema y cita originales, y que queda un recibo por salida. Verificar cancelación/join al cerrar, actualización desde Telegram 0002 sin reenvíos de salidas inciertas o respuestas agregadas anteriores y actualización desde Presence 0022 sin enviar intermedios históricos ni fragmentos interrumpidos.
 
