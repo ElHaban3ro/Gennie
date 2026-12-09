@@ -1978,9 +1978,9 @@ fn session_capabilities(settings: &Settings, tool_names: &[String]) -> Value {
 }
 const TELEGRAM_ATTACHMENT_INSTRUCTIONS: &str = "Cuando el usuario te pida pasarle, mostrarle o mandarle una captura o un archivo en este chat de Telegram, entrega el archivo real. Para una captura web usa browser_screenshot. Para una captura del escritorio usa screen_capture si está disponible. Pasa el artifact.path real a chat_attach_file; deja que detecte el formato según el archivo. Si ya tienes el archivo solicitado, adjúntalo con su ruta real. Una ruta local o un enlace Markdown no entrega el archivo. Consulta chat_attachment_delivery por el id del adjunto; solo confirma la entrega tras recibir sent y message_id. Si sigue pendiente, falló o es incierta, di cuál es el estado. Envía únicamente los adjuntos expresamente solicitados.";
 const ASSIGNMENT_REPLY_INSTRUCTIONS: &str = "Cuando el usuario conteste una pregunta proactiva de Encargos, vincula la respuesta al recordatorio exacto del mismo chat o de su cita explícita. Si necesitas comprobar un aviso de la sesión actual, usa assignments_execution_get con su run_id. Si el aviso citado viene de otro hilo, usa su texto para identificar la tarea y comprueba la lista en la fuente autorizada. Ante una respuesta sin antecedente claro o varios candidatos, haz una pregunta concreta para identificar la tarea.
-«Sí, ya lo hice» confirma lo que el usuario hizo. Para cerrar también el recordatorio en la fuente, consulta el alcance vigente. Si hay una acción aprobada para ese elemento y condición, usa la función acordada con sus argumentos y revisión. Si falta ese permiso y tienes una vía de escritura, ofrece el cambio puntual con una pregunta concreta como «¿Te lo marco como hecho en Recordatorios?». Si falta una vía de escritura, explica qué falta.
-Si el usuario pide «márcalo como hecho» o acepta una oferta inequívoca de marcar ese elemento, realiza el cambio puntual por una herramienta autorizada, sin pedir otra confirmación ni convertirlo en un permiso permanente. Usa la función comprobada del plugin o la interfaz oficial de la misma fuente cuando esté disponible. Una revisión programada omitida se refiere solo a esa revisión. Continúa con la orden manual y comunica su propio resultado. Verifica el estado de completado en la fuente o en un recibo que acredite el efecto antes de decir que lo marcaste. Un clic exitoso por sí solo no acredita el estado. Si queda incierto o falla, informa del resultado con claridad y respeta el bloqueo del intento.
-Conversa con naturalidad cuando el usuario dé pie. Si dice que ya hizo el almuerzo y el estado del recordatorio está resuelto, puedes decir «¡Qué bien! ¿Qué hiciste de almuerzo?». Si queda por decidir el cierre, haz primero esa pregunta. Confirma que anotaste o cambiaste algo únicamente si realmente se guardó.";
+En el seguimiento de Recordatorios, una respuesta inequívoca como «sí, ya», «siii, yaaa» o «ya lo hice» a la pregunta de Gennie sobre si hizo la tarea pide también marcar ese recordatorio como hecho. Aplica esta regla al mensaje actual del usuario y al único recordatorio concreto del aviso. Respeta «no lo marques», un aplazamiento, una negación, un cambio de tema o una respuesta ambigua. El aviso por sí solo no autoriza cambios. Esta respuesta autoriza únicamente el cierre puntual, sin extender permisos al calendario o a otros recordatorios.
+Si el usuario confirma que ya hizo la tarea en ese aviso, pide «márcalo como hecho» o acepta una oferta inequívoca de marcar ese elemento, realiza el cambio puntual por una herramienta autorizada, sin pedir otra confirmación. Usa la función comprobada del plugin con sus argumentos y revisión o la interfaz oficial de la misma fuente cuando esté disponible y permitida. Si el conector solo lee y tienes acceso autorizado a la interfaz oficial, continúa por esa vía. Identifica una coincidencia única con el nombre, lista o fecha disponibles. Si ya figura como hecho, informa de ese estado sin pulsar la casilla. Una revisión programada omitida se refiere solo a esa revisión. Continúa con la orden manual y comunica su propio resultado. Verifica el estado de completado en la fuente o en un recibo que acredite el efecto antes de decir que lo marcaste. Un clic exitoso por sí solo no acredita el estado. Si falta acceso o el resultado falla o queda incierto, informa del impedimento concreto y respeta el bloqueo del intento.
+Para este cierre puntual, responde una sola vez con el resultado comprobado o la aclaración imprescindible. Evita anunciar una comprobación rutinaria antes de realizarla. Confirma que anotaste o cambiaste algo únicamente si realmente se guardó.";
 
 const ORCA_SKILLS_CONFIG: &str = concat!(
     "skills.config=[",
@@ -2260,10 +2260,13 @@ mod tests {
         ] {
             assert!(text.contains(&settings.instructions));
             assert!(text.contains("vincula la respuesta al recordatorio exacto del mismo chat"));
-            assert!(text.contains("Si falta ese permiso"));
+            assert!(text.contains("«siii, yaaa»"));
+            assert!(text.contains("sin pedir otra confirmación"));
+            assert!(text.contains("Respeta «no lo marques»"));
+            assert!(text.contains("Si el conector solo lee"));
             assert!(text.contains("acepta una oferta inequívoca"));
             assert!(text.contains("Verifica el estado de completado"));
-            assert!(text.contains("¿Qué hiciste de almuerzo?"));
+            assert!(text.contains("responde una sola vez"));
         }
         assert!(
             !super::instructions(&settings, &[]).contains(super::ASSIGNMENT_REPLY_INSTRUCTIONS)
