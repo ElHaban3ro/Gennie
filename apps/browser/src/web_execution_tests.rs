@@ -934,6 +934,13 @@ fn cancelling_sent_web_calls_and_module_shutdown_keep_uncertainty_without_resend
             std::thread::sleep(Duration::from_millis(5));
         }
         let sent = log.exists();
+        let overlap = sent.then(|| {
+            ["prepare", "run"].map(|action| {
+                let mut call = request();
+                call["action"] = json!(action);
+                controller.automate(call)
+            })
+        });
         let started = Instant::now();
         if shutdown {
             controller.stop().unwrap();
@@ -942,6 +949,13 @@ fn cancelling_sent_web_calls_and_module_shutdown_keep_uncertainty_without_resend
         }
         let result = task.join().unwrap().unwrap();
         assert!(sent, "No llegó el efecto del fixture");
+        for answer in overlap.unwrap() {
+            let answer = answer.unwrap();
+            assert_eq!(answer["status"], "review_required");
+            assert_eq!(answer["executed"], false);
+            assert_eq!(answer["attempt"]["state"], "running");
+            assert_eq!(answer["attempt"]["active"], true);
+        }
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(result["status"], "result_uncertain");
         assert_eq!(result["attempt"]["reason"], "transport_error");
@@ -955,10 +969,10 @@ fn cancelling_sent_web_calls_and_module_shutdown_keep_uncertainty_without_resend
             controller.inner.stopping.store(false, Ordering::Release);
             controller.inner.enabled.store(true, Ordering::Release);
         }
-        assert_eq!(
-            controller.automate(request()).unwrap()["status"],
-            "review_required"
-        );
+        let uncertain = controller.automate(request()).unwrap();
+        assert_eq!(uncertain["status"], "review_required");
+        assert_eq!(uncertain["attempt"]["state"], "uncertain");
+        assert_eq!(uncertain["attempt"]["active"], false);
         controller
             .reconcile_web("fixture", 1, 1, "applied")
             .unwrap();

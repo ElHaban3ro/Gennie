@@ -44,14 +44,14 @@ impl Controller {
     pub(super) fn execution_changed(&self) {
         self.inner.execution_revision.fetch_add(1, Ordering::AcqRel);
     }
+    fn web_attempt_active(&self, attempt: &Value) -> bool {
+        attempt["state"] == "running"
+            && attempt["id"].as_i64() == Some(self.inner.active_web.load(Ordering::Acquire))
+    }
     pub fn web_attempts(&self, plugin: &str, after: Option<i64>) -> Result<Value> {
         let mut page = self.attempt_store()?.page(plugin, after)?;
         for attempt in page["attempts"].as_array_mut().unwrap() {
-            attempt["active"] = json!(
-                attempt["state"] == "running"
-                    && attempt["id"].as_i64()
-                        == Some(self.inner.active_web.load(Ordering::Acquire))
-            );
+            attempt["active"] = json!(self.web_attempt_active(attempt));
             if attempt["state"] == "running" && attempt["active"] != true {
                 attempt["state"] = json!("uncertain");
                 attempt["reason"] = json!("completion_unrecorded");
@@ -137,9 +137,16 @@ impl Controller {
         if executing && function.is_none() {
             return Ok(None);
         }
-        if let Some(attempt) = store.pending(plugin, function)? {
+        let pending = store
+            .pending_with_activity(plugin, function, |attempt| self.web_attempt_active(attempt))?;
+        if let Some(attempt) = pending {
+            let message = if attempt["active"] == true {
+                "La función ya se está ejecutando. Espera a que termine el intento en curso."
+            } else {
+                "Comprueba el efecto y revisa el intento en Plugins antes de repetir esa función o modificar el plugin."
+            };
             return Ok(Some(
-                json!({"status":"review_required","executed":false,"review_required":true,"plugin_id":plugin,"plugin_name":attempt["server_name"],"function_name":request["function_name"],"attempt":attempt,"message":"Comprueba el efecto y revisa el intento en Plugins antes de repetir esa función o modificar el plugin."}),
+                json!({"status":"review_required","executed":false,"review_required":true,"plugin_id":plugin,"plugin_name":attempt["server_name"],"function_name":request["function_name"],"attempt":attempt,"message":message}),
             ));
         }
         Ok(None)
@@ -214,14 +221,12 @@ impl Controller {
             }
         }
         context.check()?;
-        let reserved = store.reserve(
+        let reserved = store.reserve_and_publish(
             &prepared,
             request["action"].as_str().ok_or("Falta operación web")?,
             request["candidate_id"].as_str(),
+            |id| self.inner.active_web.store(id, Ordering::Release),
         )?;
-        self.inner
-            .active_web
-            .store(reserved["id"].as_i64().unwrap(), Ordering::Release);
         struct Active<'a>(&'a AtomicI64);
         impl Drop for Active<'_> {
             fn drop(&mut self) {

@@ -60,13 +60,27 @@ impl Store {
             tx.commit()?; Ok(())
         })
     }
+    #[cfg(test)]
     pub fn pending(&self, plugin: &str, function: Option<&str>) -> Result<Option<Value>> {
+        self.pending_with_activity(plugin, function, |_| false)
+    }
+    pub fn pending_with_activity(
+        &self,
+        plugin: &str,
+        function: Option<&str>,
+        is_active: impl FnOnce(&Value) -> bool,
+    ) -> Result<Option<Value>> {
         if !identifier(plugin) || function.is_some_and(|name| !identifier(name)) {
             return Err("Referencia web inválida".into());
         }
         self.0.with_connection(|c|{
             let mut q=c.prepare(&format!("SELECT {COLUMNS} FROM browser_web_attempts WHERE plugin_id=?1 AND (?2 IS NULL OR function_name=?2) AND state IN ('running','uncertain') ORDER BY id LIMIT 1"))?;
-            Ok(q.query_map(params![plugin,function],attempt_row!())?.next().transpose()?)
+            let attempt = q.query_map(params![plugin,function],attempt_row!())?.next().transpose()?;
+            Ok(attempt.map(|mut attempt| {
+                // La reserva y la confirmación usan la misma conexión.
+                attempt["active"] = json!(is_active(&attempt));
+                attempt
+            }))
         })
     }
     pub fn recover(&self) -> Result<()> {
@@ -109,11 +123,21 @@ impl Store {
     pub fn quarantined(&self, plugin: &str, function: &str) -> Result<bool> {
         self.0.with_connection(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM browser_web_attempts WHERE plugin_id=?1 AND function_name=?2 AND closed_unconfirmed_at IS NOT NULL)",params![plugin,function],|r|r.get(0))?))
     }
+    #[cfg(test)]
     pub fn reserve(
         &self,
         metadata: &Value,
         operation: &str,
         candidate: Option<&str>,
+    ) -> Result<Value> {
+        self.reserve_and_publish(metadata, operation, candidate, |_| ())
+    }
+    pub fn reserve_and_publish(
+        &self,
+        metadata: &Value,
+        operation: &str,
+        candidate: Option<&str>,
+        publish_active: impl FnOnce(i64),
     ) -> Result<Value> {
         let plugin = metadata["plugin_id"].as_str().ok_or("Falta plugin web")?;
         let function = metadata["function_name"]
@@ -150,8 +174,12 @@ impl Store {
                 let unread = evidence["unread_before"].as_bool().ok_or("Estado de lectura inválido")?;
                 tx.execute("INSERT INTO browser_gmail_archive_evidence(attempt_id,account_hash,thread_id,unread_before) VALUES(?1,?2,?3,?4)", params![tx.last_insert_rowid(),account,thread,unread])?;
             }
-            let attempt=tx.query_row(&format!("SELECT {COLUMNS} FROM browser_web_attempts WHERE id=?1"),[tx.last_insert_rowid()],attempt_row!())?;
-            tx.commit()?; Ok(attempt)
+            let id = tx.last_insert_rowid();
+            let attempt=tx.query_row(&format!("SELECT {COLUMNS} FROM browser_web_attempts WHERE id=?1"),[id],attempt_row!())?;
+            tx.commit()?;
+            // Publicar antes de soltar la conexión impide ver la reserva sin su id activo.
+            publish_active(id);
+            Ok(attempt)
         })
     }
     #[cfg(test)]
