@@ -165,7 +165,11 @@ pub fn append_response(
     thread: &str,
     turn: &str,
     item: Option<&str>,
-    text: &str,
+    gennie_llm::CompletedResponse {
+        text,
+        voice,
+        final_only,
+    }: gennie_llm::CompletedResponse<'_>,
 ) -> Result<bool> {
     append_response_state(
         db,
@@ -176,6 +180,8 @@ pub fn append_response(
         ResponseState {
             item,
             interruption: None,
+            voice,
+            final_only,
         },
     )
 }
@@ -197,12 +203,16 @@ pub fn append_interrupted_response(
         ResponseState {
             item,
             interruption: Some(reason),
+            voice: None,
+            final_only: true,
         },
     )
 }
 struct ResponseState<'a> {
     item: Option<&'a str>,
     interruption: Option<gennie_llm::ReplyInterruption>,
+    voice: Option<&'a str>,
+    final_only: bool,
 }
 fn append_response_state(
     db: &Database,
@@ -212,7 +222,12 @@ fn append_response_state(
     text: &str,
     state: ResponseState<'_>,
 ) -> Result<bool> {
-    let ResponseState { item, interruption } = state;
+    let ResponseState {
+        item,
+        interruption,
+        voice,
+        final_only,
+    } = state;
     if !valid(turn, 256) || item.is_some_and(|v| !valid(v, 256)) || text.trim().is_empty() {
         return Err("Respuesta o identidad de proveedor inválida".into());
     }
@@ -229,11 +244,12 @@ fn append_response_state(
             }
         }
         tx.execute(
-            "INSERT INTO presence_history(conversation_id,speaker,text,provider_turn_id,provider_item_id,interruption,live_channel_reply)
-             VALUES(?1,'assistant',?2,?3,?4,?5,?5 IS NULL AND EXISTS(
-                SELECT 1 FROM presence_channel_conversations WHERE conversation_id=?1
-             ))",
-            params![conversation,text,turn,item,interruption.map(|v|v.as_str())],
+            "INSERT INTO presence_history(conversation_id,speaker,text,provider_turn_id,provider_item_id,interruption,live_channel_reply,channel_spoken_reply)
+             SELECT ?1,'assistant',?2,?3,?4,?5,?5 IS NULL AND channel AND NOT ?7,CASE WHEN channel THEN ?6 END
+             FROM (SELECT EXISTS(
+                 SELECT 1 FROM presence_channel_conversations WHERE conversation_id=?1
+             ) AS channel)",
+            params![conversation,text,turn,item,interruption.map(|v|v.as_str()),voice,final_only],
         )?;
         let message = tx.last_insert_rowid();
         tx.execute("UPDATE presence_tool_uses SET message_id=?2 WHERE user_message_id=?1 AND turn_id=?3 AND message_id=?1",params![user,message,turn])?;

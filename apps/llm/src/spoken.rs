@@ -21,9 +21,11 @@ pub(crate) fn visible(text: &str) -> &str {
     }
 }
 
-pub(crate) fn voice(text: &str) -> Option<&str> {
+pub(crate) fn voice(text: &str) -> Option<String> {
     let (voice, _) = text.strip_prefix(OPEN)?.split_once(MARKER)?;
-    (!voice.trim().is_empty()).then_some(voice)
+    has_audio_content(voice)
+        .then(|| validate(voice).ok())
+        .flatten()
 }
 
 #[derive(Default, PartialEq, Eq)]

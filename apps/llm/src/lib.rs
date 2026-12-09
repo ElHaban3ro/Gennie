@@ -13,6 +13,7 @@ mod spoken;
 mod title;
 mod tool_use;
 mod turn;
+pub use channels::ChannelReply;
 pub use tool_use::{ToolOutcome, ToolUse};
 pub use turn::Progress as TurnProgress;
 
@@ -25,6 +26,12 @@ pub struct QuotedMessage {
 }
 
 pub use settings::Settings;
+
+pub struct CompletedResponse<'a> {
+    pub text: &'a str,
+    pub voice: Option<&'a str>,
+    pub final_only: bool,
+}
 
 use gennie_core::{AppModule, AppState, Migration, Result};
 use std::{
@@ -157,6 +164,16 @@ pub trait ConversationJournal: Send + Sync {
         text: &str,
     ) -> Result<()> {
         self.append(provider, thread, "assistant", text)
+    }
+    fn append_completed_response(
+        &self,
+        provider: &str,
+        thread: &str,
+        turn: &str,
+        item: Option<&str>,
+        response: CompletedResponse<'_>,
+    ) -> Result<()> {
+        self.append_response(provider, thread, turn, item, response.text)
     }
     /// Identifica la respuesta recién confirmada, si el diario admite esta consulta.
     fn response_message_id(

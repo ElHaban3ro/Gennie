@@ -9,6 +9,8 @@ struct Audit {
     calls: Vec<ToolUse>,
     responses: Vec<(Option<String>, String)>,
     finished: Vec<String>,
+    final_only: Vec<bool>,
+    title_claims: usize,
     interruptions: Vec<(Option<String>, String, crate::ReplyInterruption)>,
 }
 #[derive(Default)]
@@ -63,6 +65,25 @@ impl ConversationJournal for Journal {
             .responses
             .push((item.map(str::to_owned), text.into()));
         Ok(())
+    }
+    fn append_completed_response(
+        &self,
+        provider: &str,
+        thread: &str,
+        turn: &str,
+        item: Option<&str>,
+        response: crate::CompletedResponse<'_>,
+    ) -> Result<()> {
+        self.audit
+            .lock()
+            .unwrap()
+            .final_only
+            .push(response.final_only);
+        self.append_response(provider, thread, turn, item, response.text)
+    }
+    fn claim_title_input(&self, _: &str, _: &str) -> Result<Option<(String, String)>> {
+        self.audit.lock().unwrap().title_claims += 1;
+        Ok(None)
     }
     fn append_interrupted_response(
         &self,
@@ -265,7 +286,7 @@ printf '%s\n' '{"method":"item/completed","params":{"threadId":"active","turnId"
     let result = session.run_turn_with_policy(
         json!({"id":4,"params":{"threadId":"active"}}),
         Some(Duration::from_millis(150)),
-        true,
+        (true, ReplyOptions::default()),
         &mut |event| {
             if matches!(event, StreamEvent::Delta(_)) {
                 deltas += 1;
@@ -297,7 +318,7 @@ printf '%s\n' '{"method":"item/completed","params":{"threadId":"active","turnId"
     let result = session.run_turn_with_policy(
         json!({"id":4,"params":{"threadId":"active"}}),
         Some(Duration::from_millis(150)),
-        true,
+        (true, ReplyOptions::default()),
         &mut |_| Ok(()),
         None,
     );
@@ -321,7 +342,7 @@ done
     let result = session.run_turn_with_policy(
         json!({"id":4,"params":{"threadId":"active"}}),
         Some(Duration::from_millis(150)),
-        true,
+        (true, ReplyOptions::default()),
         &mut |_| Ok(()),
         None,
     );
@@ -436,6 +457,42 @@ printf '%s\n' '{"method":"turn/completed","params":{"threadId":"active","turn":{
     assert!(session.speak_stream("Entrada", |e| events.push(e)).is_err());
     assert!(events.iter().any(|e|matches!(e,StreamEvent::Interrupted{text,saved:false,reason:crate::ReplyInterruption::Failed} if text=="Conservar visible")));
     assert!(journal.audit.lock().unwrap().interruptions.is_empty());
+}
+
+#[test]
+fn audio_channel_uses_one_tool_turn_without_requesting_a_title() {
+    for inline_voice in [false, true] {
+        let journal = Arc::new(Journal::default());
+        let mut session = session(journal.clone(), false);
+        session.title_effort = Some("low".to_owned());
+        session
+            .speak_stream_reply_with_media(
+                "Revisa mis recordatorios",
+                None,
+                ReplyOptions {
+                    inline_voice,
+                    final_only: true,
+                },
+                &[],
+                None,
+                |_| {},
+            )
+            .unwrap();
+        let audit = journal.audit.lock().unwrap();
+        assert_eq!(audit.requests, ["Revisa mis recordatorios"]);
+        assert_eq!(audit.turns, ["turn"]);
+        assert_eq!(audit.final_only, [true]);
+        assert_eq!(audit.title_claims, 0);
+        assert_eq!(
+            audit
+                .calls
+                .iter()
+                .filter(|call| call.outcome == ToolOutcome::Running)
+                .count(),
+            1
+        );
+        assert_eq!(audit.responses[0].1, "Resultado literal");
+    }
 }
 
 #[test]

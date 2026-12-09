@@ -2,6 +2,12 @@
 use super::*;
 use std::sync::{MutexGuard, TryLockError};
 
+#[derive(Clone, Copy)]
+pub enum ChannelReply {
+    Text,
+    Voice { expressive: bool },
+}
+
 pub(crate) fn enter<'a>(
     gate: &'a Mutex<()>,
     context: &gennie_mcp::CallContext,
@@ -67,6 +73,25 @@ impl LlmModule {
         settings: &Settings,
         stopping: Arc<AtomicBool>,
     ) -> Result<String> {
+        self.reply_in_channel_with_voice_for(
+            scope,
+            text,
+            images,
+            attachment_context,
+            (settings, ChannelReply::Text),
+            stopping,
+        )
+    }
+
+    pub fn reply_in_channel_with_voice_for(
+        &self,
+        scope: (&str, &str),
+        text: &str,
+        images: &[String],
+        attachment_context: Option<&str>,
+        (settings, reply): (&Settings, ChannelReply),
+        stopping: Arc<AtomicBool>,
+    ) -> Result<String> {
         if attachment_context.is_some_and(|s| s.len() > 65536) {
             return Err("Metadatos de adjuntos demasiado grandes".into());
         }
@@ -77,21 +102,39 @@ impl LlmModule {
         {
             return Err("Imágenes de entrada inválidas o demasiado grandes".into());
         }
+        let options = match reply {
+            ChannelReply::Text => codex::ReplyOptions::default(),
+            ChannelReply::Voice { expressive } => codex::ReplyOptions {
+                inline_voice: expressive,
+                final_only: true,
+            },
+        };
         self.with_channel(scope, settings, stopping, |session| {
             let mut messages = Vec::new();
             session.speak_stream_reply_with_media(
                 text,
                 None,
-                false,
+                options,
                 images,
                 attachment_context,
                 |event| {
                     if let codex::StreamEvent::Completed(text) = event {
-                        messages.push(text);
+                        let written = if options.inline_voice {
+                            crate::spoken::visible(&text)
+                        } else {
+                            &text
+                        };
+                        if !written.trim().is_empty() {
+                            messages.push(written.to_owned());
+                        }
                     }
                 },
             )?;
-            let message = messages.join("\n\n");
+            let message = if options.final_only {
+                messages.pop().unwrap_or_default()
+            } else {
+                messages.join("\n\n")
+            };
             if message.trim().is_empty() {
                 return Err("Gennie no devolvió una respuesta de texto".into());
             }

@@ -524,9 +524,12 @@ fn step_integrated(
     generation: &mut Option<channels::Generation>,
 ) -> Result<bool> {
     if let Some(job) = store.claim(bot.id, true)? {
-        let message = match &job.formatted_reply {
+        let channels::Delivery { message, spoken } = match &job.formatted_reply {
             Some(value) => serde_json::from_str(value)?,
-            None => formatting::Message::render(&job.text).bounded(),
+            None => channels::Delivery {
+                message: formatting::Message::render(&job.text).bounded(),
+                spoken: None,
+            },
         };
         let result = if let Some(id) = job.attachment_id {
             api.send_attachment(&job.destination(), &store.attachment_for_delivery(id)?)
@@ -534,7 +537,9 @@ fn step_integrated(
             let voice = if job.voice_reply
                 && let Some(synthesize) = integration.and_then(|i| i.synthesize.as_ref())
             {
-                synthesize(&message.text, stop).ok().flatten()
+                synthesize(&message.text, spoken.as_deref(), stop)
+                    .ok()
+                    .flatten()
             } else {
                 None
             };

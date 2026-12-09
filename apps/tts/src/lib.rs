@@ -82,6 +82,7 @@ enum CommandMessage {
     Preview(u64, u64, Settings),
     VoiceNote {
         text: String,
+        spoken: Option<String>,
         cancelled: Arc<AtomicBool>,
         result: SyncSender<Result<Option<Vec<u8>>>>,
     },
@@ -407,6 +408,7 @@ impl AppModule for TtsModule {
                         }
                         CommandMessage::VoiceNote {
                             text,
+                            spoken,
                             cancelled,
                             result,
                         } => {
@@ -421,6 +423,10 @@ impl AppModule for TtsModule {
                                 if !current.enabled {
                                     return Ok(None);
                                 }
+                                let text = voice_note_text(&text, spoken.as_deref(), &current);
+                                if text.is_empty() {
+                                    return Ok(None);
+                                }
                                 // La cancelación de reproducción local pertenece a otro canal.
                                 let generation = AtomicU64::new(0);
                                 let response = speak(
@@ -429,7 +435,7 @@ impl AppModule for TtsModule {
                                     &worker_model_status,
                                     &generation,
                                     0,
-                                    (&text, &current, true),
+                                    (text, &current, true),
                                     inworld_api_key.as_deref(),
                                 );
                                 let audio = match response {
@@ -636,6 +642,9 @@ impl Controller {
     pub fn settings(&self) -> Settings {
         self.settings.lock().map(|s| s.clone()).unwrap_or_default()
     }
+    pub fn expressive_voice_enabled(&self) -> bool {
+        expressive_voice_enabled(&self.settings())
+    }
     pub fn speak(&self, text: &str) -> Result<Option<u64>> {
         if text.trim().is_empty() || !self.settings().enabled {
             return Ok(None);
@@ -650,10 +659,11 @@ impl Controller {
     pub fn synthesize_voice_note(
         &self,
         raw: &str,
+        spoken: Option<&str>,
         stopping: &AtomicBool,
     ) -> Result<Option<Vec<u8>>> {
         let text = speech_text(raw);
-        if text.is_empty() || !self.settings().enabled || stopping.load(Ordering::Acquire) {
+        if !self.settings().enabled || stopping.load(Ordering::Acquire) {
             return Ok(None);
         }
         let (result, receiver) = mpsc::sync_channel(1);
@@ -661,6 +671,7 @@ impl Controller {
         self.sender
             .try_send(CommandMessage::VoiceNote {
                 text,
+                spoken: spoken.map(str::to_owned),
                 cancelled: cancelled.clone(),
                 result,
             })
@@ -961,6 +972,18 @@ fn close_process(
     model_status.store(ModelStatus::Unloaded.atomic(), Ordering::SeqCst);
 }
 
+fn expressive_voice_enabled(settings: &Settings) -> bool {
+    settings.enabled && settings.provider == "inworld" && settings.inworld_model == "inworld-tts-2"
+}
+
+fn voice_note_text<'a>(text: &'a str, spoken: Option<&'a str>, settings: &Settings) -> &'a str {
+    if expressive_voice_enabled(settings) {
+        spoken.unwrap_or(text)
+    } else {
+        text
+    }
+}
+
 pub fn speech_text(raw: &str) -> String {
     answer::prepare(raw).text
 }
@@ -986,6 +1009,24 @@ mod tests {
             shutdown: Shutdown::default(),
         }
     }
+    #[test]
+    fn voice_notes_keep_inworld_guidance_only_with_expressive_model() {
+        let mut settings = Settings {
+            enabled: true,
+            provider: "inworld".into(),
+            inworld_model: "inworld-tts-2".into(),
+            ..Settings::default()
+        };
+        let written = "Podemos seguir.";
+        let spoken = r#"[warmly, with a conversational cadence] Podemos seguir. <break time="0.3s"/> [more softly] Cuando quieras."#;
+        assert_eq!(voice_note_text(written, Some(spoken), &settings), spoken);
+        assert_eq!(voice_note_text(written, None, &settings), written);
+        settings.inworld_model = "inworld-tts-2-flash".into();
+        assert_eq!(voice_note_text(written, Some(spoken), &settings), written);
+        settings.provider = "kokoro".into();
+        assert_eq!(voice_note_text(written, Some(spoken), &settings), written);
+    }
+
     #[test]
     fn worker_reports_loaded_before_playback_finishes() {
         let status = AtomicU8::new(ModelStatus::Loading.atomic());

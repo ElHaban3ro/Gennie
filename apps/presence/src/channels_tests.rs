@@ -27,12 +27,16 @@ fn conversational_replies_are_selected_without_streaming_background_progress() {
     let intermediate = notices(&db, "telegram:test", 0).unwrap();
     assert_eq!(intermediate.len(), 1);
     assert_eq!(intermediate[0].text, "Voy a revisar las herramientas");
-    j.append_response(
+    j.append_completed_response(
         "codex",
         "thread",
         "start",
         Some("final"),
-        "Trabajo iniciado. Te aviso al terminar.",
+        gennie_llm::CompletedResponse {
+            text: "Trabajo iniciado. Te aviso al terminar.",
+            voice: Some("[warmly] Ya empecé. Te aviso cuando termine."),
+            final_only: false,
+        },
     )
     .unwrap();
     j.finish_turn_with_result("codex", "thread", "start", true)
@@ -40,6 +44,11 @@ fn conversational_replies_are_selected_without_streaming_background_progress() {
     let initial = notices(&db, "telegram:test", intermediate[0].id).unwrap();
     assert_eq!(initial.len(), 1);
     assert_eq!(initial[0].text, "Trabajo iniciado. Te aviso al terminar.");
+    assert_eq!(intermediate[0].spoken, None);
+    assert_eq!(
+        initial[0].spoken.as_deref(),
+        Some("[warmly] Ya empecé. Te aviso cuando termine.")
+    );
     let first = initial[0].id;
     let id = crate::history::conversation_for_thread(&db, "thread").unwrap();
     let origin = crate::delegation::origin(&db, id).unwrap().unwrap();

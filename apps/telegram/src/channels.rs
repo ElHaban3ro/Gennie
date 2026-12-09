@@ -17,16 +17,25 @@ pub struct Request {
     pub text: String,
     pub images: Vec<String>,
     pub attachment_context: Option<String>,
+    pub voice_reply: bool,
 }
 #[derive(Clone, Debug)]
 pub struct Notice {
     pub id: i64,
     pub text: String,
     pub is_response: bool,
+    pub spoken: Option<String>,
     pub created_at: String,
 }
+#[derive(serde::Deserialize, serde::Serialize)]
+pub(crate) struct Delivery {
+    #[serde(flatten)]
+    pub message: formatting::Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spoken: Option<String>,
+}
 type Reply = dyn Fn(&Request, Arc<AtomicBool>) -> Result<String> + Send + Sync;
-type Synthesize = dyn Fn(&str, &AtomicBool) -> Result<Option<Vec<u8>>> + Send + Sync;
+type Synthesize = dyn Fn(&str, Option<&str>, &AtomicBool) -> Result<Option<Vec<u8>>> + Send + Sync;
 type Notices = dyn Fn(&str, i64) -> Result<Vec<Notice>> + Send + Sync;
 #[derive(Clone)]
 pub(crate) struct Integration {
@@ -69,7 +78,13 @@ impl Generation {
                 }
                 if let Some(audio) = audio {
                     match audio.transcribe(&integration, &request.text, &request.channel_key, signal.clone()) {
-                        Ok(prepared) => {request.text=prepared.text;if let Some(file)=prepared.file {request.attachment_context=Some(serde_json::json!({"files":[{"id":file.id,"name":file.name,"type":file.mime_type,"kind":file.kind,"bytes":file.bytes}]}).to_string());}},
+                        Ok(prepared) => {
+                            request.voice_reply = true;
+                            request.text = prepared.text;
+                            if let Some(file) = prepared.file {
+                                request.attachment_context = Some(serde_json::json!({"files":[{"id":file.id,"name":file.name,"type":file.mime_type,"kind":file.kind,"bytes":file.bytes}]}).to_string());
+                            }
+                        }
                         Err(message) => return Ok(Output::InputFailed(message)),
                     }
                 }
@@ -187,7 +202,10 @@ impl Telegram {
     }
     pub fn with_voice_replies(
         mut self,
-        synthesize: impl Fn(&str, &AtomicBool) -> Result<Option<Vec<u8>>> + Send + Sync + 'static,
+        synthesize: impl Fn(&str, Option<&str>, &AtomicBool) -> Result<Option<Vec<u8>>>
+        + Send
+        + Sync
+        + 'static,
     ) -> Result<Self> {
         let integration = self
             .integration
@@ -229,7 +247,7 @@ impl Store {
             // 0 indica que el aviso del chat no responde a un mensaje de Telegram.
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?3,0,0) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=0", params![channel_key,bot,user])?;
             tx.commit()?;
-            Ok(Request { channel_key, profile_id, text: String::new(), images: Vec::new(), attachment_context: None })
+            Ok(Request { channel_key, profile_id, text: String::new(), images: Vec::new(), attachment_context: None, voice_reply: false })
         })
     }
 
@@ -251,13 +269,30 @@ impl Store {
             let key=profile_route(format!("telegram:{bot}:{}:{}:{}:{generation}",job.user_id,job.chat_id,job.topic_id),job.profile_id.as_deref());
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=excluded.reply_to_message_id",params![key,bot,job.user_id,job.chat_id,job.topic_id,job.message_id])?;
             tx.commit()?;
-            Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),images:vec![],attachment_context:None})
+            Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),images:vec![],attachment_context:None,voice_reply:false})
         })
     }
     pub(crate) fn forward_notices(&self, bot: i64, integration: &Integration) -> Result<()> {
-        let routes=self.0.with_connection(|c| {
-            let mut q=c.prepare("SELECT r.channel_key,r.last_source_id FROM telegram_channel_routes r JOIN telegram_users u ON u.bot_id=r.bot_id AND u.user_id=r.user_id WHERE r.bot_id=?1 AND u.access='approved'")?;
-            Ok(q.query_map([bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
+        let routes = self.0.with_connection(|c| {
+            // El cursor espera mientras se decide el resultado del audio. Un aviso posterior
+            // podría avanzar su posición más allá de la respuesta antes de que sea publicable.
+            let mut q = c.prepare(
+                "SELECT r.channel_key,r.last_source_id
+                FROM telegram_channel_routes r
+                JOIN telegram_users u ON u.bot_id=r.bot_id AND u.user_id=r.user_id
+                WHERE r.bot_id=?1 AND u.access='approved'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM telegram_updates i
+                    WHERE i.bot_id=r.bot_id AND i.state='processing' AND i.update_id>0
+                      AND i.user_id=r.user_id AND i.chat_id=r.chat_id AND i.topic_id=r.topic_id
+                      AND i.message_id=r.reply_to_message_id
+                      AND (i.audio_input IS NOT NULL OR i.voice_reply=1)
+                  )",
+            )?;
+            Ok(
+                q.query_map([bot], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            )
         })?;
         for (key, mut after) in routes {
             // Confirma las salidas de la ruta actual antes de que otro ingreso la actualice.
@@ -277,7 +312,11 @@ impl Store {
                             tx.query_row("SELECT EXISTS(SELECT 1 FROM telegram_channel_routes r JOIN telegram_updates q ON q.bot_id=r.bot_id AND q.user_id=r.user_id AND q.chat_id=r.chat_id AND q.topic_id=r.topic_id WHERE r.channel_key=?1 AND ?2<=r.legacy_inline_before AND q.update_id>0 AND q.state IN ('ready','sending','sent','uncertain','failed') AND q.remember=1 AND q.created_at<=?2 AND instr(q.reply,?3)>0)",params![key,notice.created_at,notice.text],|r|r.get(0))?
                         } else {false};
                         for (part,message) in chunks.iter().enumerate().filter(|_|!legacy_sent) {
-                            let formatted=serde_json::to_string(message)?;
+                            let formatted=serde_json::to_string(&Delivery {
+                                message: message.clone(),
+                                spoken: (notice.is_response && chunks.len() == 1)
+                                    .then(|| notice.spoken.clone()).flatten(),
+                            })?;
                             let next:i64=tx.query_row("SELECT min(coalesce((SELECT min(update_id) FROM telegram_updates WHERE bot_id=?1),0),0)",[bot],|r|r.get(0))?;
                             let update=next.checked_sub(1).ok_or("Referencia de salida agotada")?;
                             tx.execute("INSERT OR IGNORE INTO telegram_updates(bot_id,update_id,user_id,chat_id,topic_id,reply_to_message_id,reply,state,source_message_id,source_part,formatted_reply,voice_reply)

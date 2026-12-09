@@ -783,6 +783,7 @@ impl Backend {
         let telegram_notices_db = state.db.clone();
         let telegram_transcription = transcription.clone();
         let telegram_voice = tts.clone();
+        let telegram_expression = tts.clone();
         let telegram_audio_db = state.db.clone();
         let telegram_live_db = state.db.clone();
         let telegram_live_llm = llm.clone();
@@ -807,7 +808,16 @@ impl Backend {
                         std::thread::sleep(std::time::Duration::from_millis(20));
                     }
                     let settings = telegram_settings(&telegram_db, request.profile_id.as_deref())?;
-                    telegram_llm.reply_in_channel_for(
+                    let reply = if request.voice_reply {
+                        gennie_llm::ChannelReply::Voice {
+                            expressive: telegram_expression
+                                .controller()
+                                .is_ok_and(|voice| voice.expressive_voice_enabled()),
+                        }
+                    } else {
+                        gennie_llm::ChannelReply::Text
+                    };
+                    telegram_llm.reply_in_channel_with_voice_for(
                         (
                             &request.channel_key,
                             request
@@ -818,7 +828,7 @@ impl Backend {
                         &request.text,
                         &request.images,
                         request.attachment_context.as_deref(),
-                        &settings,
+                        (&settings, reply),
                         stopping,
                     )
                 },
@@ -830,6 +840,7 @@ impl Backend {
                                 id: n.id,
                                 text: n.text,
                                 is_response: n.is_response,
+                                spoken: n.spoken,
                                 created_at: n.created_at,
                             })
                             .collect(),
@@ -839,10 +850,10 @@ impl Backend {
             .with_audio_transcription(move |bytes, stop| {
                 telegram_transcription.transcribe_audio(&telegram_audio_db, bytes, stop)
             })?
-            .with_voice_replies(move |text, stop| {
+            .with_voice_replies(move |text, spoken, stop| {
                 telegram_voice
                     .controller()?
-                    .synthesize_voice_note(text, stop)
+                    .synthesize_voice_note(text, spoken, stop)
             })?
             .with_attachment_storage(state.config.database_path.with_extension("telegram-files"))?
             .with_live(live_url, live_secret, move |request, offer, stop, peer| {
@@ -1651,12 +1662,10 @@ impl Backend {
             return Err("Gennie aún está terminando la respuesta".into());
         }
         let expressive = narrate
-            && self.voice.as_ref().is_some_and(|voice| {
-                let settings = voice.settings();
-                settings.enabled
-                    && settings.provider == "inworld"
-                    && settings.inworld_model == "inworld-tts-2"
-            });
+            && self
+                .voice
+                .as_ref()
+                .is_some_and(gennie_tts::Controller::expressive_voice_enabled);
         let id = controller.speak_for_assistant(
             assistant.clone(),
             &text,

@@ -56,6 +56,7 @@ pub struct Notice {
     pub id: i64,
     pub text: String,
     pub is_response: bool,
+    pub spoken: Option<String>,
     pub created_at: String,
 }
 /// Mensajes completos confirmados de este canal, incluidos respuestas y avisos; no expone otros chats.
@@ -63,7 +64,7 @@ pub fn notices(db: &Database, key: &str, after: i64) -> Result<Vec<Notice>> {
     validate(key)?;
     db.with_connection(|c| {
         let mut q=c.prepare(
-            "SELECT h.id,h.text,(h.provider_turn_id IS NOT NULL),h.created_at
+            "SELECT h.id,h.text,(h.provider_turn_id IS NOT NULL),h.created_at,h.channel_spoken_reply
              FROM presence_channel_conversations r
              JOIN presence_conversations c ON c.id=r.conversation_id
              JOIN presence_history h ON h.conversation_id=c.id
@@ -78,7 +79,7 @@ pub fn notices(db: &Database, key: &str, after: i64) -> Result<Vec<Notice>> {
                )
              ORDER BY h.id LIMIT 32"
         )?;
-        Ok(q.query_map(params![key,after],|r|Ok(Notice{id:r.get(0)?,text:r.get(1)?,is_response:r.get(2)?,created_at:r.get(3)?}))?.collect::<std::result::Result<Vec<_>,_>>()?)
+        Ok(q.query_map(params![key,after],|r|Ok(Notice{id:r.get(0)?,text:r.get(1)?,is_response:r.get(2)?,created_at:r.get(3)?,spoken:r.get(4)?}))?.collect::<std::result::Result<Vec<_>,_>>()?)
     })
 }
 

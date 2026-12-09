@@ -125,7 +125,28 @@ impl gennie_llm::ConversationJournal for Journal {
         item: Option<&str>,
         text: &str,
     ) -> Result<()> {
-        if crate::tool_evidence::append_response(&self.db, provider, thread, turn, item, text)? {
+        self.append_completed_response(
+            provider,
+            thread,
+            turn,
+            item,
+            gennie_llm::CompletedResponse {
+                text,
+                voice: None,
+                final_only: false,
+            },
+        )
+    }
+    fn append_completed_response(
+        &self,
+        provider: &str,
+        thread: &str,
+        turn: &str,
+        item: Option<&str>,
+        response: gennie_llm::CompletedResponse<'_>,
+    ) -> Result<()> {
+        if crate::tool_evidence::append_response(&self.db, provider, thread, turn, item, response)?
+        {
             self.committed();
         }
         Ok(())

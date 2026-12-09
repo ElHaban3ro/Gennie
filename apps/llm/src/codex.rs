@@ -340,6 +340,12 @@ enum ConnectionMode {
     },
 }
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ReplyOptions {
+    pub inline_voice: bool,
+    pub final_only: bool,
+}
+
 pub(crate) struct Session {
     stdin: ChildStdin,
     lines: Receiver<String>,
@@ -1001,7 +1007,13 @@ impl Session {
         let mut request =
             turn_start_request(&self.thread_id, &self.cwd, &self.model, &self.effort, text);
         request["id"] = json!(9);
-        self.run_turn_with_policy(request, None, false, &mut |_| Ok(()), Some(feedback))
+        self.run_turn_with_policy(
+            request,
+            None,
+            (false, ReplyOptions::default()),
+            &mut |_| Ok(()),
+            Some(feedback),
+        )
     }
     fn discover_tools(&mut self, tools: &gennie_mcp::Launch) -> Result<()> {
         self.send(
@@ -1126,13 +1138,23 @@ impl Session {
         images: &[String],
         on_message: impl FnMut(StreamEvent),
     ) -> Result<()> {
-        self.speak_stream_reply_with_media(text, reply_to, defer_title, images, None, on_message)
+        self.speak_stream_reply_with_media(
+            text,
+            reply_to,
+            ReplyOptions {
+                inline_voice: defer_title,
+                final_only: false,
+            },
+            images,
+            None,
+            on_message,
+        )
     }
     pub(crate) fn speak_stream_reply_with_media(
         &mut self,
         text: &str,
         reply_to: Option<i64>,
-        defer_title: bool,
+        options: ReplyOptions,
         images: &[String],
         attachment_context: Option<&str>,
         mut on_message: impl FnMut(StreamEvent),
@@ -1167,16 +1189,23 @@ impl Session {
         } else {
             prompt
         };
-        let prompt = if defer_title {
+        let prompt = if options.final_only {
+            format!(
+                "{prompt}\n\n[Responde a esta nota de voz con un único mensaje al terminar. Reúne el resultado en ese mensaje y aprovecha los datos que ya obtuviste durante el turno.]"
+            )
+        } else {
+            prompt
+        };
+        let prompt = if options.inline_voice {
             crate::spoken::turn_prompt(&prompt)
         } else {
             prompt
         };
-        self.turn_with_images(&prompt, defer_title, images, &mut |event| {
+        self.turn_with_images(&prompt, options, images, &mut |event| {
             on_message(event);
             Ok(())
         })?;
-        if !defer_title {
+        if !options.inline_voice && !options.final_only {
             self.finish_optional_title()?;
         }
         Ok(())
@@ -1332,7 +1361,7 @@ impl Session {
     fn turn_with_images(
         &mut self,
         text: &str,
-        inline_voice: bool,
+        options: ReplyOptions,
         images: &[String],
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
     ) -> Result<()> {
@@ -1342,8 +1371,13 @@ impl Session {
             .as_array_mut()
             .ok_or("Entrada inválida")?
             .extend(images.iter().map(|url| json!({"type":"image","url":url})));
-        request["gennie_inline_voice"] = json!(inline_voice);
-        self.run_turn_with_policy(request, Some(TURN_IDLE_TIMEOUT), true, on_message, None)
+        self.run_turn_with_policy(
+            request,
+            Some(TURN_IDLE_TIMEOUT),
+            (true, options),
+            on_message,
+            None,
+        )
     }
 
     fn run_turn(
@@ -1352,22 +1386,23 @@ impl Session {
         timeout: Option<Duration>,
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
     ) -> Result<()> {
-        self.run_turn_with_policy(request, timeout, false, on_message, None)
+        self.run_turn_with_policy(
+            request,
+            timeout,
+            (false, ReplyOptions::default()),
+            on_message,
+            None,
+        )
     }
 
     fn run_turn_with_policy(
         &mut self,
-        mut request: Value,
+        request: Value,
         timeout: Option<Duration>,
-        idle_timeout: bool,
+        policy: (bool, ReplyOptions),
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
         feedback: Option<&mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>>,
     ) -> Result<()> {
-        let inline_voice = request
-            .as_object_mut()
-            .and_then(|object| object.remove("gennie_inline_voice"))
-            .and_then(|value| value.as_bool())
-            .unwrap_or(false);
         let id = request["id"]
             .as_i64()
             .ok_or("Falta identificador de petición")?;
@@ -1384,14 +1419,7 @@ impl Session {
             .pointer("/turn/id")
             .and_then(Value::as_str)
             .ok_or("El proveedor no inició el turno")?;
-        let result = self.receive_turn(
-            &thread_id,
-            turn_id,
-            timeout,
-            (idle_timeout, inline_voice),
-            on_message,
-            feedback,
-        );
+        let result = self.receive_turn(&thread_id, turn_id, timeout, policy, on_message, feedback);
         if result.is_err() && id == 9
             && self.send(json!({"jsonrpc":"2.0","id":12,"method":"turn/interrupt","params":{"threadId":thread_id,"turnId":turn_id}})).is_ok()
         {
@@ -1405,7 +1433,13 @@ impl Session {
         thread_id: &str,
         turn_id: &str,
         timeout: Option<Duration>,
-        (idle_timeout, inline_voice): (bool, bool),
+        (
+            idle_timeout,
+            ReplyOptions {
+                inline_voice,
+                final_only,
+            },
+        ): (bool, ReplyOptions),
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
         mut feedback: Option<&mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>>,
     ) -> Result<()> {
@@ -1420,39 +1454,36 @@ impl Session {
         }
         let mut deliver = |message: StreamEvent, item: Option<&str>| -> Result<()> {
             if let StreamEvent::Completed(text) = &message
-                && !(inline_voice && crate::spoken::visible(text).trim().is_empty())
                 && let Some(journal) = &journal
-                && let Err(error) = journal.append_response(
-                    "codex",
-                    thread_id,
-                    turn_id,
-                    item,
-                    if inline_voice {
-                        crate::spoken::visible(text)
-                    } else {
-                        text
-                    },
-                )
             {
-                on_message(message)?;
-                return Err(error);
-            }
-            if inline_voice
-                && let StreamEvent::Completed(text) = &message
-                && let Some(journal) = &journal
-                && let Some(voice) = crate::spoken::voice(text)
-                && let Ok(Some(message_id)) = journal.response_message_id(
-                    "codex",
-                    thread_id,
-                    turn_id,
-                    item,
-                    crate::spoken::visible(text),
-                )
-            {
-                on_message(StreamEvent::VoiceDebug {
-                    message_id,
-                    text: voice.to_owned(),
-                })?;
+                let written = if inline_voice {
+                    crate::spoken::visible(text)
+                } else {
+                    text
+                };
+                if !written.trim().is_empty() {
+                    let voice = inline_voice.then(|| crate::spoken::voice(text)).flatten();
+                    if let Err(error) = journal.append_completed_response(
+                        "codex",
+                        thread_id,
+                        turn_id,
+                        item,
+                        crate::CompletedResponse {
+                            text: written,
+                            voice: voice.as_deref(),
+                            final_only,
+                        },
+                    ) {
+                        on_message(message)?;
+                        return Err(error);
+                    }
+                    if let Some(text) = voice
+                        && let Ok(Some(message_id)) =
+                            journal.response_message_id("codex", thread_id, turn_id, item, written)
+                    {
+                        on_message(StreamEvent::VoiceDebug { message_id, text })?;
+                    }
+                }
             }
             on_message(message)
         };

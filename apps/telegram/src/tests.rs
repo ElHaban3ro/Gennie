@@ -48,6 +48,7 @@ fn concise_upgrade_revalidates_backlog_without_sending_progress_or_replaying_unc
                     id: 1001,
                     text: "Resultado final".into(),
                     is_response: false,
+                    spoken: None,
                     created_at: String::new(),
                 }]
             } else {
@@ -155,12 +156,14 @@ fn upgrade_preserves_uncertain_deliveries_and_does_not_replay_inline_answers() {
                     id: 99,
                     text: "Ya está registrado".into(),
                     is_response: true,
+                    spoken: None,
                     created_at: timestamp.clone(),
                 },
                 channels::Notice {
                     id: 100,
                     text: "Aviso previo".into(),
                     is_response: false,
+                    spoken: None,
                     created_at: timestamp.clone(),
                 },
             ]
@@ -356,6 +359,7 @@ fn confirmed_reply_reaches_telegram_while_generation_is_still_running() {
                         id: n.id,
                         text: n.text,
                         is_response: n.is_response,
+                        spoken: None,
                         created_at: n.created_at,
                     })
                     .collect())
@@ -458,6 +462,7 @@ fn integrated_channel_dispatches_literal_requests_and_routes_durable_reports() {
                     id: 901,
                     text: report.clone(),
                     is_response: false,
+                    spoken: None,
                     created_at: String::new(),
                 }]
             } else {
@@ -1009,6 +1014,7 @@ fn formatted_reports_survive_reopen_with_styles_and_without_duplicate_delivery()
                     id: 901,
                     text: format!("**{text}**"),
                     is_response: true,
+                    spoken: None,
                     created_at: String::new(),
                 }]
             } else {
@@ -1164,6 +1170,7 @@ fn voice_and_audio_use_the_same_channel_with_full_transcript_and_one_download() 
                         id: 1001,
                         text: "**Terminado**".into(),
                         is_response: true,
+                        spoken: None,
                         created_at: String::new(),
                     }]
                 } else {
@@ -1224,8 +1231,12 @@ fn voice_replies_follow_audio_origin_and_fall_back_only_when_safe() {
         let synthesis_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let calls = synthesis_calls.clone();
         let source = Arc::new(channels::Integration {
-            synthesize: Some(Arc::new(move |text, _| {
+            synthesize: Some(Arc::new(move |text, spoken, _| {
                 assert_eq!(text, "Terminado");
+                assert_eq!(
+                    spoken,
+                    Some("[warmly] Terminado. <break time=\"0.3s\"/> Podemos seguir.")
+                );
                 calls.fetch_add(1, Ordering::AcqRel);
                 if synth_fails {
                     Err("Voz no disponible".into())
@@ -1236,13 +1247,19 @@ fn voice_replies_follow_audio_origin_and_fall_back_only_when_safe() {
             transcribe: Some(Arc::new(|_, _| Ok("Hola".into()))),
             live: None,
             media_root: None,
-            reply: Arc::new(|_, _| Ok("Terminado".into())),
+            reply: Arc::new(move |request, _| {
+                assert_eq!(request.voice_reply, audio_origin);
+                Ok("Terminado".into())
+            }),
             notices: Arc::new(move |_, after| {
                 Ok((after < 2000)
                     .then(|| channels::Notice {
                         id: 2000,
                         text: "**Terminado**".into(),
                         is_response: response,
+                        spoken: Some(
+                            "[warmly] Terminado. <break time=\"0.3s\"/> Podemos seguir.".into(),
+                        ),
                         created_at: String::new(),
                     })
                     .into_iter()
@@ -2183,4 +2200,148 @@ fn menu_voice_reuses_the_approved_private_chat_without_creating_a_telegram_messa
     );
     store.access(BOT, ALICE, Access::Blocked).unwrap();
     assert!(store.menu_profile(BOT, ALICE).is_err());
+}
+
+#[test]
+fn audio_tool_turn_delivers_only_the_final_result_once() {
+    let store = setup(Database::memory().unwrap());
+    approve(&store);
+    store
+        .ingest(BOT, &[audio_update(10, ALICE, Some(9), true)])
+        .unwrap();
+    let presence = gennie_presence::PresenceModule::default();
+    store.0.migrate("presence", presence.migrations()).unwrap();
+    let journal = presence.conversation_journal(store.0.clone());
+    let journal_db = store.0.clone();
+    let notices_db = store.0.clone();
+    let (progress, progress_ready) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let (final_saved, final_ready) = mpsc::channel();
+    let (finish, finished) = mpsc::channel();
+    let finished = Mutex::new(finished);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let queries = calls.clone();
+    let module = Telegram::new(None, |_, _, _, _| unreachable!())
+        .with_integration(
+            move |request, _| {
+                assert!(request.voice_reply);
+                journal_db.with_connection(|db| {
+                    journal.activate_channel(db, &request.channel_key, "thread")
+                })?;
+                journal.prepare_user("codex", "thread", &request.text, None)?;
+                journal.begin_turn("codex", "thread", "turn")?;
+                journal.append_completed_response(
+                    "codex",
+                    "thread",
+                    "turn",
+                    Some("progress"),
+                    gennie_llm::CompletedResponse {
+                        text: "Voy a revisar tus recordatorios.",
+                        voice: None,
+                        final_only: request.voice_reply,
+                    },
+                )?;
+                progress.send(())?;
+                released
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))?;
+                queries.fetch_add(1, Ordering::AcqRel);
+                journal.append_completed_response(
+                    "codex",
+                    "thread",
+                    "turn",
+                    Some("final"),
+                    gennie_llm::CompletedResponse {
+                        text: "Tienes cita a las ocho.",
+                        voice: Some("[warmly] Tienes cita a las ocho."),
+                        final_only: request.voice_reply,
+                    },
+                )?;
+                journal.finish_turn_with_result("codex", "thread", "turn", true)?;
+                final_saved.send(())?;
+                finished
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(3))?;
+                Ok("Tienes cita a las ocho.".into())
+            },
+            move |key, after| {
+                Ok(gennie_presence::channels::notices(&notices_db, key, after)?
+                    .into_iter()
+                    .map(|n| channels::Notice {
+                        id: n.id,
+                        text: n.text,
+                        is_response: n.is_response,
+                        spoken: n.spoken,
+                        created_at: n.created_at,
+                    })
+                    .collect())
+            },
+        )
+        .with_audio_transcription(|_, _| Ok("¿Qué recordatorios tengo?".into()))
+        .unwrap()
+        .with_voice_replies(|text, spoken, _| {
+            assert_eq!(text, "Tienes cita a las ocho.");
+            assert_eq!(spoken, Some("[warmly] Tienes cita a las ocho."));
+            Ok(Some(b"OggS fixture".to_vec()))
+        })
+        .unwrap();
+    let source = module.integration.as_ref().unwrap();
+    let api = FakeTelegram {
+        download: Some(Arc::new(|_, _| Ok(b"audio".to_vec()))),
+        ..Default::default()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut generation = None;
+    assert!(
+        step_integrated(
+            &api,
+            &store,
+            &bot(),
+            &stop,
+            module.respond.as_ref(),
+            Some(source),
+            &mut generation
+        )
+        .unwrap()
+    );
+    progress_ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    store.forward_notices(BOT, source).unwrap();
+    let early = store.claim(BOT, true).unwrap();
+    release.send(()).unwrap();
+    final_ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    store.forward_notices(BOT, source).unwrap();
+    let before_finish = store.claim(BOT, true).unwrap();
+    finish.send(()).unwrap();
+    generation.take().unwrap().finish(&store).unwrap();
+    assert!(
+        before_finish.is_none(),
+        "El cursor avanzó mientras seguía activa la entrada de audio"
+    );
+    assert!(
+        early.is_none(),
+        "Se encoló un progreso del audio antes del resultado"
+    );
+
+    for _ in 0..2 {
+        store.forward_notices(BOT, source).unwrap();
+        while step_integrated(
+            &api,
+            &store,
+            &bot(),
+            &stop,
+            module.respond.as_ref(),
+            Some(source),
+            &mut generation,
+        )
+        .unwrap()
+        {}
+    }
+    assert_eq!(calls.load(Ordering::Acquire), 1);
+    assert!(api.sent.borrow().is_empty());
+    let uploads = api.uploads.borrow();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0].3, attachments::Kind::Voice);
 }
