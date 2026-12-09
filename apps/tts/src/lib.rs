@@ -7,6 +7,7 @@ use gennie_core::{AppModule, AppState, Migration, Result};
 use serde::{Deserialize, Serialize};
 pub use settings::Settings;
 use std::{
+    borrow::Cow,
     io::{BufRead, BufReader, Write},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
@@ -435,7 +436,7 @@ impl AppModule for TtsModule {
                                     &worker_model_status,
                                     &generation,
                                     0,
-                                    (text, &current, true),
+                                    (text.as_ref(), &current, true),
                                     inworld_api_key.as_deref(),
                                 );
                                 let audio = match response {
@@ -976,12 +977,27 @@ fn expressive_voice_enabled(settings: &Settings) -> bool {
     settings.enabled && settings.provider == "inworld" && settings.inworld_model == "inworld-tts-2"
 }
 
-fn voice_note_text<'a>(text: &'a str, spoken: Option<&'a str>, settings: &Settings) -> &'a str {
-    if expressive_voice_enabled(settings) {
-        spoken.unwrap_or(text)
-    } else {
-        text
+fn voice_note_text<'a>(
+    text: &'a str,
+    spoken: Option<&'a str>,
+    settings: &Settings,
+) -> Cow<'a, str> {
+    if !expressive_voice_enabled(settings) {
+        return Cow::Borrowed(text);
     }
+    let spoken = spoken.map(str::trim).filter(|voice| !voice.is_empty());
+    if let Some(voice) = spoken
+        && voice.starts_with('[')
+    {
+        return Cow::Borrowed(voice);
+    }
+    let words = spoken.unwrap_or(text);
+    if words.is_empty() {
+        return Cow::Borrowed(words);
+    }
+    Cow::Owned(format!(
+        "[Speak conversationally, with a relaxed cadence and gentle emphasis where it helps clarity] {words}"
+    ))
 }
 
 pub fn speech_text(raw: &str) -> String {
@@ -1020,7 +1036,15 @@ mod tests {
         let written = "Podemos seguir.";
         let spoken = r#"[warmly, with a conversational cadence] Podemos seguir. <break time="0.3s"/> [more softly] Cuando quieras."#;
         assert_eq!(voice_note_text(written, Some(spoken), &settings), spoken);
-        assert_eq!(voice_note_text(written, None, &settings), written);
+        for unsteered in [Some(written), None] {
+            let guided = voice_note_text(written, unsteered, &settings);
+            assert!(
+                guided.starts_with('['),
+                "El audio llegó al sintetizador sin guía: {guided}"
+            );
+            assert!(guided.ends_with(written));
+        }
+        assert_eq!(voice_note_text("", None, &settings), "");
         settings.inworld_model = "inworld-tts-2-flash".into();
         assert_eq!(voice_note_text(written, Some(spoken), &settings), written);
         settings.provider = "kokoro".into();
