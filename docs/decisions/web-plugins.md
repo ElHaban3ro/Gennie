@@ -305,3 +305,19 @@ La campaña de TUI del 6–7 de diciembre de 2026 utilizó `gpt-6.2-sol` con esf
 
 
 Actualización posterior de D-031: la activación ya puede completarse desde el chat con las herramientas de Encargos. La limitación de activación en la ficha descrita en la campaña anterior es histórica. El constructor conserva su responsabilidad de verificar y publicar; el bot espera mediante `plugin_build_wait`, vincula el método y configura el ejecutor por la petición aceptada del usuario. La espera no navega ni modifica el trabajo.
+
+## Recorridos autenticados con estado
+
+Las funciones `sequence` con `workflow` ejecutan una receta dinámica sobre pestañas propias del perfil persistente. Comparten el mismo manifiesto, permiso, comprobación previa, promoción por revisión y diario que una secuencia fija. El arranque abre la ruta autorizada y espera una condición de página lista. Las operaciones pueden cambiar de pestaña propia, inspeccionar marcos, seguir un enlace observado del mismo origen, recorrer controles descubiertos, elegir ramas, esperar identidades y acumular resultados por elemento. Un estado de carga distinto de la visibilidad permite acreditar una colección vacía. El cierre o la cancelación liberan las pestañas de la ejecución.
+
+El modo de consulta usa GET/HEAD en los orígenes declarados. `startup=browser` amplía solo la carga autenticada a los POST fetch/xhr de esos orígenes hasta que la vista está lista. Para una consulta POST durante la interacción se admite una regla concreta de origen, ruta y fase. El diario mantiene la incertidumbre si se pierde el transporte tras ampliar la red. Una respuesta del ejecutor puede confirmar un fallo durante pasos de consulta protegidos por el filtro posterior a la carga, y entonces permite corregir la receta sin revisión de escritura. Los controles con escritura explícita comparten la comprobación previa y exigen una poscondición. La receta declara cada operación. Los límites de espera, acciones, reiteración, tamaño y cantidad de pestañas son del ejecutor.
+
+El constructor puede guardar un punto de continuación técnico en SQLite. Tras un cierre se retoma el mismo trabajo con candidato e hilo conservados si no hay mensajes ni efectos inciertos. Antes de confirmar el bloqueo, una sesión técnica independiente y sin herramientas puede proponer un experimento. El constructor debe aportar una observación asociada a esa hipótesis antes de confirmar la detención. Las detenciones tienen estados y avisos de host.
+
+Los encargos delegados desde el chat usan `assignments_prepare` para conservar la asociación exacta y permitir la continuación acotada tras publicar. Las preparaciones periódicas que tienen seguimiento acordado califican los resultados dentro de la conversación de origen. En ausencia de autorización explícita para la guía, la valoración la realiza solamente el bot.
+
+### Ensayo de iCloud Web del 8 de diciembre de 2026
+
+Con base, chat y catálogo vacíos, se envió por el dashboard la petición literal de seguimiento de Recordatorios. El ensayo conservó únicamente el perfil autenticado de Gennie Web y las elecciones de modelo y esfuerzo del usuario. Un mismo trabajo conservó su candidato durante dos turnos, reparó fallos de arranque y de espera, y publicó la revisión 1 con sus tres funciones verificadas. La continuación del chat vinculó la función de recorrido y activó una preparación cada minuto.
+
+La primera ocurrencia del temporizador leyó tres listas, seis recordatorios activos y 145 terminados, sin truncamiento. Gennie guardó una pregunta contextual en el historial de origen sin solicitar valoración remota. La lectura no devolvió vencimiento para los seis activos. El ensayo no creó o editó recordatorios para fabricar cambios. Al cerrar la instancia temporal, el segundo ciclo ya estaba en curso y el diario conservó ese resultado como incierto. La base y los trabajos originales del usuario quedaron fuera del ensayo.
