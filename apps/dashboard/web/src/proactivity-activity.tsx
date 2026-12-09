@@ -1,4 +1,4 @@
-import { Activity, X } from "lucide-react"
+import { Activity, ChevronDown, X } from "lucide-react"
 import { useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom"
 import { Button } from "@/components/ui/button"
@@ -21,6 +21,11 @@ type GuideReview = ActivityEntry & {
   provider: string | null
   model: string | null
   decision_status: string | null
+  delivery: string | null
+  draft_state?: string | null
+  notice?: { state: string; reason: string | null; failure_code: string | null }
+  shared_fields?: string[]
+  input_fields?: string[]
   preview?: Record<string, string>
 }
 type Deadline = ActivityEntry & { count: number }
@@ -64,18 +69,38 @@ const guideStates: Record<string, string> = {
   uncertain: "Consulta sin confirmar",
 }
 const guideReceipts: Record<string, string> = {
-  record: "Registrar la novedad",
-  notify_template: "Avisar en el chat",
-  escalate: "Escalar al Asistente",
-  action_selected: "Ejecutar una acción autorizada",
-  action_scope_proposed: "Proponer una ampliación de alcance",
+  record: "Registró sin avisar",
+  notify_template: "Decidió avisar en el chat",
+  escalate: "Decidió pedir un aviso al Asistente",
+  action_selected: "Eligió una acción autorizada",
+  action_scope_proposed: "Propuso ampliar el alcance",
   budget_exhausted: "Límite diario de consultas alcanzado",
   guide_unavailable: "Guía no disponible",
+  guide_credential_missing: "Falta configurar la credencial del Guía",
+  guide_provider_not_authorized: "Este encargo no autoriza al proveedor actual del Guía",
   authorization_changed: "Cambió el permiso de valoración",
+  evaluation_interrupted: "La valoración se canceló antes de consultar",
   policy_changed: "Cambió el plan de seguimiento",
   destination_unavailable: "Destino no disponible",
   unsupported_choice: "La opción elegida no está disponible",
   no_choice: "Sin decisión",
+  result_unconfirmed: "Valoración sin confirmar",
+  interrupted_after_reservation: "Valoración interrumpida",
+}
+const deliveryStates: Record<string, string> = {
+  pending: "Aviso pendiente",
+  rendering: "El Asistente está preparando el aviso",
+  ready: "Aviso listo para publicar",
+  delivered: "Aviso publicado en el chat",
+  discarded: "Aviso sin entregar",
+  escalation_pending: "Pendiente de pasar al Asistente",
+  escalation_queued: "Pasó al Asistente para redactar",
+  escalation_grouped: "Agrupó la novedad con otras",
+  covered_by_deadline: "Cubierto por el aviso de vencimiento",
+  action_pending: "Acción pendiente",
+  action_succeeded: "Acción confirmada",
+  action_rejected: "Acción rechazada",
+  action_unconfirmed: "Acción sin confirmar",
 }
 const decisionErrors: Record<string, string> = {
   refused: "El proveedor declinó la consulta",
@@ -112,7 +137,7 @@ function guideLabel(entry: GuideReview) {
   const error = decisionErrors[entry.decision_status ?? ""]
   if (error) return error
   const receipt = guideReceipts[entry.receipt ?? ""]
-  if (receipt) return entry.decision_status === "chosen" ? `Decisión · ${receipt}` : receipt
+  if (receipt) return receipt
   return guideStates[entry.state ?? ""] ?? "Novedad registrada"
 }
 
@@ -125,6 +150,7 @@ export function ProactivityActivity({ timezone }: { timezone: string }) {
   const [open, setOpen] = useState(false)
   const [feed, setFeed] = useState<Feed>()
   const [offline, setOffline] = useState(false)
+  const [includeRoutine, setIncludeRoutine] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const dismiss = useRef<HTMLButtonElement>(null)
 
@@ -160,15 +186,19 @@ export function ProactivityActivity({ timezone }: { timezone: string }) {
     setOpen(false)
     setFeed(undefined)
     setOffline(false)
+    setIncludeRoutine(false)
     trigger.current?.focus({ preventScroll: true })
   }
 
-  const entries: Entry[] = feed ? [
+  const allEntries: Entry[] = feed ? [
     ...feed.guide.map(entry => ({ ...entry, kind: "guide" as const })),
     ...feed.reviews.map(entry => ({ ...entry, kind: "review" as const })),
     ...feed.deadlines.map(entry => ({ ...entry, kind: "deadline" as const })),
   ].sort((a, b) => Number(working(b)) - Number(working(a)) || b.at.localeCompare(a.at)) : []
-  const active = entries.some(working)
+  const entries = includeRoutine ? allEntries : allEntries.filter(entry =>
+    entry.kind !== "review" || entry.state !== "succeeded" || entry.assessment || entry.findings > 0
+    || entry.code === "page_recorded")
+  const active = allEntries.some(working)
   const connection = offline ? "Sin conexión" : !feed ? "Cargando" : active ? "En curso" : "Al día"
 
   return <>
@@ -200,10 +230,16 @@ export function ProactivityActivity({ timezone }: { timezone: string }) {
             title="Suma en USD de los importes registrados, incluidas las estimaciones disponibles.">
             <span className="font-medium text-foreground">Total spent</span>{" "}{price(feed.totals.cost_usd ?? 0)}
           </p>}
+          <label className="mt-2 flex w-fit cursor-pointer items-center gap-2 pl-[23px] text-[11px] text-muted-foreground">
+            <input type="checkbox" className="size-3 accent-primary" checked={includeRoutine}
+              onChange={event => setIncludeRoutine(event.currentTarget.checked)} />
+            Mostrar revisiones sin hallazgos
+          </label>
         </header>
         <div className="overflow-y-auto overscroll-contain">
           {entries.length === 0 ? <p className="px-4 py-5 text-sm text-muted-foreground">
-            {offline ? "No se pudo leer la actividad de Encargos." : feed ? "Aún no hay actividad de seguimiento." : "Leyendo actividad de Encargos…"}
+            {offline ? "No se pudo leer la actividad de Encargos." : !feed ? "Leyendo actividad de Encargos…"
+              : allEntries.length ? "Aún no hay decisiones ni hallazgos recientes." : "Aún no hay actividad de seguimiento."}
           </p> : <ol className="divide-y">
             {entries.map(entry => <ActivityRow key={`${entry.kind}-${entry.id}-${entry.at}`} entry={entry} timezone={timezone} />)}
           </ol>}
@@ -218,31 +254,66 @@ function ActivityRow({ entry, timezone }: { entry: Entry; timezone: string }) {
   const label = entry.kind === "guide" ? guideLabel(entry)
     : entry.kind === "deadline" ? (entry.count === 1 ? "Vencimiento detectado" : `${entry.count} vencimientos detectados`)
       : entry.code === "page_recorded" ? "Lectura parcial" : reviewStates[entry.state] ?? "Revisión de fuente"
-  const provider = entry.kind === "guide"
-    ? { openrouter: "OpenRouter", openai: "OpenAI directo" }[entry.provider as "openrouter" | "openai"] : null
-  const assessment = entry.kind === "review" && entry.assessment && assessmentLabel(entry.assessment)
-  return <li className="grid min-w-0 gap-1 px-4 py-3">
-    <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-      <p className={`text-sm font-semibold ${working(entry) ? "text-primary" : ""}`}>{label}</p>
-      <time dateTime={entry.at} title="Hora de la revisión o detección" className="mono-data shrink-0 text-[10px] text-muted-foreground">
+  const assessment = entry.kind === "review" && entry.assessment ? assessmentLabel(entry.assessment) : undefined
+  const source = entry.title === entry.source ? entry.title : `${entry.title} · ${entry.source}`
+  const heading = <span className="grid min-w-0 flex-1 gap-0.5">
+    <span className="flex justify-between gap-2">
+      <span className={`text-sm font-semibold ${working(entry) ? "text-primary" : ""}`}>{assessment ?? label}</span>
+      <time dateTime={entry.at} title="Hora de la revisión o detección" className="mono-data mt-0.5 shrink-0 text-[10px] text-muted-foreground">
         {date(entry.at, timezone)}
       </time>
-    </div>
-    <p className="text-xs wrap-anywhere text-muted-foreground">{entry.title} · {entry.source}</p>
-    {entry.kind === "guide" && <>
-      {entry.criterion && <p className="text-xs wrap-anywhere whitespace-pre-wrap"><span className="font-medium text-muted-foreground">Criterio</span> {entry.criterion}</p>}
-      {provider && <p className="mono-data text-[11px] wrap-anywhere text-muted-foreground">{provider} · {entry.model}</p>}
-      {entry.preview && <dl className="mt-1 space-y-2 border-l border-highlight bg-muted/70 px-2.5 py-2 text-xs">
-        {Object.entries(entry.preview).map(([field, text]) => <div key={field}>
-          <dt className="mono-data font-medium wrap-anywhere text-muted-foreground">{field}</dt>
-          <dd className="mt-0.5 wrap-anywhere whitespace-pre-wrap">{text}</dd>
-        </div>)}
-      </dl>}
-    </>}
+    </span>
+    <span className="truncate text-xs text-muted-foreground" title={source}>{source}</span>
+  </span>
+  if (entry.kind === "guide") {
+    return <li>
+      <details className="group/decision">
+        <summary className="flex cursor-pointer list-none items-center gap-2 px-4 py-2.5 hover:bg-muted/50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring [&::-webkit-details-marker]:hidden">
+          {heading}
+          <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground group-open/decision:rotate-180" />
+        </summary>
+        <DecisionDetails entry={entry} />
+      </details>
+    </li>
+  }
+  return <li className="grid min-w-0 gap-1 px-4 py-2.5">
+    {heading}
     {entry.kind === "review" && <>
       {entry.code && reviewCodes[entry.code] && <p className="text-xs text-muted-foreground">{reviewCodes[entry.code]}</p>}
       {entry.findings > 0 && <p className="text-xs">{entry.findings === 1 ? "1 hallazgo local" : `${entry.findings} hallazgos locales`}</p>}
-      {assessment && <p className="text-xs">{assessment}</p>}
     </>}
   </li>
+}
+
+function DecisionDetails({ entry }: { entry: GuideReview }) {
+  const fields = entry.input_fields ?? entry.shared_fields
+  const provider = entry.provider === "openai" ? "OpenAI directo"
+    : entry.provider === "openrouter" ? "OpenRouter" : entry.provider
+  const delivery = deliveryStates[entry.notice?.state ?? entry.delivery ?? ""]
+  const draftReason = entry.notice?.reason ?? (entry.notice?.failure_code === "render_failed"
+    ? "Falló la redacción. El hallazgo quedó en Actividad." : null)
+  const preview = Object.entries(entry.preview ?? {})
+  const parameters = [
+    { label: "Modelo", value: [provider, entry.model].filter(Boolean).join(" · ") },
+    { label: entry.input_fields ? "Campos de la consulta" : "Campos autorizados", value: fields?.join(", ") },
+    { label: "Estado tras la decisión", value: delivery },
+    { label: "Redacción", value: entry.draft_state === "budget_exhausted" ? "Cupo diario agotado" : null },
+    { label: "Motivo", value: draftReason },
+    ...preview.map(([field, value]) => ({ label: field, value })),
+  ].filter(parameter => parameter.value)
+  return <div className="mx-4 mb-2.5 space-y-2 border-l border-highlight bg-muted/45 px-3 py-2 text-xs">
+    {parameters.length > 0 && <dl className="grid gap-1.5">
+      {parameters.map(({ label, value }) => <div key={label} className="grid grid-cols-[minmax(0,7rem)_minmax(0,1fr)] gap-2">
+        <dt className="wrap-anywhere text-muted-foreground">{label}</dt>
+        <dd className="wrap-anywhere whitespace-pre-wrap">{value}</dd>
+      </div>)}
+    </dl>}
+    {entry.criterion && <details>
+      <summary className="w-fit cursor-pointer text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring">
+        Criterio del encargo
+      </summary>
+      <p className="mt-1 wrap-anywhere whitespace-pre-wrap">{entry.criterion}</p>
+    </details>}
+    {!parameters.length && !entry.criterion && <p className="text-muted-foreground">Sin detalles disponibles.</p>}
+  </div>
 }

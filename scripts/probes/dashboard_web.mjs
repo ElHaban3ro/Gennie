@@ -660,7 +660,8 @@ import json, sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("""INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state)
               VALUES('activity-fixture',-1,'activity-test','preparation',1,0,'paused')""")
-plan = {"source":{"name":"Correo de prueba"}, "conditions":[{"criteria":"Detectar un correo urgente"}]}
+plan = {"source":{"name":"Correo de prueba"}, "share_with_guide":["body","subject"],
+        "conditions":[{"kind":"important_message","criteria":"Detectar un correo urgente"}]}
 version = {"assignment":{"document":{"title":"Revisar correo", "monitoring":plan}}}
 db.execute("INSERT INTO assignment_execution_versions VALUES('activity-fixture',1,?)", (json.dumps(version),))
 db.execute("""INSERT INTO assignment_execution_runs(policy_id,policy_revision,scheduled_at,state)
@@ -680,9 +681,21 @@ db.execute("""INSERT INTO assignment_monitoring_work(event_id,stage,state,contex
 db.commit()
 `);
   await activity.getByText("Consultando a Jev", { exact: true }).waitFor();
-  await activity.getByText("Detectar un correo urgente", { exact: false }).waitFor();
+  const criterion = activity.getByText("Detectar un correo urgente", { exact: true });
+  assert.equal(await criterion.isVisible(), false);
+  const routine = activity.getByRole("checkbox", { name: "Mostrar revisiones sin hallazgos" });
+  assert.equal(await activity.getByText("Revisión completada", { exact: true }).count(), 0);
+  await routine.check();
+  await activity.getByText("Revisión completada", { exact: true }).waitFor();
+  await routine.uncheck();
+  await activity.locator("summary").filter({ hasText: "Consultando a Jev" }).press("Enter");
   await activity.getByText("Mensaje de prueba urgente", { exact: true }).waitFor();
   await activity.getByText("OpenRouter · typesafe/jev-1.14", { exact: true }).waitFor();
+  await activity.getByText("body, subject", { exact: true }).waitFor();
+  assert.equal(await criterion.isVisible(), false);
+  await activity.getByText("Criterio del encargo", { exact: true }).click();
+  await criterion.waitFor();
+  await activity.getByText("Criterio del encargo", { exact: true }).click();
   assert.equal(await chatPanel.getByText("Consultando a Jev", { exact: true }).count(), 0);
   await page.setViewportSize({ width: 320, height: 540 });
   const floating = await activity.boundingBox();
@@ -695,11 +708,18 @@ import sqlite3, sys
 db = sqlite3.connect(sys.argv[1])
 db.execute("""UPDATE assignment_monitoring_work
               SET state='done',receipt='notify_template',context=NULL,decision_activity=json_set(decision_activity,'$.status','chosen',
-                  '$.usage',json('{"input_tokens":100,"output_tokens":0,"cost_estimated":0.0000042}'))
+                  '$.usage',json('{"input_tokens":100,"output_tokens":0,"cost_estimated":0.0000042}'),'$.input_fields',json('["body"]'))
               WHERE event_id IN (SELECT id FROM assignment_monitoring_events WHERE policy_id='activity-fixture')""")
+db.execute("""INSERT INTO assignment_monitoring_notices(event_key,run_id,document,state)
+              SELECT 'assignment-local:semantic:' || id,run_id,'{}','discarded'
+              FROM assignment_monitoring_events WHERE policy_id='activity-fixture'""")
 db.commit()
 `);
-  await activity.getByText("Decisión · Avisar con plantilla", { exact: true }).waitFor();
+  await activity.getByText("Decidió avisar en el chat", { exact: true }).waitFor();
+  await activity.getByText("Campos de la consulta", { exact: true }).waitFor();
+  await activity.getByText("Aviso sin entregar", { exact: true }).waitFor();
+  assert.equal(await activity.getByText("body, subject", { exact: true }).count(), 0);
+  assert.equal(await criterion.isVisible(), false);
   await activityHeader.getByText("Total spent $0.0000042", { exact: true }).waitFor();
   assert.equal(await activity.getByText(/tokens|parcial/i).count(), 0);
   const { totals } = (await command({ action: "proactivity_activity" })).result.data;
@@ -708,7 +728,22 @@ db.commit()
     cost_usd: 0.0000042, missing_cost: 2, estimated_calls: 1,
   });
   assert.equal(await activity.getByText("Mensaje de prueba urgente", { exact: true }).count(), 0);
-  assert.equal(await chatPanel.getByText("Decisión · Avisar con plantilla", { exact: true }).count(), 0);
+  assert.equal(await chatPanel.getByText("Decidió avisar en el chat", { exact: true }).count(), 0);
+  sqlite(`
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+event, = db.execute("SELECT id FROM assignment_monitoring_events WHERE policy_id='activity-fixture'").fetchone()
+db.execute("DELETE FROM assignment_monitoring_notices WHERE event_key=?", (f"assignment-local:semantic:{event}",))
+db.execute("UPDATE assignment_monitoring_work SET receipt='escalate' WHERE event_id=?", (event,))
+db.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,receipt) VALUES(?,'delivery','done','escalation_queued')", (event,))
+db.execute("""INSERT INTO llm_execution_notices(event_key,bot_id,document,state,notice_action,notice_reason)
+              VALUES(?,'gennie','{}','delivered','notify','Se preparó un aviso breve con el plazo confirmado.')""",
+           (f"assignment-escalation:{event}",))
+db.commit()
+`);
+  await activity.getByText("Decidió pedir un aviso al Asistente", { exact: true }).waitFor();
+  await activity.getByText("Aviso publicado en el chat", { exact: true }).waitFor();
+  await activity.getByText("Se preparó un aviso breve con el plazo confirmado.", { exact: true }).waitFor();
   await activity.getByRole("button", { name: "Cerrar proactividad" }).press("Escape");
   await activity.waitFor({ state: "hidden" });
   assert.ok(await activityButton.evaluate(button => button === document.activeElement));
