@@ -48,6 +48,62 @@ fn properties(extra: Value) -> Value {
 fn object_schema(properties: Value, required: &[&str]) -> Value {
     json!({"type":"object", "properties":properties, "required":required, "additionalProperties":false})
 }
+fn workflow_schema() -> Value {
+    let operand = json!({"anyOf":[
+        string(1000),
+        object_schema(json!({"input":string(64)}), &["input"]),
+        object_schema(json!({"item":{"type":"boolean","enum":[true]}}), &["item"])
+    ]});
+    let locator = json!({"anyOf":[string(1000),object_schema(json!({
+        "css":string(1000),"role":string(100),"name":operand.clone(),
+        "frame":string(1000),"index":integer(0,199),"within":string(1000)
+    }), &[]),object_schema(json!({"item":{"type":"boolean","enum":[true]}}), &["item"])]});
+    let condition = object_schema(
+        json!({
+            "selector": locator.clone(),
+            "state": enumeration(&["visible","hidden","attached","detached"]),
+            "text": operand.clone()
+        }),
+        &["selector"],
+    );
+    let nested = json!({"type":"array","minItems":1,"maxItems":100,
+        "items":{"type":"object","properties":{},"additionalProperties":true}});
+    let step = object_schema(
+        json!({
+            "action":enumeration(&["wait","read","click","scroll","hover","select","fill","press","check","navigate","open_tab","follow","use_tab","when","for_each","repeat"]),
+            "selector":locator.clone(),"condition":condition.clone(),"ready":condition.clone(),
+            "name":string(64),"fields":{"type":"object","properties":{},"additionalProperties":string(1000)},
+            "attribute":enumeration(&["aria-label","title","alt"]),"dialog":enumeration(&["accept","dismiss"]),
+            "amount":{"type":"number","minimum":-5000,"maximum":5000},
+            "label":operand.clone(),"value":operand,"key":string(1000),"checked":{"type":"boolean"},
+            "path":string(1000),"tab":string(64),"limit":integer(1,200),"timeout_ms":integer(100,120000),
+            "steps":nested.clone(),"otherwise":nested
+        }),
+        &["action"],
+    );
+    let request = object_schema(
+        json!({
+            "origin":string(500),"path":string(1000),"phase":enumeration(&["startup","interaction"])
+        }),
+        &["origin", "path", "phase"],
+    );
+    let mut schema = object_schema(
+        json!({
+            "ready":condition.clone(),"confirm":condition,"login":locator,
+            "startup":enumeration(&["strict","browser"]),
+            "origins":{"type":"array","maxItems":16,"items":string(500)},
+            "requests":{"type":"array","maxItems":40,"items":request},
+            "timeout_ms":integer(100,120000),
+            "steps":{"type":"array","minItems":1,"maxItems":100,"items":step}
+        }),
+        &["ready", "steps"],
+    );
+    schema["description"] = json!(
+        "Recorrido dinámico para sequence con result_type=object. Sustituye steps fijos. ready={selector,state?,text?} espera en la pestaña autenticada que recorre el sitio. startup=browser permite cargas POST fetch/xhr de la app en los orígenes exactos declarados hasta que ready se cumple. requests declara POST fetch/xhr concretos de consulta por origen, ruta y fase. En read_only usa controles de vista. for_each recorre elementos observados; selector:{item:true} reutiliza el selector del inventario acotado al elemento actual y text:{item:true} permite verificar la vista seleccionada. Cada read devuelve un array bajo name o {item,data} dentro de for_each."
+    );
+    schema
+}
+
 pub(crate) fn plugin_schema() -> Value {
     let dictionary =
         |items: Value| json!({"type":"object","properties":{},"additionalProperties":items});
@@ -78,6 +134,7 @@ pub(crate) fn plugin_schema() -> Value {
             "query":dictionary(string(2000)), "code":string(48000),
             "calls":{"type":"array","minItems":1,"maxItems":20,"description":"Solo read_flow: funciones hermanas de lectura del mismo manifiesto, sin recursión. Cada llamada tiene name único, function y arguments. Un argumento puede ser literal escalar o {from: JSON Pointer, optional?:boolean}; fuentes /input/param, /steps/nombre/data y, dentro de foreach, /item/... . foreach={from:puntero a un array de una llamada anterior,max_items:1..100} procesa en orden hasta ese máximo; conserva item y data de cada resultado. Máximo 200 llamadas totales y 1 MiB de estado; un fallo de cualquier lectura impide declarar éxito conjunto.","items":object_schema(json!({"name":string(64),"function":string(64),"arguments":dictionary(flow_argument),"foreach":object_schema(json!({"from":string(500),"max_items":integer(1,100)}), &["from","max_items"])}), &["name","function","arguments"])},
             "output":{"description":"Solo read_flow: mapa de nombres a referencias {from:/steps/nombre/... , optional?:boolean}. Proyecta únicamente datos o metadatos derivados de las lecturas, sin texto inventado. Llamada simple: /steps/nombre/data; foreach: /steps/nombre/data es un array de {item,data}, con input_count, processed_count y limited en /steps/nombre. El límite elegido de foreach no acredita haber agotado la fuente. Resultado object, máximo 100.000 bytes; path debe ser /.","type":"object","properties":{},"additionalProperties":flow_reference},
+            "workflow":workflow_schema(),
             "steps":{"type":"array","minItems":1,"maxItems":100,"description":"Secuencia controlada: navigate primero. fill y expect_text usan el nombre de un parámetro string requerido. expect_text exige un único elemento cuyo texto coincida exactamente; úsalo para comprobar el destinatario antes de escribir. selector y las condiciones admiten CSS o {role,name?,within?,index?,disabled?,pressed?}: nombre accesible exacto, within CSS acota el contenedor e index empieza en cero. pressed se limita a button. wait_visible espera que selector sea visible sin pulsarlo; expect_text y postcondition conservan selectores CSS. click admite if_visible para pulsar solo si una condición es visible, o unless_visible opcional: omite el clic si ese elemento ya es visible, sin confirmar efectos. scroll admite selector opcional para dirigir el desplazamiento al contenedor. selector final y result_type array/string extraen texto de la misma vista antes de cerrarla; ready_selector espera su carga. En read_only=true y result_type=object, read recoge datos de esa vista con name único, selector, result_type string/array, ready_selector/fields/text_attribute opcionales; devuelve data.reads[name]={data,truncated}. Permite reunir varias vistas en una sola función, sin código arbitrario. No se combina con selector final. completed solo cuenta pasos; postcondition comprueba el efecto.","items":{"anyOf":[object_schema(json!({"action":enumeration(&["navigate","click","fill","press","scroll","move","expect_text","wait_visible"]),"selector":locator.clone(),"unless_visible":locator.clone(),"if_visible":locator.clone(),"argument":string(64),"key":string(40),"amount":{"type":"number","minimum":-5000,"maximum":5000},"x":integer(0,10000),"y":integer(0,10000)}), &["action"]),object_schema(json!({"action":enumeration(&["read"]),"name":string(64),"selector":locator.clone(),"ready_selector":locator.clone(),"result_type":enumeration(&["array","string"]),"fields":dictionary(string(1000)),"text_attribute":enumeration(&["aria-label","title","alt"])}), &["action","name","selector","result_type"])]}},
             "postcondition":object_schema(json!({
                 "selector":string(1000),
@@ -660,4 +717,34 @@ fn validate_at(schema: &Value, value: &Value, path: &str) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod workflow_schema_tests {
+    use super::*;
+
+    #[test]
+    fn workflow_recipe_passes_admission_with_nested_navigation_and_conditions() {
+        let document = json!({
+            "id":"fixture","name":"Consulta","origin":"https://example.com",
+            "functions":[{
+                "name":"all_rows","description":"Consulta colecciones","parameters":{},"path":"/workspace",
+                "transport":"sequence","result_type":"object","read_only":true,
+                "workflow":{
+                    "startup":"browser","origins":["https://cdn.example.com"],
+                    "requests":[{"origin":"https://example.com","path":"/lookup","phase":"interaction"}],
+                    "ready":{"state":"attached","selector":{"css":"nav","frame":"iframe#content"}},
+                    "steps":[{"action":"for_each","selector":"nav button","limit":20,"steps":[
+                        {"action":"click","selector":{"role":"button","name":{"item":true}}},
+                        {"action":"wait","condition":{"selector":"main h2","text":{"item":true}}},
+                        {"action":"read","name":"rows","selector":"main li"}
+                    ]}]
+                }
+            }]
+        });
+        validate(&plugin_schema(), &document).unwrap();
+        let mut invalid = document;
+        invalid["functions"][0]["workflow"]["ready"] = json!("body");
+        assert!(validate(&plugin_schema(), &invalid).is_err());
+    }
 }

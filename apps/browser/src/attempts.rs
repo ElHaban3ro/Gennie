@@ -172,7 +172,7 @@ impl Store {
         id: i64,
         reason: &str,
         diagnostic: Option<&Value>,
-        not_started: bool,
+        failure_confirmed_without_new_effect: bool,
     ) -> Result<Value> {
         let code = diagnostic.and_then(|v| v["code"].as_str()).filter(|v| {
             matches!(
@@ -202,7 +202,7 @@ impl Store {
         }
         self.0.with_connection(|c|{
             let tx=c.transaction()?;
-            let changed=tx.execute("UPDATE browser_web_attempts SET state=CASE WHEN observation_only=1 THEN 'completed' ELSE ?2 END,reason=?3,failure_code=?4,failure_phase=?5,failure_code_extended=?6,failure_phase_extended=?7,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND state='running'",params![id,if reason=="reported_success" || not_started {"completed"}else{"uncertain"},reason,code,phase,extended_code,extended_phase])?;
+            let changed=tx.execute("UPDATE browser_web_attempts SET state=CASE WHEN observation_only=1 THEN 'completed' ELSE ?2 END,reason=?3,failure_code=?4,failure_phase=?5,failure_code_extended=?6,failure_phase_extended=?7,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND state='running'",params![id,if reason=="reported_success" || failure_confirmed_without_new_effect {"completed"}else{"uncertain"},reason,code,phase,extended_code,extended_phase])?;
             if changed!=1 {return Err("El intento web ya no está en curso".into());}
             let attempt=tx.query_row(&format!("SELECT {COLUMNS} FROM browser_web_attempts WHERE id=?1"),[id],attempt_row!())?;
             tx.commit()?;Ok(attempt)

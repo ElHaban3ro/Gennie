@@ -1,4 +1,5 @@
 // Recetas y bloques ejecutables reutilizables de plugins.
+import {validateWorkflow, executeWorkflow, guardedWorkflowSteps} from './workflow.mjs';
 import {validateReadFlow, executeReadFlow, readDefinitionSignature} from './read-flow.mjs';
 import * as pluginFs from 'node:fs/promises';
 import pluginPath from 'node:path';
@@ -145,10 +146,12 @@ export function validateWebPlugin(manifest) {
   if (!Array.isArray(manifest.functions) || !manifest.functions.length) pluginFail('invalid_plugin');
   const names = new Set();
   for (const fn of manifest.functions) {
-    pluginKeys(fn, ['name', 'description', 'parameters', 'transport', 'path', 'query', 'result_type', 'result_pointer', 'fields', 'selector', 'ready_selector', 'login_selector', 'code', 'steps', 'postcondition', 'text_attribute', 'resource_origins', 'read_only', 'calls', 'output'], ['name', 'description', 'parameters', 'transport', 'path', 'result_type']);
+    pluginKeys(fn, ['name', 'description', 'parameters', 'transport', 'path', 'query', 'result_type', 'result_pointer', 'fields', 'selector', 'ready_selector', 'login_selector', 'code', 'steps', 'postcondition', 'text_attribute', 'resource_origins', 'read_only', 'calls', 'output', 'workflow'], ['name', 'description', 'parameters', 'transport', 'path', 'result_type']);
     if (fn.transport !== 'read_flow' && (fn.calls !== undefined || fn.output !== undefined)) pluginFail('invalid_plugin');
     if (fn.read_only !== undefined && (typeof fn.read_only !== 'boolean' || fn.transport !== 'sequence')) pluginFail('invalid_plugin');
-    if (fn.read_only === true && (fn.postcondition !== undefined || !Array.isArray(fn.steps) || fn.steps.some(step=>!['navigate','click','scroll','move','wait_visible','expect_text','read'].includes(step.action)) || !(fn.selector !== undefined ? ['array','string'].includes(fn.result_type) && !fn.steps.some(step=>step.action==='read') : fn.result_type==='object' && fn.steps.some(step=>step.action==='read')))) pluginFail('invalid_plugin');
+    if (fn.workflow !== undefined && (fn.transport !== 'sequence' || fn.steps !== undefined || fn.result_type !== 'object'
+      || ['selector','fields','ready_selector','postcondition','text_attribute','resource_origins','login_selector','code','query','result_pointer'].some(key => fn[key] !== undefined))) pluginFail('invalid_plugin');
+    if (fn.workflow === undefined && fn.read_only === true && (fn.postcondition !== undefined || !Array.isArray(fn.steps) || fn.steps.some(step=>!['navigate','click','scroll','move','wait_visible','expect_text','read'].includes(step.action)) || !(fn.selector !== undefined ? ['array','string'].includes(fn.result_type) && !fn.steps.some(step=>step.action==='read') : fn.result_type==='object' && fn.steps.some(step=>step.action==='read')))) pluginFail('invalid_plugin');
     if (fn.resource_origins !== undefined) {
       if (!Array.isArray(fn.resource_origins) || fn.resource_origins.length > 8 || new Set(fn.resource_origins).size !== fn.resource_origins.length || !(fn.transport === 'page' || (fn.transport === 'sequence' && observationOnly(fn)))) pluginFail('invalid_plugin');
       for (const origin of fn.resource_origins) { pluginText(origin,500);if (pluginURL(origin).origin !== origin || (manifest.origin.startsWith('https:') && !origin.startsWith('https:'))) pluginFail('invalid_plugin'); }
@@ -193,6 +196,8 @@ export function validateWebPlugin(manifest) {
         catch (error) { if (error.code === 'invalid_program_body') throw error; }
       }
       try { new (Object.getPrototypeOf(async function(){}).constructor)('context', 'page', 'args', 'origin', 'runtime', fn.code); } catch { pluginFail('invalid_plugin'); }
+    } else if (fn.transport === 'sequence' && fn.workflow !== undefined) {
+      validateWorkflow(manifest, fn);
     } else if (fn.transport === 'sequence') {
       if (['code','query','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
       if (fn.selector !== undefined) {
@@ -239,7 +244,7 @@ export function validateWebPlugin(manifest) {
     } else pluginFail('invalid_plugin');
     validateExtractionFields(fn);
   }
-  for (const fn of manifest.functions) if (fn.transport==='read_flow') validateReadFlow(manifest,fn,observationOnly);
+  for (const fn of manifest.functions) if (fn.transport==='read_flow') validateReadFlow(manifest,fn,canComposeRead);
   if (Buffer.byteLength(JSON.stringify(manifest)) > PLUGIN_LIMIT / 2) pluginFail('invalid_plugin');
   return manifest;
 }
@@ -713,10 +718,27 @@ async function executeProgram(context, manifest, fn, args, signal) {
   return result;
 }
 
-function observationOnly(fn) {
-  return ['http','page','observe','read_flow','gmail_inbox','gmail_print','gmail_importance','linkedin_conversations','linkedin_notifications'].includes(fn.transport) ||
+function observationOnly(fn, manifest) {
+  if (fn.transport === 'read_flow') {
+    return fn.calls.every(call => observationOnly(manifest.functions.find(child => child.name === call.function), manifest));
+  }
+  if (fn.workflow !== undefined) return fn.read_only === true && fn.workflow.startup !== 'browser' && !fn.workflow.requests?.length;
+  return ['http','page','observe','gmail_inbox','gmail_print','gmail_importance','linkedin_conversations','linkedin_notifications'].includes(fn.transport) ||
     (fn.transport === 'sequence' && !fn.postcondition && Array.isArray(fn.steps) && fn.steps[0]?.action === 'navigate' &&
       (fn.read_only === true || (fn.selector !== undefined && ['array','string'].includes(fn.result_type) && fn.steps.slice(1).every(step=>['wait_visible','expect_text'].includes(step.action)))));
+}
+
+function canComposeRead(fn) {
+  return fn.workflow ? fn.read_only === true : observationOnly(fn);
+}
+function guardedReadSteps(fn, manifest) {
+  if (fn.transport === 'read_flow') {
+    return fn.calls.every(call => {
+      const child = manifest.functions.find(candidate => candidate.name === call.function);
+      return observationOnly(child, manifest) || guardedWorkflowSteps(child);
+    });
+  }
+  return guardedWorkflowSteps(fn);
 }
 
 async function guardReadRequests(page, manifest, fn) {
@@ -791,7 +813,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
   async function execute(manifest, fn, args, evidence, signal, interaction) {
     if (fn.transport==='read_flow') return executeReadFlow(fn,args,async (name,values)=>{
       const child=manifest.functions.find(item=>item.name===name);
-      if (!child || child.transport==='read_flow' || !observationOnly(child) || pluginArguments(child,values)) return {status:'execution_failed',diagnostic:{code:'program_error'}};
+      if (!child || child.transport==='read_flow' || !canComposeRead(child) || pluginArguments(child,values)) return {status:'execution_failed',diagnostic:{code:'program_error'}};
       if (child.transport==='gmail_inbox' && values.consulta!==undefined && (!values.consulta.trim() || values.consulta.length>1000)) return {status:'invalid_arguments'};
       if ((child.transport==='gmail_print' && !/^[a-f0-9]{1,128}$/i.test(values.id)) || (child.transport==='gmail_importance' && !/^[a-f0-9]{1,16}$/i.test(values.id))) return {status:'invalid_arguments'};
       const result=await execute(manifest,child,values,undefined,signal,interaction);
@@ -806,6 +828,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     if (signal?.aborted) return {status:'cancelled',executed:false};
     context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;}});
     if (['linkedin_notifications','linkedin_conversations'].includes(fn.transport)) return linkedinRead(context,manifest,fn,args,signal);
+    if (fn.workflow !== undefined) return executeWorkflow(context,target,manifest,fn,args,signal,interaction);
     if (fn.transport === 'sequence') {
       const observation=observationOnly(fn);
       const state={action_started:false,guard_clicks:fn.selector!==undefined || fn.read_only===true,skipped_steps:[]};
@@ -1059,7 +1082,8 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if ((['program','sequence'].includes(fn.transport) || (fn.transport==='read_flow' && fn.calls.some(call=>record.manifest.functions.find(child=>child.name===call.function)?.transport==='sequence'))) && request.program_allowed !== true) return { status: 'permission_required', message: 'La automatización requiere activar lectura y escritura de archivos, comandos y control de aplicaciones.' };
       if (request.expected_revision !== record.revision) return { status: 'revision_conflict' };
       if ((request.checked_transport !== undefined && request.checked_transport !== fn.transport) ||
-          (request.checked_observation_only !== undefined && request.checked_observation_only !== observationOnly(fn))) return { status:'revision_conflict',executed:false,diagnostic:{code:'revision_conflict',phase:'prepare'} };
+          (request.checked_observation_only !== undefined && request.checked_observation_only !== observationOnly(fn, record.manifest)) ||
+          (request.checked_guarded_workflow_steps !== undefined && request.checked_guarded_workflow_steps !== guardedReadSteps(fn, record.manifest))) return { status:'revision_conflict',executed:false,diagnostic:{code:'revision_conflict',phase:'prepare'} };
       const args = request.arguments === undefined ? {} : request.arguments;
       const invalid = pluginArguments(fn, args);
       if (invalid) return { ...invalid, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision };
@@ -1073,7 +1097,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return request.action==='gmail_evidence' ? gmailEvidence(context,args.id) : gmailReview(context,request.gmail_evidence);
       }
       if (request.action !== 'verify' && !(request.action === 'preflight' && request.operation === 'verify') && record.verified[fn.name]?.revision !== record.revision) return { status: 'verification_required', executed: false };
-      if (['prepare','preflight'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn) };
+      if (['prepare','preflight'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
       let result;
       const interaction={started:false};
       try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction); }
@@ -1094,7 +1118,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       }
       if (request.action === 'verify') {
         delete record.verified[fn.name];
-        if (result.status === 'ok') record.verified[fn.name] = { verified_at: new Date().toISOString(), revision: record.revision };
+        if (result.status === 'ok' && !(fn.workflow && result.truncated)) record.verified[fn.name] = { verified_at: new Date().toISOString(), revision: record.revision };
         await store(record);
       }
       return { ...result, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision };

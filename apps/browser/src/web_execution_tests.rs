@@ -741,6 +741,31 @@ fn request() -> Value {
     json!({"method":"plugin_run","action":"verify","plugin_id":"fixture","function_name":"send","expected_revision":1,"arguments":{"secret":"PRIVATE_ARGUMENT"}})
 }
 #[test]
+fn guarded_workflow_timeout_after_input_remains_repairable_only_with_a_receipt() {
+    for (guarded, expected_review) in [(true, false), (false, true)] {
+        let (controller, db, dir) = fixture();
+        let log = dir.0.join("calls");
+        let script = SCRIPT.replace(
+            r#""revision":1}"#,
+            &format!(r#""revision":1,"transport":"sequence","guarded_workflow_steps":{guarded}}}"#),
+        ).replace(
+            r#"{"status":"result_uncertain","message":"PRIVATE_FAILURE"}"#,
+            r#"{"status":"timeout","guarded_steps_failure":true,"diagnostic":{"phase":"action","code":"timeout"}}"#,
+        );
+        *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(&script, &log));
+        let result = controller.automate(request()).unwrap();
+        assert_eq!(result["executed"], true);
+        assert_eq!(result["review_required"], expected_review);
+        assert_eq!(
+            controller.web_attempts("fixture", None).unwrap()["total"],
+            i64::from(expected_review)
+        );
+        controller.stop().unwrap();
+        db.close().unwrap();
+    }
+}
+
+#[test]
 fn controlled_failure_before_first_interaction_does_not_require_review() {
     let (controller, db, dir) = fixture();
     let log = dir.0.join("calls");

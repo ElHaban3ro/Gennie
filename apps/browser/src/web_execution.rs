@@ -236,6 +236,10 @@ impl Controller {
         if prepared["observation_only"].is_boolean() {
             execution_request["checked_observation_only"] = prepared["observation_only"].clone();
         }
+        if prepared["guarded_workflow_steps"].is_boolean() {
+            execution_request["checked_guarded_workflow_steps"] =
+                prepared["guarded_workflow_steps"].clone();
+        }
         if prepared["gmail_evidence"].is_object() {
             execution_request["gmail_evidence"] = prepared["gmail_evidence"].clone();
         }
@@ -260,16 +264,32 @@ impl Controller {
                     && prepared["transport"] != "program")
                     || (prepared["transport"] == "sequence" && v["input_started"] == false)
             });
+        // Una respuesta confirmada tras la carga autenticada puede acreditar un fallo
+        // dentro de los pasos protegidos. Una pérdida de transporte sigue siendo incierta.
+        let guarded_failure = !context.is_cancelled()
+            && matches!(
+                prepared["transport"].as_str(),
+                Some("sequence" | "read_flow")
+            )
+            && prepared["guarded_workflow_steps"] == true
+            && result.as_ref().is_ok_and(|value| {
+                value["guarded_steps_failure"] == true
+                    && matches!(
+                        value["diagnostic"]["phase"].as_str(),
+                        Some("action" | "read")
+                    )
+            });
         let saved = store.finish_with_outcome(
             reserved["id"].as_i64().unwrap(),
             reason,
             diagnostic,
-            not_started,
+            not_started || guarded_failure,
         );
         self.execution_changed();
         let observation = is_controlled_read_preflight(&prepared);
         let mut uncertain =
-            (reason != "reported_success" && !observation && !not_started) || saved.is_err();
+            (reason != "reported_success" && !observation && !not_started && !guarded_failure)
+                || saved.is_err();
         let mut value=result.unwrap_or_else(|_| if observation { json!({"status":"observation_failed","message":"No se pudo leer la página abierta; el resultado no está disponible."}) } else { json!({"status":"result_uncertain","message":"El navegador dejó de confirmar la operación; comprueba su efecto antes de repetirla."}) });
         let mut attempt = saved.unwrap_or(reserved);
         if uncertain

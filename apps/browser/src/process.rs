@@ -22,6 +22,9 @@ fn worker_source() -> String {
         &include_str!("plugins.mjs").replace(
             "import {validateReadFlow, executeReadFlow, readDefinitionSignature} from './read-flow.mjs';",
             include_str!("read-flow.mjs"),
+        ).replace(
+            "import {validateWorkflow, executeWorkflow, guardedWorkflowSteps} from './workflow.mjs';",
+            include_str!("workflow.mjs"),
         ),
     )
 }
