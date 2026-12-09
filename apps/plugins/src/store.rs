@@ -275,6 +275,24 @@ impl Store {
     pub fn account(&self, id: i64, seconds: u64, thread: Option<&str>) -> Result<()> {
         self.0.with_connection(|c| { c.execute("UPDATE plugin_build_jobs SET spent_seconds=spent_seconds+?2,thread_id=coalesce(?3,thread_id) WHERE id=?1",params![id,i64::try_from(seconds)?,thread])?; Ok(()) })
     }
+    pub fn checkpoint(&self, id: i64) -> Result<Option<String>> {
+        self.0.with_connection(|c| {
+            Ok(c.query_row(
+                "SELECT checkpoint FROM plugin_build_jobs WHERE id=?1",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+    pub fn save_checkpoint(&self, id: i64, message: &str) -> Result<()> {
+        self.0.with_connection(|c| {
+            c.execute(
+                "UPDATE plugin_build_jobs SET checkpoint=?2 WHERE id=?1 AND state='running'",
+                params![id, message],
+            )?;
+            Ok(())
+        })
+    }
     pub fn schedule_provider_retry(&self, id: i64) -> Result<bool> {
         self.schedule_retry(id, "Se interrumpió la conexión con Codex. Conservaré el trabajo y volveré a intentarlo en unos cinco minutos; si cierras Gennie, continuaré al abrirlo.")
     }
@@ -303,6 +321,14 @@ impl Store {
             let tx = c.transaction()?;
             tx.execute("UPDATE plugin_builder_messages SET state='uncertain',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='sending'",[])?;
             tx.execute("UPDATE plugin_build_jobs SET state='interrupted',retry_at=NULL,summary='La recepción de una instrucción quedó sin confirmar. Revisa el trabajo antes de continuar.' WHERE state IN ('running','queued') AND EXISTS(SELECT 1 FROM plugin_builder_messages m WHERE m.job_id=plugin_build_jobs.id AND m.state='uncertain')",[])?;
+            let browser_migrated: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='browser_web_attempts')", [], |row| row.get(0))?;
+            let recovered = if browser_migrated {
+                let mut query = tx.prepare("UPDATE plugin_build_jobs AS j SET state='queued', retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='running' AND checkpoint IS NOT NULL AND NOT EXISTS(SELECT 1 FROM plugin_builder_messages m WHERE m.job_id=j.id AND m.state='uncertain') AND NOT EXISTS(SELECT 1 FROM browser_web_attempts a WHERE a.plugin_id=j.plugin_id AND a.state IN ('running','uncertain')) RETURNING id")?;
+                query.query_map([], |row| row.get::<_,i64>(0))?.collect::<std::result::Result<Vec<_>,_>>()?
+            } else { Vec::new() };
+            for id in recovered {
+                tx.execute("INSERT INTO plugin_build_events(job_id,message,source_state,kind) VALUES(?1,'Retomaré la construcción desde el último punto guardado.','queued','retry')", [id])?;
+            }
             tx.execute("UPDATE plugin_build_jobs SET state='queued',retry_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state IN ('running','queued') AND retry_at IS NOT NULL", [])?;
             tx.commit()?;
             Ok(())
@@ -821,6 +847,28 @@ mod tests {
         reopened.0.close().unwrap();
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn interrupted_build_recovers_its_checkpoint_and_previous_thread() {
+        let store = fixture();
+        let browser = gennie_browser::BrowserModule::default();
+        use gennie_core::AppModule;
+        store.0.migrate("browser", browser.migrations()).unwrap();
+        let job = store.create(&request("checkpoint"), 9, 0).unwrap();
+        assert_eq!(store.claim().unwrap().unwrap().id, job.id);
+        store.account(job.id, 0, Some("thread-checkpoint")).unwrap();
+        store
+            .save_checkpoint(job.id, "Comprobar una segunda vista")
+            .unwrap();
+        store.recover().unwrap();
+        let resumed = store.claim().unwrap().unwrap();
+        assert_eq!(resumed.id, job.id);
+        assert_eq!(resumed.thread_id.as_deref(), Some("thread-checkpoint"));
+        assert_eq!(
+            store.checkpoint(job.id).unwrap().as_deref(),
+            Some("Comprobar una segunda vista")
+        );
     }
 
     #[test]

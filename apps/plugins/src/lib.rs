@@ -68,6 +68,10 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 11,
         sql: include_str!("../migrations/0011_chat_completion.sql"),
     },
+    Migration {
+        version: 12,
+        sql: include_str!("../migrations/0012_build_checkpoint.sql"),
+    },
 ];
 pub use store::{BuildEvent, Job};
 pub use tools::{contextual_tools, tools};
@@ -717,9 +721,12 @@ impl Controller {
             return Err("La recepción de una instrucción anterior es incierta; no se puede reanudar automáticamente".into());
         }
         let job = self.0.store.get(id)?;
-        if !matches!(job.state.as_str(), "waiting_user" | "interrupted") {
+        if !matches!(
+            job.state.as_str(),
+            "waiting_user" | "interrupted" | "blocked"
+        ) {
             return Err(
-                "Solo se puede continuar un trabajo esperando acceso o interrumpido".into(),
+                "Solo se puede continuar un trabajo en espera, interrumpido o bloqueado".into(),
             );
         }
         // Una publicación parcial idéntica al candidato puede ser la nueva base.

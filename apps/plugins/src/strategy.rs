@@ -57,6 +57,7 @@ struct Proposal {
     blocker: Blocker,
     turn: u64,
     sequence: u64,
+    independent_experiment: Option<String>,
 }
 struct Focus {
     capability: String,
@@ -220,6 +221,12 @@ impl BuildStrategy {
         })
     }
 
+    pub fn require_review_experiment(&mut self, instruction: &str) {
+        if let Some(proposal) = self.proposal.as_mut() {
+            proposal.independent_experiment = Some(instruction.to_owned());
+        }
+    }
+
     pub fn assess(&mut self, value: &Value, turn_budget_exhausted: bool) -> BlockDecision {
         if turn_budget_exhausted {
             return BlockDecision::Continue(
@@ -371,6 +378,19 @@ impl BuildStrategy {
                     && inspection_tool(&o.tool)
             });
             if self.turn > p.turn && (!needs_ui || fresh) {
+                if p.independent_experiment.is_some()
+                    && !relevant.iter().any(|observation| {
+                        observation.sequence > p.sequence
+                            && observation.hypothesis == "revision_independiente"
+                            && observation.delivered
+                            && observation.novel
+                            && inspection_tool(&observation.tool)
+                    })
+                {
+                    return BlockDecision::Continue(
+                        "Queda un experimento concreto en stop_review.independent_review. Usa plugin_build_investigate con hypothesis=revision_independiente, pruébalo y adjunta la observación nueva.",
+                    );
+                }
                 return BlockDecision::Stop;
             }
             if self.turn > p.turn && !fresh {
@@ -383,6 +403,7 @@ impl BuildStrategy {
                 blocker,
                 turn: self.turn,
                 sequence: self.sequence,
+                independent_experiment: None,
             });
         }
         BlockDecision::Review
@@ -410,6 +431,12 @@ pub(crate) fn report_definition() -> Value {
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 600
+                },
+                "checkpoint": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1200,
+                    "description": "Estado técnico resumido, prueba anterior y próximo experimento. Úsalo con progress después de un hallazgo; no incluyas datos de la cuenta."
                 },
                 "recommended_route": {
                     "type": "string",

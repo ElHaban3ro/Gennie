@@ -289,6 +289,12 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
         return Ok(());
     }
     let settings = controller.permitted()?;
+    if controller.0.store.checkpoint(job.id)?.is_none() {
+        controller.0.store.save_checkpoint(
+            job.id,
+            "Iniciar la exploración y guardar el candidato antes de verificar.",
+        )?;
+    }
     controller
         .0
         .browser
@@ -365,6 +371,7 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
     let mut idle_turns = IdleTurns::default();
     let mut busy_reported = false;
     let mut publication_feedback = Value::Null;
+    let mut review_cache = std::collections::HashMap::new();
     loop {
         let current = controller.0.store.get(job.id)?;
         if current.state != "running" || controller.0.stopping.load(Ordering::Acquire) {
@@ -406,7 +413,11 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
                 base.clone(),
                 &settings,
                 server.launch(),
-                settings.agent_instructions(),
+                format!(
+                    "{}\n\n{}",
+                    settings.agent_instructions(),
+                    include_str!("workflow-instructions.md")
+                ),
                 current.thread_id.clone(),
                 control.clone(),
             ) {
@@ -444,17 +455,43 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
         } else {
             "Contrasta la petición, el resultado acordado y los hallazgos previos; elige la primera incertidumbre útil y ejecuta el ciclo de implementación y comprobación desde el candidato guardado."
         };
-        let review = strategy
+        let mut review = strategy
             .lock()
             .map_err(|_| "Estrategia de construcción inválida")?
             .review_context();
+        if let Some(key) = review
+            .pointer("/proposed_blocker/capability")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            let advice =
+                review_cache.entry(key).or_insert_with(|| {
+                    control.review(&settings, &json!({
+                    "objective": current.objective,
+                    "evidence": review,
+                    "checkpoint": controller.0.store.checkpoint(job.id).unwrap_or_default(),
+                })).unwrap_or(Value::Null)
+                });
+            if advice.is_object() {
+                review["independent_review"] = advice.clone();
+                if advice["decision"] == "continue" {
+                    let instruction = advice["next_step"].as_str().unwrap_or_default();
+                    strategy
+                        .lock()
+                        .map_err(|_| "Estrategia de construcción inválida")?
+                        .require_review_experiment(instruction);
+                    review["experiment_hypothesis"] = json!("revision_independiente");
+                }
+            }
+        }
+        let checkpoint = controller.0.store.checkpoint(job.id)?;
         let messages = controller.0.store.reserve_messages(job.id)?;
         let web_status = controller
             .0
             .browser
             .web_attempts(&current.plugin_id, None)
             .ok();
-        let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. La ejecución periódica futura es independiente y su ausencia no bloquea por sí sola el plugin; no declares verificadas funciones que aún falten.","publication_feedback":publication_feedback.take(),"instruction":instruction,"stop_review":review}).to_string();
+        let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. La ejecución periódica futura es independiente y su ausencia no bloquea por sí sola el plugin; no declares verificadas funciones que aún falten.","publication_feedback":publication_feedback.take(),"checkpoint":checkpoint,"instruction":instruction,"stop_review":review}).to_string();
         let mut steering_disabled = !messages.is_empty();
         let mut feedback = |event| -> Result<Option<String>> {
             use gennie_llm::codex::builder::FeedbackEvent;
@@ -1044,7 +1081,12 @@ _context.check()?;
                     let readiness=candidate_readiness(&candidate);
                     if readiness["status"]!="ready_for_promotion" {return Ok(readiness);}
                     ready.store(true,Ordering::Release);controller.0.store.report(job.id,"El constructor terminó el candidato; comprobaré las verificaciones antes de publicarlo.")?;controller.notify();}
-                Some("progress")=>{controller.0.store.report(job.id,message)?;controller.notify();}
+                Some("progress")=>{
+                    if let Some(checkpoint) = args["checkpoint"].as_str() {
+                        if checkpoint.trim().is_empty() || checkpoint.len() > 1200 || checkpoint.contains('\0') { return Err("Punto de continuación no válido".into()); }
+                        controller.0.store.save_checkpoint(job.id,checkpoint)?;
+                    }
+                    controller.0.store.report(job.id,message)?;controller.notify();}
                 Some("blocked" | "waiting_user")=>{
                     let mut strategy = strategy.lock().map_err(|_| "Estrategia de construcción inválida")?;
                     let response = report_block(&controller.0.store,job.id,&args,&mut strategy,calls.load(Ordering::Acquire) >= 80)?;
@@ -1892,6 +1934,43 @@ mod retry_tests {
             Some(&json!({"text":result})),
         );
     }
+    #[test]
+    fn independent_review_requires_the_proposed_experiment_before_stopping() {
+        let (store, _, job) = running_build();
+        let mut strategy = strategy::BuildStrategy::default();
+        let mut args = block_args("read_views");
+        strategy.begin_turn();
+        prepare_interface(&mut strategy, &mut args);
+        assert_eq!(
+            report_block(&store, job.id, &args, &mut strategy, false).unwrap()["status"],
+            "review_required"
+        );
+        strategy.begin_turn();
+        strategy.require_review_experiment("Comprueba otra vista por su identidad");
+        review_probe(
+            &mut strategy,
+            &mut args,
+            "Una observación distinta que no prueba esa vía",
+        );
+        assert_eq!(
+            report_block(&store, job.id, &args, &mut strategy, false).unwrap()["status"],
+            "continue"
+        );
+        strategy
+            .investigate("read_views", "revision_independiente")
+            .unwrap();
+        observation(
+            &mut strategy,
+            &mut args,
+            "browser_read",
+            Some(&json!({"text":"La vista alternativa tampoco trae los datos"})),
+        );
+        assert_eq!(
+            report_block(&store, job.id, &args, &mut strategy, false).unwrap()["status"],
+            "recorded"
+        );
+    }
+
     #[test]
     fn incomplete_candidate_keeps_the_build_running() {
         let (store, request, job) = running_build();

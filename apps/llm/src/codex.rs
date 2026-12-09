@@ -71,6 +71,7 @@ const VOICE_PROFILE: &str = "gennie_voice";
 pub(crate) enum ScopedOutput {
     Message,
     ContextualDecision,
+    BuildReview,
 }
 impl ScopedOutput {
     fn schema(self) -> Value {
@@ -79,6 +80,10 @@ impl ScopedOutput {
                 json!({"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false})
             }
             Self::ContextualDecision => crate::notices::guidance::output_schema(),
+            Self::BuildReview => json!({"type":"object","properties":{
+                "decision":{"type":"string","enum":["continue","missing_capability","user_action"]},
+                "next_step":{"type":"string"}
+            },"required":["decision","next_step"],"additionalProperties":false}),
         }
     }
 }
