@@ -1596,6 +1596,94 @@ fn relevant_items_reopen_and_offer_new_opportunities_without_rechecking_unchange
 }
 
 #[test]
+fn a_deadline_covers_only_its_own_opportunity_after_delivery() {
+    for delivered in [true, false] {
+        let (c, clock, fake, reference) = setup();
+        fake.source_fields.lock().unwrap().push("title".into());
+        let mut document = monitoring_document(&c, &reference, deadline());
+        document["monitoring"]["conditions"] = json!([deadline(), {
+            "kind":"relevant_item","subject_field":"title","watch_fields":["title","status"],
+            "criteria":"Ofrecer ayuda con tareas pendientes"
+        }]);
+        document["monitoring"]["options"] = json!(["record", "notify_template", "escalate"]);
+        document["monitoring"]["include_existing"] = json!(true);
+        document["monitoring"]["template_style"] = json!("question");
+        let policy = activate_document(&c, &reference, document, &["title"]);
+        feed(
+            &fake,
+            None,
+            Coverage::Complete,
+            Identity::Stable,
+            vec![
+                record(
+                    "late",
+                    json!({"title":"Comprar para la cena","status":"pending","due_at":"2026-10-28T12:00:00Z"}),
+                ),
+                record(
+                    "same-title",
+                    json!({"title":"Comprar para la cena","status":"pending"}),
+                ),
+                record(
+                    "unrelated",
+                    json!({"title":"Revisar el calendario","status":"pending"}),
+                ),
+            ],
+        );
+        let run = tick(&c, &clock, policy["id"].as_str().unwrap());
+        let notice = c.0.store.next_template_notice().unwrap().unwrap();
+        let template = notice.template.as_ref().unwrap();
+        let draft = template.draft.as_ref().unwrap();
+        assert_eq!(draft.subject.as_deref(), Some("Comprar para la cena"));
+        assert_eq!(draft.facts.as_ref().unwrap()["offer_help"], true);
+        assert_eq!(template.covered_events.len(), 1);
+        let covered = template.covered_events[0];
+
+        let finish = |job: &work::Job, result| {
+            c.0.store
+                .finish_monitoring_work(
+                    job,
+                    Some(work::Processing {
+                        result: Ok(result),
+                        decision_activity: None,
+                    }),
+                )
+                .unwrap();
+        };
+        for _ in 0..3 {
+            let job = c.0.store.claim_monitoring_work().unwrap().unwrap();
+            assert_eq!(job.stage, work::Stage::Evaluation);
+            finish(&job, work::Completion::Escalate);
+        }
+        let other = c.0.store.claim_monitoring_work().unwrap().unwrap();
+        assert_ne!(other.event_id, covered);
+        assert_eq!(other.context.as_ref().unwrap()["total"], 2);
+        finish(&other, work::Completion::EscalationQueued);
+        assert!(c.0.store.claim_monitoring_work().unwrap().is_none());
+
+        c.0.store.confirm_template(&notice, delivered).unwrap();
+        if delivered {
+            assert!(c.0.store.claim_monitoring_work().unwrap().is_none());
+            let details =
+                c.0.store
+                    .execution_run_details(run["id"].as_i64().unwrap())
+                    .unwrap();
+            assert!(
+                details["monitoring_events"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|event| event["id"] == covered
+                        && event["delivery_receipt"] == "covered_by_deadline")
+            );
+        } else {
+            let retry = c.0.store.claim_monitoring_work().unwrap().unwrap();
+            assert_eq!(retry.event_id, covered);
+            assert_eq!(retry.stage, work::Stage::Delivery);
+        }
+    }
+}
+
+#[test]
 fn opportunities_from_one_read_share_a_recoverable_delivery_and_keep_their_receipts() {
     let (c, clock, fake, reference) = setup();
     fake.source_fields.lock().unwrap().push("title".into());

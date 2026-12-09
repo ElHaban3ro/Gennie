@@ -226,11 +226,12 @@ fn deadline_drafts_from_the_source_and_checks_permission_again_before_delivery()
     let message = "¿Todavía tienes que renovar el permiso? En tus Recordatorios de iCloud figura con vencimiento el 29 de octubre.";
     let previous = "En Recordatorios de iCloud, «Preparar la mochila» sigue pendiente con fecha del 28 de octubre. ¿Pudiste hacerlo?";
     let repeated = "En Recordatorios de iCloud, «Renovar el permiso» sigue pendiente con fecha del 29 de octubre. ¿Pudiste hacerlo?";
-    for (response, revoked) in [
-        (Some(message), false),
-        (Some(message), true),
-        (None, false),
-        (Some("¿Sigue pendiente esta tarea?"), false),
+    for (response, revoked, combined) in [
+        (Some(message), false, false),
+        (Some(message), false, true),
+        (Some(message), true, false),
+        (None, false, false),
+        (Some("¿Sigue pendiente esta tarea?"), false, false),
     ] {
         let (db, journal, mut update) = fixture();
         update.event_key = "assignment-local:deadline:7".into();
@@ -242,7 +243,11 @@ fn deadline_drafts_from_the_source_and_checks_permission_again_before_delivery()
             id: 7,
             asked: true,
         });
-        update.observation = Some(json!({"source":"Recordatorios de iCloud","subject":"Renovar el permiso","date":"29/10/2026","advance":false}).to_string());
+        let mut observation = json!({"source":"Recordatorios de iCloud","subject":"Renovar el permiso","date":"29/10/2026","advance":false});
+        if combined {
+            observation["facts"] = json!({"offer_help":true});
+        }
+        update.observation = Some(observation.to_string());
         db.with_connection(|c| {
             c.execute_batch("CREATE TABLE test_deadline_receipt(delivered INTEGER)")?;
             let mut notice = update.clone();
@@ -282,7 +287,8 @@ fn deadline_drafts_from_the_source_and_checks_permission_again_before_delivery()
             assert_eq!(output, crate::codex::ScopedOutput::MessageAlternatives);
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(input)?,
-                json!({"task":"follow_up","facts":{"source":"Recordatorios de iCloud","subject":"Renovar el permiso",
+                json!({"task":if combined { "follow_up_with_help" } else { "follow_up" },
+                    "facts":{"source":"Recordatorios de iCloud","subject":"Renovar el permiso",
                     "deadline_local":"29/10/2026","advance":false},"recent_notice_wording":[previous]})
             );
             if revoked {
