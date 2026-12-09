@@ -531,7 +531,12 @@ fn integrated_channel_dispatches_literal_requests_and_routes_durable_reports() {
     assert_eq!(sent.len(), 3);
     assert!(sent.iter().all(|(d, t)| d.chat_id == ALICE
         && d.message_thread_id == Some(9)
+        && d.reply_parameters.message_id == 0
         && t.encode_utf16().count() <= 4000));
+    assert_eq!(
+        serde_json::to_value(&sent[0].0).unwrap(),
+        json!({"chat_id":ALICE,"message_thread_id":9})
+    );
     assert_eq!(
         sent.iter().map(|(_, t)| t.as_str()).collect::<String>(),
         "🙂".repeat(6000)

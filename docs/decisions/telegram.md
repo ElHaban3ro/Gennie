@@ -24,6 +24,8 @@ Telegram posee las rutas y cursores de entrega (0002/0003). Bootstrap adapta la 
 
 La respuesta se guarda antes del envío. El mensaje confirmado en Presence es la fuente de salida. El texto puede salir durante el turno y los audios se entregan al finalizar. El texto agregado devuelto por la generación no se reenvía. `processed` solo confirma que terminó el ingreso; cada parte de la salida conserva su propio recibo de Telegram. La migración 0003 conserva IDs/estados, identifica fragmentos anteriores, evita repetir respuestas ya entregadas o inciertas y permite recuperar los mensajes pendientes. El hilo de generación se cancela y se une antes de cerrar el receptor/SQLite; no queda detached. El diario distingue rechazo, entrega confirmada e incertidumbre. Al reabrir se preservan los estados inciertos y se evita repetir inferencia en curso o reenviar una petición cuyo resultado se desconoce. Un límite de ritmo confirmado permite reintentar según `retry_after`. El receptor y su sesión técnica se cierran antes de SQLite. El lock local impide dos receptores sobre la misma base.
 
+Las respuestas de un turno conservan la cita al mensaje que lo originó. Los avisos autónomos salen al mismo chat o tema sin citar el último mensaje del usuario. Su recibo sigue disponible cuando el usuario responde explícitamente al aviso.
+
 ## Verificación
 
 El transporte simulado prueba dos usuarios con el mismo número de tema, dos temas de un mismo usuario y un chat general, con reapertura de SQLite y mensajes intercalados. También cubre mensajes duplicados, autorización, destinos exactos, creación de temas e incertidumbre.

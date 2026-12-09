@@ -335,7 +335,8 @@ impl Store {
                             let next:i64=tx.query_row("SELECT min(coalesce((SELECT min(update_id) FROM telegram_updates WHERE bot_id=?1),0),0)",[bot],|r|r.get(0))?;
                             let update=next.checked_sub(1).ok_or("Referencia de salida agotada")?;
                             tx.execute("INSERT OR IGNORE INTO telegram_updates(bot_id,update_id,user_id,chat_id,topic_id,reply_to_message_id,reply,state,source_message_id,source_part,formatted_reply,voice_reply)
-                             SELECT r.bot_id,?2,r.user_id,r.chat_id,r.topic_id,r.reply_to_message_id,?3,'ready',?4,?5,?6,
+                             SELECT r.bot_id,?2,r.user_id,r.chat_id,r.topic_id,
+                                CASE WHEN ?7 THEN r.reply_to_message_id ELSE 0 END,?3,'ready',?4,?5,?6,
                                 ?7 AND EXISTS(SELECT 1 FROM telegram_updates i
                                     WHERE i.bot_id=r.bot_id AND i.user_id=r.user_id AND i.chat_id=r.chat_id
                                       AND i.topic_id=r.topic_id AND i.message_id=r.reply_to_message_id
