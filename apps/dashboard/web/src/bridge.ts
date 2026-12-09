@@ -81,6 +81,7 @@ export type Message = {
   session_started_at: string
   interruption: "cancelled" | "failed" | null
   quote: { speaker: string; text: string } | null
+  assignment_notice?: { kind: string; id: string; asked: boolean; run_id: string; assignment_id: string } | null
   tools: { id: string; name: string; outcome: string }[]
 }
 export type History = { messages: Message[]; before: Cursor | null; assistant: string }
@@ -104,6 +105,7 @@ export type AssignmentDocument = {
   title: string; description: string; kind: string; status: string; priority: string
   timezone: string; context: string | null; reason: string | null
   notify_at: string | null; recurrence: unknown; applications: { name: string; kind: "desktop" | "web"; url?: string | null }[]
+  monitoring?: { version: "v1"; source: { arguments: Record<string, unknown> }; guide_provider?: "jev" | "openai_decisions" | null } | null
 }
 export type VoiceSettings = {
   provider: string; enabled: boolean; voice: string; speed_percent: number; unload_minutes: number | null
@@ -134,7 +136,7 @@ export type DashboardAction =
 
 type Request = DashboardAction
   | { action: "source_logo"; source: LogoSource }
-  | { action: "snapshot" | "plugins" | "employees" }
+  | { action: "snapshot" | "plugins" | "employees" | "proactivity_activity" }
   | { action: "assistant_avatar"; assistant?: string; revision: string }
   | { action: "stop"; turn: string }
   | { action: "history"; assistant: string; before: Cursor | null }

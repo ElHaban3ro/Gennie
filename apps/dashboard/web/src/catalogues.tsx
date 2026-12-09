@@ -353,6 +353,29 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
 
 const baseProfiles = ["gennie", "plugin_builder", "proactivity_guide"]
 
+const codexProvider = { value: "codex_chatgpt", label: "Codex · ChatGPT" }
+const llmProviders = [
+  codexProvider,
+  { value: "openai_responses", label: "OpenAI directo" },
+  { value: "openrouter_responses", label: "OpenRouter" },
+]
+const llmModels: Record<string, string[]> = {
+  openai_responses: ["gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra"],
+  openrouter_responses: ["openai/gpt-5.6-sol", "openai/gpt-5.3-codex"],
+}
+const guideProviders = [
+  { value: "openrouter_decisions", label: "OpenRouter" },
+  { value: "openai_decisions", label: "OpenAI directo" },
+]
+const guideModels: Record<string, { value: string; label: string }[]> = {
+  openrouter_decisions: [
+    { value: "typesafe/jev-1.14", label: "Jev 1.14" },
+    { value: "openai/gpt-6-luna-decisions", label: "GPT-6 Luna Decisions" },
+  ],
+  openai_decisions: [{ value: "gpt-6-luna", label: "GPT-6 Luna" }],
+}
+const providers = [...llmProviders, ...guideProviders]
+
 const efforts = [
   { value: "low", label: "Bajo" }, { value: "medium", label: "Medio" },
   { value: "high", label: "Alto" }, { value: "xhigh", label: "Muy alto" },
@@ -369,6 +392,9 @@ export function Employees({ assistants }: { assistants: AssistantChat[] }) {
   const [savedAvatar, setSavedAvatar] = useState<string | null>(null)
   const [avatarError, setAvatarError] = useState("")
   const [readingAvatar, setReadingAvatar] = useState(false)
+  const providerOptions = creating ? [...llmProviders, ...guideProviders.map(option => ({ ...option, label: `${option.label} · Guía` }))] : draft?.role === "guide" ? guideProviders
+    : draft?.role === "bot" || draft?.role === "helper" ? llmProviders : providers
+  const modelOptions = draft ? guideModels[draft.provider] : undefined
   const isAssistant = draft?.role === "bot" && !creating
   const assistantId = isAssistant ? draft.id : null
   const avatarRevision = assistants.find(item => item.id === assistantId)?.avatar_revision
@@ -424,7 +450,7 @@ export function Employees({ assistants }: { assistants: AssistantChat[] }) {
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && (!data.profiles?.length
         ? <Empty icon={Users} title="Sin perfiles disponibles" />
         : <Table>
-          <TableHeader className="bg-muted"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
+          <TableHeader className="bg-muted"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Proveedor</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
           <TableBody>{data.profiles.map(item => {
             const name = item.name || item.id
             const open = () => edit(item)
@@ -444,7 +470,9 @@ export function Employees({ assistants }: { assistants: AssistantChat[] }) {
                     <span>{name}{item.id === "gennie" && <span className="subtle block text-xs">Asistente principal</span>}</span>
                   </Button>
                 </TableCell>
-                <TableCell>{roles[item.role] ?? item.role}</TableCell><TableCell className="mono-data">{item.model || "—"}</TableCell>
+                <TableCell>{roles[item.role] ?? item.role}</TableCell>
+                <TableCell>{providers.find(option => option.value === item.provider)?.label ?? item.provider}</TableCell>
+                <TableCell className="mono-data">{item.model || "—"}</TableCell>
                 <TableCell>{efforts.find(option => option.value === item.effort)?.label ?? item.effort ?? "—"}</TableCell>
                 <TableCell><Status label={item.enabled ? "Activo" : "Desactivado"} tone={item.enabled ? "good" : "neutral"} /></TableCell>
                 <TableCell className="text-right">{control}</TableCell>
@@ -486,19 +514,30 @@ export function Employees({ assistants }: { assistants: AssistantChat[] }) {
           </div>}
           {!baseProfiles.includes(draft.id) && <div className="grid gap-2"><Label htmlFor="employee-role">Rol</Label>
             <Input id="employee-role" required value={draft.role} onChange={event => setDraft({ ...draft, role: event.target.value })} /></div>}
+          <div className="grid gap-2"><Label htmlFor="employee-provider">Proveedor</Label>
+            <Select id="employee-provider" value={draft.provider} disabled={pending || (providerOptions.length === 1 && providerOptions[0].value === draft.provider)}
+              options={providerOptions}
+              onValueChange={provider => {
+                const models = guideModels[provider]
+                if (models) setDraft({ ...draft, provider, role: draft.role === "bot" || draft.role === "helper" ? "guide" : draft.role, model: models[0].value,
+                  effort: null, read_files: false, write_files: false, run_commands: false, local_actions: false })
+                else setDraft({ ...draft, provider, role: draft.role === "guide" ? "helper" : draft.role,
+                  model: llmModels[provider]?.[0] ?? "", effort: draft.effort ?? "medium" })
+              }} /></div>
           <div className="grid gap-2"><Label htmlFor="employee-model">Modelo</Label>
-            <Input id="employee-model" required maxLength={100} value={draft.model} onChange={event => setDraft({ ...draft, model: event.target.value })} /></div>
-          {draft.provider === "codex_chatgpt" && <div className="grid gap-2"><Label htmlFor="employee-effort">Esfuerzo</Label>
+            {modelOptions ? <Select id="employee-model" value={draft.model} options={modelOptions} disabled={pending}
+              onValueChange={model => setDraft({ ...draft, model })} />
+              : <>
+                <Input id="employee-model" required maxLength={100} value={draft.model}
+                  list={llmModels[draft.provider] ? "employee-models" : undefined}
+                  onChange={event => setDraft({ ...draft, model: event.target.value })} />
+                {llmModels[draft.provider] && <datalist id="employee-models">
+                  {llmModels[draft.provider].map(model => <option key={model} value={model} />)}
+                </datalist>}
+              </>}</div>
+          {!modelOptions && <div className="grid gap-2"><Label htmlFor="employee-effort">Esfuerzo</Label>
             <Select id="employee-effort" value={draft.effort ?? ""} options={efforts} disabled={pending}
               onValueChange={effort => setDraft({ ...draft, effort })} /></div>}
-          {!baseProfiles.includes(draft.id) && <div className="grid gap-2"><Label htmlFor="employee-provider">Proveedor</Label>
-            <Select id="employee-provider" value={draft.provider} disabled={pending}
-              options={[{ value: "codex_chatgpt", label: "Codex" }, { value: "openrouter_decisions", label: "OpenRouter" }]}
-              onValueChange={provider => {
-                if (provider === "openrouter_decisions") setDraft({ ...draft, provider: "openrouter_decisions", role: "guide",
-                  model: "typesafe/jev-1.14", effort: null, read_files: false, write_files: false, run_commands: false, local_actions: false })
-                else setDraft({ ...draft, provider: "codex_chatgpt", role: "helper", model: "", effort: "medium" })
-              }} /></div>}
           <div className="grid gap-2"><Label htmlFor="employee-personality">Personalidad</Label>
             <Textarea id="employee-personality" value={draft.personality} onChange={event => setDraft({ ...draft, personality: event.target.value })} /></div>
           <div className="grid gap-2"><Label htmlFor="employee-instructions">Instrucciones</Label>
@@ -508,7 +547,7 @@ export function Employees({ assistants }: { assistants: AssistantChat[] }) {
               ["enabled", "Perfil activo"], ["read_files", "Leer archivos"], ["write_files", "Escribir archivos"],
               ["run_commands", "Ejecutar comandos"], ["local_actions", "Control de aplicaciones"],
             ] as const).map(([key, label]) => <CheckboxField key={key} label={label} checked={draft[key]}
-              disabled={pending || (key === "enabled" ? draft.id === "gennie" : draft.provider !== "codex_chatgpt")}
+              disabled={pending || (key === "enabled" ? draft.id === "gennie" : !!modelOptions)}
               onCheckedChange={checked => setDraft({ ...draft, [key]: checked })} />)}
           </fieldset>
           {saveError && <p role="alert" className="text-destructive">{saveError}</p>}

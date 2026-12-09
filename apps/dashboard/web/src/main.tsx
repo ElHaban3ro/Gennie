@@ -18,6 +18,7 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { request, type Assignment, type Conversation, type DashboardAction, type Snapshot } from "./bridge"
 import { AssignmentDetails, AssignmentTable, connectionTone, Empty, Overview, Status } from "./overview"
 import { Chat } from "./chat"
+import { ProactivityActivity } from "./proactivity-activity"
 import { Employees, Plugins } from "./catalogues"
 import { Settings } from "./settings"
 import { AssignmentEditor, AssignmentRecords } from "./assignment-editor"
@@ -263,6 +264,7 @@ function App() {
           <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <h1 className="page-title">{title}</h1>
             {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-full border bg-card px-2.5 py-1">{snapshot.timezone}</span>}
+            {page === "chats" && snapshot?.assignments_enabled && <ProactivityActivity timezone={snapshot.timezone} />}
           </div>
           {!snapshot && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
           {snapshot && <>

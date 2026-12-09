@@ -81,6 +81,7 @@ pub(super) enum Command {
     AssignmentPolicies {
         id: String,
     },
+    ProactivityActivity,
     AssignmentProposals {
         id: String,
         archived: bool,
@@ -319,6 +320,10 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
                 "conversation_id": entry.conversation_id,
                 "session_started_at": entry.session_started_at,
                 "quote": entry.quote.map(|quote| json!({"speaker": quote.speaker, "text": quote.text})),
+                "assignment_notice": entry.execution.and_then(|execution| execution.novelty.map(|fact| json!({
+                    "kind":fact.kind,"id":fact.id.to_string(),"asked":fact.asked,
+                    "run_id":execution.run_id,"assignment_id":execution.assignment_id,
+                }))),
                 "tools": entry.tools.into_iter().map(|tool| {
                     json!({"id": tool.call_id, "name": tool.display_name.unwrap_or(tool.tool),
                             "outcome": format!("{:?}", tool.outcome).to_ascii_lowercase()})
@@ -433,6 +438,10 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
         Command::AssignmentPolicies { id } => catalogue_result(
             api::execution_request,
             json!({"action":"list", "assignment_id": id.parse::<i64>().map_err(|_| "Encargo inválido")?}),
+        ),
+        Command::ProactivityActivity => catalogue_result(
+            api::execution_request,
+            json!({"action":"proactivity_activity"}),
         ),
         Command::AssignmentProposals { id, archived } => catalogue_result(
             api::assignment_proposal_request,

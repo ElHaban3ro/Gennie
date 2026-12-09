@@ -102,7 +102,7 @@ export function Settings({ snapshot, busy, onAction }: {
                     aria-label={`Perfil de Telegram de ${account.name || account.id}`} disabled={busy} value={account.profile ?? ""}
                     options={[
                       { value: "", label: "Perfil predeterminado" },
-                      ...profiles.filter(profile => (profile.enabled && profile.provider === "codex_chatgpt") || profile.id === account.profile)
+                      ...profiles.filter(profile => (profile.enabled && profile.role === "bot") || profile.id === account.profile)
                         .map(profile => ({ value: profile.id, label: profile.name })),
                     ]}
                     onValueChange={profile => void onAction({ action: "set_telegram_profile", bot, user: account.id, profile: profile || null })} /></div>}

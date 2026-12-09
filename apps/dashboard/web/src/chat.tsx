@@ -307,6 +307,9 @@ function MessageRow({ message, assistant, zone, onQuote }: { message: Message; a
       <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "border-highlight bg-accent" : "bg-muted"}`}>
         {message.quote && <blockquote className="line-clamp-3">{message.quote.text}</blockquote>}
         {user ? <p className="whitespace-pre-wrap">{message.text}</p> : <SafeMarkdown text={message.text} />}
+        {message.assignment_notice && <p className="mt-2 text-xs text-muted-foreground">
+          {message.assignment_notice.asked ? "Pregunta de Encargos" : "Aviso de Encargos"}
+        </p>}
         {message.interruption && <div className="mt-2"><Status label={message.interruption === "cancelled" ? "Detenida" : "Interrumpida"} tone={message.interruption === "failed" ? "error" : "neutral"} /></div>}
         {!!message.tools.length && <div className="mt-2 flex flex-wrap gap-1">{message.tools.map(tool =>
           <Status key={tool.id} label={tool.name} tone={tool.outcome === "completed" ? "good" : tool.outcome === "failed" ? "error" : "neutral"} />,

@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { homedir, tmpdir } from "node:os";
@@ -130,6 +131,49 @@ db.commit()
   await page.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
   assert.equal(new URL(page.url()).hash, "");
   const nav = page.getByRole("navigation", { name: "Navegación principal" });
+  // Una fuente MCP sin respuesta no debe retener la primera página de mensajes.
+  const fixtureScript = path.join(directory, "mcp-wait.mjs");
+  const waiting = path.join(directory, "mcp-waiting");
+  const release = path.join(directory, "mcp-release");
+  await writeFile(fixtureScript, `
+import { existsSync, writeFileSync } from "node:fs";
+process.stdin.once("data", () => {
+  writeFileSync(process.argv[2], "");
+  setInterval(() => {
+    if (existsSync(process.argv[3])) process.exit(0);
+  }, 20);
+});
+`);
+  const slowSource = await command({ action: "plugin_change", change: {
+    action: "mcp_save", expected_revision: 0,
+    specification: { id: "slow_fixture", name: "Fuente lenta ficticia", timeout_seconds: 6,
+      connection: { type: "stdio", command: process.execPath, args: [fixtureScript, waiting, release], env_vars: [] } },
+  } });
+  assert.equal(slowSource.status, 200);
+  let connectionFinished = false;
+  const connection = command({ action: "plugin_change", change: {
+    action: "mcp_connect", server_id: "slow_fixture", expected_revision: slowSource.result.data.server.revision,
+  } }).finally(() => { connectionFinished = true; });
+  try {
+    const deadline = performance.now() + 2_000;
+    while (!existsSync(waiting) && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(existsSync(waiting), "La fuente ficticia debe estar esperando");
+    await nav.getByRole("button", { name: "Chats", exact: true }).click();
+    const history = page.getByLabel("Historial de mensajes", { exact: true });
+    await history.getByText("Mensaje D8", { exact: true }).waitFor({ timeout: 1_500 });
+    assert.equal(connectionFinished, false, "El historial debe aparecer antes de liberar la operación");
+    await nav.getByRole("button", { name: "Resumen", exact: true }).click();
+  } finally {
+    await writeFile(release, "");
+    await connection;
+  }
+  const removedSlowSource = await command({ action: "plugin_change", change: {
+    action: "mcp_delete", server_id: "slow_fixture", expected_revision: slowSource.result.data.server.revision,
+  } });
+  assert.equal(removedSlowSource.status, 200);
+
   const header = page.getByRole("banner");
   const openBrowser = header.getByRole("button", { name: "Abrir Gennie Web", exact: true });
   const newChat = header.getByRole("button", { name: "Nuevo chat", exact: true });
@@ -413,7 +457,9 @@ db.commit()
   const beforeProfiles = (await command({ action: "employees" })).result.data.profiles;
   const assistantBefore = beforeProfiles.find(profile => profile.id === "gennie");
   const builderBefore = beforeProfiles.find(profile => profile.id === "plugin_builder");
+  const guideBefore = beforeProfiles.find(profile => profile.id === "proactivity_guide");
   await pick(assistantBefore.name, "Editar");
+  assert.equal(await dialog.getByRole("combobox", { name: "Proveedor" }).textContent(), "Codex · ChatGPT");
   await dialog.getByLabel("Nombre", { exact: true }).fill("Asistente ficticio");
   await dialog.getByLabel("Modelo", { exact: true }).fill("modelo-chat-prueba");
   await dialog.getByRole("combobox", { name: "Esfuerzo" }).click();
@@ -428,6 +474,41 @@ db.commit()
   assert.equal(assistantAfter.effort, "high");
   assert.equal(assistantAfter.revision, assistantBefore.revision + 1);
   assert.deepEqual(afterProfiles.find(profile => profile.id === "plugin_builder"), builderBefore);
+  await pick(assistantAfter.name, "Editar");
+  await dialog.getByRole("combobox", { name: "Proveedor" }).click();
+  assert.deepEqual(await page.getByRole("option").allTextContents(), ["Codex · ChatGPT", "OpenAI directo", "OpenRouter"]);
+  await page.getByRole("option", { name: "OpenAI directo", exact: true }).click();
+  assert.equal(await dialog.getByLabel("Modelo", { exact: true }).inputValue(), "gpt-6-luna");
+  await dialog.getByLabel("Modelo", { exact: true }).fill("gpt-6.2-sol");
+  await dialog.getByRole("button", { name: "Guardar empleado" }).click();
+  await page.getByRole("row").filter({ hasText: assistantAfter.name }).getByText("OpenAI directo").waitFor();
+  await pick(builderBefore.name, "Editar");
+  await dialog.getByRole("combobox", { name: "Proveedor" }).click();
+  await page.getByRole("option", { name: "OpenRouter", exact: true }).click();
+  assert.equal(await dialog.getByLabel("Modelo", { exact: true }).inputValue(), "openai/gpt-5.6-sol");
+  await dialog.getByRole("button", { name: "Guardar empleado" }).click();
+  await page.getByRole("row").filter({ hasText: builderBefore.name }).getByText("OpenRouter").waitFor();
+  const conversationProfiles = (await command({ action: "employees" })).result.data.profiles;
+  const assistantApi = conversationProfiles.find(profile => profile.id === assistantBefore.id);
+  const builderApi = conversationProfiles.find(profile => profile.id === builderBefore.id);
+  assert.equal(assistantApi.provider, "openai_responses");
+  assert.equal(assistantApi.model, "gpt-6.2-sol");
+  assert.equal(assistantApi.effort, assistantAfter.effort);
+  assert.equal(builderApi.provider, "openrouter_responses");
+  assert.equal(builderApi.model, "openai/gpt-5.6-sol");
+  assert.equal(builderApi.run_commands, builderBefore.run_commands);
+  await pick(guideBefore.name, "Editar");
+  await dialog.getByRole("combobox", { name: "Proveedor" }).click();
+  await page.getByRole("option", { name: "OpenAI directo", exact: true }).click();
+  assert.equal(await dialog.getByRole("combobox", { name: "Modelo" }).textContent(), "GPT-6 Luna");
+  await dialog.getByLabel("Instrucciones").fill("Distingue las solicitudes de prueba.");
+  await dialog.getByRole("button", { name: "Guardar empleado" }).click();
+  await page.getByRole("row").filter({ hasText: guideBefore.name }).getByText("OpenAI directo").waitFor();
+  const guideAfter = (await command({ action: "employees" })).result.data.profiles.find(profile => profile.id === guideBefore.id);
+  assert.equal(guideAfter.provider, "openai_decisions");
+  assert.equal(guideAfter.model, "gpt-6-luna");
+  assert.equal(guideAfter.instructions, "Distingue las solicitudes de prueba.");
+  assert.equal(guideAfter.revision, guideBefore.revision + 1);
   const appearance = (await command({ action: "snapshot" })).result.data;
   assert.ok(appearance.avatar_revision);
   assert.equal((await command({ action: "assistant_avatar", revision: appearance.avatar_revision })).status, 200);
@@ -517,6 +598,120 @@ db.commit()
   await primary.waitFor();
   await alternate.waitFor();
   await reader.getByText("Mensaje D8", { exact: true }).waitFor();
+  const activityButton = page.getByRole("button", { name: "Proactividad", exact: true });
+  const activity = page.getByRole("complementary", { name: "Actividad de proactividad" });
+  await activityButton.click();
+  await activity.getByText("Aún no hay actividad de seguimiento.").waitFor();
+  sqlite(`
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+plan = {"follow_up":{"signals":["Cambios en recordatorios"]},"applications":[{"name":"Recordatorios de prueba"}]}
+for trigger in ("preparation", "delivery"):
+    policy = f"legacy-{trigger}"
+    title = "Seguimiento anterior" if trigger == "preparation" else "Entrega ordinaria"
+    version = {"chat_follow_up": True, "delivery": {}, "assignment":{"document":{"title":title, **plan}}}
+    db.execute("""INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state)
+                  VALUES(?,-2,'legacy-test',?,1,0,'paused')""", (policy, trigger))
+    db.execute("INSERT INTO assignment_execution_versions VALUES(?,1,?)", (policy, json.dumps(version)))
+    db.execute("""INSERT INTO assignment_execution_runs(policy_id,policy_revision,scheduled_at,state)
+                  VALUES(?,1,'2026-12-09T13:57:00.000Z',?)""",
+               (policy, "running" if trigger == "preparation" else "succeeded"))
+db.commit()
+`);
+  await activity.getByText("Seguimiento anterior · Recordatorios de prueba", { exact: true }).waitFor();
+  await activity.getByText("Revisando fuente", { exact: true }).waitFor();
+  assert.equal(await activity.getByText("Entrega ordinaria", { exact: false }).count(), 0);
+  sqlite(`
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("UPDATE assignment_execution_runs SET state='succeeded',code='reported_success' WHERE policy_id='legacy-preparation'")
+db.execute("""INSERT INTO llm_execution_notices(event_key,bot_id,document,state,notice_action,notice_reason,render_attempted_at)
+              SELECT 'assignment-execution:' || id,'gennie','{"guidance":{}}','discarded','record','Detalle reservado de prueba',
+                     scheduled_at
+              FROM assignment_execution_runs WHERE policy_id='legacy-preparation'""")
+db.execute("""INSERT INTO llm_execution_notices(event_key,bot_id,document,state,render_attempted_at)
+              VALUES('assignment-execution:900','gennie','{"guidance":{}}','discarded','2026-01-01T00:00:00Z')""")
+db.commit()
+`);
+  await activity.getByText("Asistente · Registró la revisión sin avisar", { exact: true }).waitFor();
+  const legacyReview = (await command({ action: "proactivity_activity" })).result.data.reviews
+    .find(review => review.title === "Seguimiento anterior");
+  assert.deepEqual(legacyReview.assessment, {
+    state: "discarded", action: "record", guide_state: "not_requested", guide_model: null, failed: false,
+  });
+  const activityHeader = activity.locator("header");
+  await activityHeader.getByText("Total spent $0.00", { exact: true }).waitFor();
+  const originalViewport = page.viewportSize();
+  for (const viewport of [originalViewport, { width: 320, height: 540 }]) {
+    await page.setViewportSize(viewport);
+    assert.ok(await activityHeader.getByRole("heading").locator("span").evaluate(title => title.scrollWidth <= title.clientWidth + 1),
+      `El título debe caber en una línea a ${viewport.width}px`);
+  }
+  await page.setViewportSize(originalViewport);
+  sqlite(`
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("UPDATE llm_execution_notices SET render_usage=? WHERE notice_action='record'", ('{"input_tokens":110,"output_tokens":20}',))
+db.commit()
+`);
+  // Inserta estados de un encargo ficticio en el diario que consume la ruta HTTP real.
+  sqlite(`
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("""INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state)
+              VALUES('activity-fixture',-1,'activity-test','preparation',1,0,'paused')""")
+plan = {"source":{"name":"Correo de prueba"}, "conditions":[{"criteria":"Detectar un correo urgente"}]}
+version = {"assignment":{"document":{"title":"Revisar correo", "monitoring":plan}}}
+db.execute("INSERT INTO assignment_execution_versions VALUES('activity-fixture',1,?)", (json.dumps(version),))
+db.execute("""INSERT INTO assignment_execution_runs(policy_id,policy_revision,scheduled_at,state)
+              VALUES('activity-fixture',1,'2026-12-09T14:00:00.000Z','running')""")
+db.commit()
+`);
+  await activity.getByText("Revisando fuente", { exact: true }).waitFor();
+  sqlite(`
+import json, sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("UPDATE assignment_execution_runs SET state='succeeded',code='observation_recorded' WHERE policy_id='activity-fixture'")
+event = db.execute("""INSERT INTO assignment_monitoring_events(policy_id,run_id,instance_id,observation_key,condition_index,identity_key,kind)
+                      SELECT policy_id,id,'activity-test','message',0,'id','semantic' FROM assignment_execution_runs WHERE policy_id='activity-fixture'""").lastrowid
+report = {"provider":"openrouter","model":"typesafe/jev-1.14","status":"consulting","usage":{}}
+db.execute("""INSERT INTO assignment_monitoring_work(event_id,stage,state,context,decision_activity)
+              VALUES(?,'evaluation','running',?,?)""", (event, json.dumps({"body":"Mensaje de prueba urgente"}), json.dumps(report)))
+db.commit()
+`);
+  await activity.getByText("Consultando a Jev", { exact: true }).waitFor();
+  await activity.getByText("Detectar un correo urgente", { exact: false }).waitFor();
+  await activity.getByText("Mensaje de prueba urgente", { exact: true }).waitFor();
+  await activity.getByText("OpenRouter · typesafe/jev-1.14", { exact: true }).waitFor();
+  assert.equal(await chatPanel.getByText("Consultando a Jev", { exact: true }).count(), 0);
+  await page.setViewportSize({ width: 320, height: 540 });
+  const floating = await activity.boundingBox();
+  assert.ok(floating && floating.x >= 0 && floating.x + floating.width <= 320 && floating.y + floating.height <= 540);
+  assert.ok(await activityHeader.getByRole("heading").locator("span").evaluate(title => title.scrollWidth <= title.clientWidth + 1),
+    "El título debe caber a 320px durante una consulta");
+  await page.setViewportSize(originalViewport);
+  sqlite(`
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.execute("""UPDATE assignment_monitoring_work
+              SET state='done',receipt='notify_template',context=NULL,decision_activity=json_set(decision_activity,'$.status','chosen',
+                  '$.usage',json('{"input_tokens":100,"output_tokens":0,"cost_estimated":0.0000042}'))
+              WHERE event_id IN (SELECT id FROM assignment_monitoring_events WHERE policy_id='activity-fixture')""")
+db.commit()
+`);
+  await activity.getByText("Decisión · Avisar con plantilla", { exact: true }).waitFor();
+  await activityHeader.getByText("Total spent $0.0000042", { exact: true }).waitFor();
+  assert.equal(await activity.getByText(/tokens|parcial/i).count(), 0);
+  const { totals } = (await command({ action: "proactivity_activity" })).result.data;
+  assert.deepEqual(totals, {
+    calls: 3, input_tokens: 210, output_tokens: 20, missing_tokens: 1,
+    cost_usd: 0.0000042, missing_cost: 2, estimated_calls: 1,
+  });
+  assert.equal(await activity.getByText("Mensaje de prueba urgente", { exact: true }).count(), 0);
+  assert.equal(await chatPanel.getByText("Decisión · Avisar con plantilla", { exact: true }).count(), 0);
+  await activity.getByRole("button", { name: "Cerrar proactividad" }).press("Escape");
+  await activity.waitFor({ state: "hidden" });
+  assert.ok(await activityButton.evaluate(button => button === document.activeElement));
   assert.equal(await reader.getByText("Telegram", { exact: true }).count(), 1);
   assert.equal(await reader.getByText("Mensaje A1", { exact: true }).count(), 0);
   await reader.evaluate(area => { area.scrollTop = 0; });
