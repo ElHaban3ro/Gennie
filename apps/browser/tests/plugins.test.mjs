@@ -351,6 +351,22 @@ test('preflight valida verificación y ejecución sin obtener contexto ni ejecut
   assert.equal(f.calls.length,0);
   assert.deepEqual((await f.plugins.dispatch({action:'get',plugin_id:'mail'})).plugin.verified,{});
 });
+test('la preparación de seguimiento publica solo los campos de la revisión verificada', async t => {
+  const f = await fixture(t);
+  await f.save();
+  assert.equal((await f.run('verify')).status, 'ok');
+  const inspect = createWebPlugins({directory:f.directory,getContext:()=>{throw new Error('No debe ejecutar la lectura');}});
+  const request = {action:'prepare',plugin_id:'mail',function_name:'list',expected_revision:1,arguments:{after:'today'}};
+  const ready = await inspect.dispatch(request);
+  assert.equal(ready.status, 'ready');
+  assert.equal(ready.executed, false);
+  assert.equal(ready.observation_only, true);
+  assert.deepEqual(ready.monitoring_fields, ['id','subject']);
+  assert.equal((await inspect.dispatch({...request,arguments:{}})).fields[0].name,'after');
+  await f.save(manifest(), 1);
+  assert.equal((await inspect.dispatch({...request,expected_revision:2})).status,'verification_required');
+  assert.equal(f.calls.length,1);
+});
 test('fallo al obtener contexto antes del programa es diagnosticado y no ejecutado', async t => {
   const f=await fixture(t);
   await f.save({id:'mail',name:'Prueba',origin:'https://example.com',functions:[{name:'list',description:'Consulta',parameters:{},transport:'program',path:'/',result_type:'object',code:'throw new Error("no debe ejecutarse");'}]});

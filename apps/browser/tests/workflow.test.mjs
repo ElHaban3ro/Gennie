@@ -27,16 +27,19 @@ test('workflow rechaza escrituras en consulta, destinos ajenos y variables sin c
   }
 });
 
-test('tracking usa un campo de la colección declarada y admite una lectura vacía', async () => {
+test('tracking usa un campo de la colección y publica su cobertura al preparar', async t => {
   const origin = 'https://example.com';
   const recipe = fn([{ action: 'read', name: 'rows', selector: 'li', fields: { title: ':scope' } }], {
-    tracking: { collection: 'rows', key: 'title', identity: 'visible' },
+    tracking: { collection: 'rows', key: 'title', identity: 'visible', coverage: 'window' },
   });
   const plugin = manifest(origin, [recipe]);
   assert.doesNotThrow(() => validateWebPlugin(plugin));
   const wrongKey = structuredClone(plugin);
   wrongKey.functions[0].workflow.tracking.key = 'unknown';
   assert.throws(() => validateWebPlugin(wrongKey), /invalid_workflow/);
+  const wrongCoverage = structuredClone(plugin);
+  wrongCoverage.functions[0].workflow.tracking.coverage = 'unknown';
+  assert.throws(() => validateWebPlugin(wrongCoverage), /invalid_workflow/);
 
   const page = {
     on() {}, route: async () => {}, goto: async () => {}, close: async () => {},
@@ -49,6 +52,76 @@ test('tracking usa un campo de la colección declarada y admite una lectura vac�
   assert.equal(result.status, 'ok');
   assert.deepEqual(result.data.rows, []);
   assert.deepEqual(result.tracking, recipe.workflow.tracking);
+
+  const directory = await mkdtemp(join(tmpdir(), 'gennie-tracking-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const plugins = createWebPlugins({ directory, getContext: () => ({ newPage: async () => page }) });
+  await plugins.dispatch({ action: 'save', manifest: plugin, expected_revision: 0 });
+  const call = { plugin_id: plugin.id, function_name: recipe.name, expected_revision: 1, arguments: {}, program_allowed: true };
+  assert.equal((await plugins.dispatch({ ...call, action: 'verify' })).status, 'ok');
+  const prepared = await plugins.dispatch({ ...call, action: 'prepare' });
+  assert.deepEqual(prepared.monitoring_tracking, recipe.workflow.tracking);
+  assert.equal(prepared.executed, false);
+});
+
+test('Recordatorios acredita una lectura recuperable y bloquea escrituras incluso en el arranque', async t => {
+  const origin = 'https://www.icloud.com';
+  const setup = 'https://setup.icloud.com';
+  const cloudKit = 'https://p121-ckdatabasews.icloud.com';
+  const records = '/database/1/com.apple.reminders/production/private/records/';
+  const recipe = fn([
+    { action: 'click', selector: 'nav button' },
+    { action: 'read', name: 'rows', selector: 'li' },
+  ], { startup: 'browser', origins: [setup, cloudKit], requests: [
+    { origin: cloudKit, path: records + 'query', phase: 'interaction' },
+    { origin: cloudKit, path: records + 'lookup', phase: 'interaction' },
+  ] });
+  recipe.path = '/reminders/';
+  const plugin = manifest(origin, [recipe]);
+  const allowed = [], blocked = [];
+  let route, opened = 0;
+  const post = (url, status = 200) => route({
+    request: () => ({ url: () => url, method: () => 'POST', resourceType: () => 'fetch', isNavigationRequest: () => false }),
+    continue: () => assert.fail('el POST debe comprobar que no haya redirección'),
+    fetch: async options => {
+      assert.equal(options.maxRedirects, 0);
+      return { status: () => status, dispose: async () => {} };
+    },
+    fulfill: async () => { allowed.push(url); },
+    abort: async () => { blocked.push(url); },
+  });
+  const page = {
+    on() {}, route: async (_, callback) => { route = callback; }, close: async () => {},
+    url: () => origin + recipe.path,
+    async goto() {
+      await post(setup + '/setup/ws/1/validate');
+      await post(cloudKit + records + 'lookup', 307);
+      await post(cloudKit + records + 'modify');
+    },
+    locator() {
+      return {
+        first() { return this; }, waitFor: async () => {}, isVisible: async () => true,
+        count: async () => 1,
+        click: () => post(cloudKit + records + 'query'),
+        evaluateAll: async (extract, spec) => extract([], spec),
+      };
+    },
+  };
+  const directory = await mkdtemp(join(tmpdir(), 'gennie-reminders-recovery-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const plugins = createWebPlugins({
+    directory,
+    getContext: () => ({ newPage: async () => { opened++; return page; } }),
+  });
+  await plugins.dispatch({ action: 'save', manifest: plugin, expected_revision: 0 });
+  const call = { plugin_id: plugin.id, function_name: recipe.name, expected_revision: 1, arguments: {}, program_allowed: true };
+  assert.equal((await plugins.dispatch({ ...call, action: 'verify' })).status, 'ok');
+  const proof = await plugins.dispatch({ ...call, action: 'inspect_read' });
+  assert.equal(proof.observation_only, true);
+  assert.equal(proof.executed, false);
+  assert.equal(opened, 1);
+  assert.deepEqual(allowed, [setup + '/setup/ws/1/validate', cloudKit + records + 'query']);
+  assert.deepEqual(blocked, [cloudKit + records + 'lookup', cloudKit + records + 'modify']);
 });
 
 test('un POST permitido después de la carga solo afecta la revisión si se intentó enviar', async () => {

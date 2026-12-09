@@ -93,7 +93,7 @@ fn workflow_schema() -> Value {
             "startup":enumeration(&["strict","browser"]),
             "origins":{"type":"array","maxItems":16,"items":string(500)},
             "requests":{"type":"array","maxItems":40,"items":request},
-            "tracking":object_schema(json!({"collection":string(64),"key":string(64),"identity":enumeration(&["stable","visible"])}), &["collection","key","identity"]),
+            "tracking":object_schema(json!({"collection":string(64),"key":string(64),"identity":enumeration(&["stable","visible"]),"coverage":enumeration(&["window","complete"])}), &["collection","key","identity"]),
             "timeout_ms":integer(100,120000),
             "steps":{"type":"array","minItems":1,"maxItems":100,"items":step}
         }),

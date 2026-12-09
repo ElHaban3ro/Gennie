@@ -73,6 +73,126 @@ fn journal_recovers_gates_exact_reviews_and_preserves_audit_without_payloads() {
     assert_eq!(store.page("fixture", None).unwrap()["total"], 0);
     db.close().unwrap();
 }
+
+#[test]
+fn read_recovery_requires_the_exact_published_revision_and_preserves_the_unknown_receipt() {
+    let (controller, db, dir) = fixture();
+    let log = dir.0.join("recovery-requests");
+    let store = attempts::Store(db.clone());
+    let saved = store.reserve(&metadata(), "run", None).unwrap();
+    let id = saved["id"].as_i64().unwrap();
+    store.finish(id, "transport_error").unwrap();
+    assert_eq!(
+        controller.web_attempts("fixture", None).unwrap()["total"],
+        1
+    );
+    for observation in [false, true] {
+        let script = format!(
+            r#"while IFS= read -r line; do
+printf '%s\n' "$line" >> "$GENNIE_WEB_FIXTURE_LOG"
+case "$line" in
+  *'"action":"run"'*) printf '%s\n' '{{"status":"ok","result":{{"rows":[]}}}}' ;;
+  *) printf '%s\n' '{{"status":"ready","executed":false,"plugin_id":"fixture","plugin_name":"Prueba","function_name":"send","revision":1,"transport":"sequence","observation_only":{observation}}}' ;;
+esac
+done"#
+        );
+        *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(&script, &log));
+        assert!(
+            !controller
+                .recover_web_observation("fixture", "send", 2, &json!({}), Some(id))
+                .unwrap()
+        );
+        assert_eq!(
+            controller
+                .recover_web_observation("fixture", "send", 1, &json!({}), Some(id))
+                .unwrap(),
+            observation
+        );
+    }
+    assert!(
+        controller
+            .recover_web_observation("fixture", "send", 1, &json!({}), Some(id))
+            .unwrap()
+    );
+    let page = controller.web_attempts("fixture", None).unwrap();
+    assert_eq!(page["total"], 0);
+    assert_eq!(page["recent_reviews"][0]["resolution"], "unknown");
+    assert_eq!(page["recent_reviews"][0]["reason"], "transport_error");
+    let requests = std::fs::read_to_string(log).unwrap();
+    assert!(
+        requests
+            .lines()
+            .all(|line| line.contains(r#""action":"inspect_read""#))
+    );
+    let next = controller
+        .run_web_plugin("fixture", "send", 1, json!({}))
+        .unwrap();
+    assert_eq!(next["status"], "ok");
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+#[test]
+fn interrupted_read_is_recovered_through_the_embedded_browser_worker() {
+    let (controller, db, dir) = fixture();
+    let runtime = dir.0.join("runtime-patchright-1.64.2");
+    let node = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|directory| directory.join("node"))
+        .find(|path| path.is_file())
+        .expect("Node es necesario para probar el worker embebido");
+    let chrome = runtime.join("Gennie Web.app/Contents/MacOS/Google Chrome for Testing");
+    let patchright = runtime.join("node_modules/patchright/package.json");
+    std::fs::create_dir_all(chrome.parent().unwrap()).unwrap();
+    std::fs::File::create(chrome).unwrap();
+    std::fs::create_dir_all(patchright.parent().unwrap()).unwrap();
+    std::fs::write(&patchright, r#"{"main":"index.cjs"}"#).unwrap();
+    std::fs::write(
+        patchright.with_file_name("index.cjs"),
+        "exports.chromium = {launchPersistentContext() { throw Error('La prueba no abre Chromium'); }};",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink(node, runtime.join("node")).unwrap();
+    let recipe = json!({
+        "manifest":{"id":"fixture","name":"Prueba","origin":"https://www.icloud.com","functions":[{
+            "name":"send","description":"Lee filas ficticias","parameters":{},"transport":"sequence",
+            "path":"/reminders/","result_type":"object","read_only":true,"workflow":{
+                "ready":{"selector":"main"},"startup":"browser",
+                "origins":["https://p121-ckdatabasews.icloud.com"],
+                "requests":[{"origin":"https://p121-ckdatabasews.icloud.com",
+                    "path":"/database/1/com.apple.reminders/production/private/records/query","phase":"interaction"}],
+                "steps":[{"action":"read","name":"rows","selector":"li"}]
+            }
+        }]},
+        "revision":1,"verified":{"send":{"revision":1}}
+    });
+    let plugins = dir.0.join("plugins");
+    std::fs::create_dir(&plugins).unwrap();
+    std::fs::write(plugins.join("fixture.json"), recipe.to_string()).unwrap();
+    let restore = dir.0.join("profile/.gennie-visible-restore");
+    std::fs::create_dir_all(restore.parent().unwrap()).unwrap();
+    std::fs::write(&restore, "restauración pendiente").unwrap();
+    controller.set_program_allowed(true);
+    let store = attempts::Store(db.clone());
+    let attempt = store.reserve(&metadata(), "run", None).unwrap()["id"]
+        .as_i64()
+        .unwrap();
+    store.finish(attempt, "transport_error").unwrap();
+
+    assert!(
+        controller
+            .recover_web_observation("fixture", "send", 1, &json!({}), Some(attempt))
+            .unwrap()
+    );
+    let page = controller.web_attempts("fixture", None).unwrap();
+    assert_eq!(page["total"], 0);
+    assert_eq!(page["recent_reviews"][0]["resolution"], "unknown");
+    assert_eq!(
+        std::fs::read_to_string(restore).unwrap(),
+        "restauración pendiente"
+    );
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+
 #[test]
 fn read_timeout_explains_why_an_attempt_is_pending_without_saving_private_data() {
     let db = db();
@@ -593,6 +713,50 @@ fn catalogue_mutation_and_review_cannot_cross_an_active_web_execution() {
     drop(execution);
     controller.stop().unwrap();
     db.close().unwrap();
+}
+
+#[test]
+fn chat_web_request_waits_for_active_attempt_and_rechecks_its_result() {
+    for (first_result, expected_calls, expected_status) in [
+        ("reported_success", 1, "ok"),
+        ("reported_failure", 0, "review_required"),
+    ] {
+        let (controller, db, dir) = fixture();
+        let log = dir.0.join("calls");
+        let script = SCRIPT.replace(
+            r#"{"status":"result_uncertain","message":"PRIVATE_FAILURE"}"#,
+            r#"{"status":"ok","data":{"checked":true}}"#,
+        );
+        *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(&script, &log));
+        let execution = controller.inner.web_execution_gate.lock().unwrap();
+        let store = attempts::Store(db.clone());
+        let active = store
+            .reserve_and_publish(&metadata(), "run", None, |id| {
+                controller.inner.active_web.store(id, Ordering::Release)
+            })
+            .unwrap();
+        let active_id = active["id"].as_i64().unwrap();
+        let mut request = request();
+        request["scope"] = json!("chat:fixture");
+        let (done, result) = std::sync::mpsc::channel();
+        let caller = controller.clone();
+        let thread = std::thread::spawn(move || done.send(caller.automate(request)).unwrap());
+        let early = result.recv_timeout(std::time::Duration::from_millis(150));
+        store.finish(active_id, first_result).unwrap();
+        controller.inner.active_web.store(0, Ordering::Release);
+        drop(execution);
+        thread.join().unwrap();
+        assert!(matches!(
+            early,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ));
+        let result = result.recv().unwrap().unwrap();
+        assert_eq!(result["status"], expected_status);
+        let calls = std::fs::read_to_string(&log).unwrap_or_default();
+        assert_eq!(calls.lines().count(), expected_calls);
+        controller.stop().unwrap();
+        db.close().unwrap();
+    }
 }
 #[test]
 fn journal_reservation_completion_and_review_failures_keep_a_safe_gate() {

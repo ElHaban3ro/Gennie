@@ -53,6 +53,15 @@ impl std::fmt::Display for BusyError {
 impl std::error::Error for BusyError {}
 
 #[derive(Debug)]
+pub struct AutomationPermissionRequired;
+impl std::fmt::Display for AutomationPermissionRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("El control de aplicaciones está desactivado en los ajustes del asistente")
+    }
+}
+impl std::error::Error for AutomationPermissionRequired {}
+
+#[derive(Debug)]
 pub struct ClosedPageError;
 impl std::fmt::Display for ClosedPageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -189,9 +198,7 @@ impl Controller {
     ) -> Result<Value> {
         context.check()?;
         if !self.inner.automation_allowed.load(Ordering::Acquire) {
-            return Err(
-                "El control de aplicaciones está desactivado en los ajustes del asistente".into(),
-            );
+            return Err(AutomationPermissionRequired.into());
         }
         if request["method"] == "upload"
             && request["files"]
@@ -505,7 +512,14 @@ impl Controller {
         if !self.inner.enabled.load(Ordering::Acquire) {
             return Err("El módulo de navegador está desactivado".into());
         }
-        if let Some(blocked) = self.web_gate(&request)? {
+        let chat_execution = request["method"] == "plugin_run"
+            && matches!(request["action"].as_str(), Some("run" | "verify"))
+            && request["scope"]
+                .as_str()
+                .is_some_and(|scope| scope.starts_with("chat:"));
+        if let Some(blocked) = self.web_gate(&request)?
+            && !(chat_execution && blocked["attempt"]["active"] == true)
+        {
             return Ok(blocked);
         }
         if request["method"] == "gmail_reconcile" {
@@ -622,6 +636,10 @@ impl Controller {
                     }
                 }
             };
+            // El intento que ocupaba el navegador pudo terminar sin un efecto confirmado.
+            if let Some(blocked) = self.web_gate(&request)? {
+                return Ok(blocked);
+            }
             let result = self.execute_web(&request, &session, &context);
             self.retire_unusable_session(&session);
             return result.map(|(value, _discard)| value);

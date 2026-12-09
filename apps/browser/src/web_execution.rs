@@ -61,6 +61,43 @@ impl Controller {
         page["recent_reviews"] = json!(self.attempt_store()?.reviews(plugin)?);
         Ok(page)
     }
+    /// Revalida la receta publicada sin abrir su sitio. Una consulta siguiente
+    /// conserva el diario del intento anterior aunque su resultado se haya perdido.
+    pub fn recover_web_observation(
+        &self,
+        plugin: &str,
+        function: &str,
+        revision: i64,
+        arguments: &Value,
+        attempt: Option<i64>,
+    ) -> Result<bool> {
+        let prepared = self.automate(json!({
+            "method":"plugin_run", "action":"inspect_read", "plugin_id":plugin,
+            "function_name":function, "expected_revision":revision, "arguments":arguments
+        }))?;
+        if prepared["status"] != "ready"
+            || prepared["executed"] != false
+            || prepared["plugin_id"] != plugin
+            || prepared["function_name"] != function
+            || prepared["revision"] != revision
+            || !is_controlled_read_preflight(&prepared)
+        {
+            return Ok(false);
+        }
+        let Ok(_execution) = self.inner.web_execution_gate.try_lock() else {
+            return Ok(false);
+        };
+        let store = self.attempt_store()?;
+        if let Some(id) = attempt {
+            if !store.close_interrupted_observation(plugin, function, revision, id)? {
+                return Ok(false);
+            }
+            self.execution_changed();
+        }
+        Ok(store
+            .pending_with_activity(plugin, Some(function), |_| false)?
+            .is_none())
+    }
     /// Operación humana local; no la publica ningún inventario de herramientas.
     pub fn reconcile_web(
         &self,

@@ -15,18 +15,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-// El mismo código se importa desde Node en sondas y se embebe en el helper release.
+// La URL data: del helper no resuelve imports relativos. Identificar cada
+// módulo por su ruta permite cambiar su lista de símbolos sin romper el arranque.
 fn worker_source() -> String {
-    include_str!("worker.mjs").replace(
-        "import { createWebPlugins } from './plugins.mjs';",
-        &include_str!("plugins.mjs").replace(
-            "import {validateReadFlow, executeReadFlow, readDefinitionSignature} from './read-flow.mjs';",
-            include_str!("read-flow.mjs"),
-        ).replace(
-            "import {validateWorkflow, executeWorkflow, guardedWorkflowSteps} from './workflow.mjs';",
-            include_str!("workflow.mjs"),
-        ),
-    )
+    let plugins = inline_module(
+        include_str!("plugins.mjs"),
+        "workflow.mjs",
+        include_str!("workflow.mjs"),
+    );
+    let plugins = inline_module(&plugins, "read-flow.mjs", include_str!("read-flow.mjs"));
+    inline_module(include_str!("worker.mjs"), "plugins.mjs", &plugins)
+}
+
+fn inline_module(source: &str, module: &str, contents: &str) -> String {
+    let import_path = format!(" from './{module}';");
+    let mut result = String::with_capacity(source.len() + contents.len());
+    for line in source.lines() {
+        let trimmed = line.trim();
+        result.push_str(
+            if trimmed.starts_with("import ") && trimmed.ends_with(&import_path) {
+                contents
+            } else {
+                line
+            },
+        );
+        result.push('\n');
+    }
+    result
 }
 
 fn worker_arguments(command: &mut Command, runtime: &Path, profile: &Path, mut source: &str) {

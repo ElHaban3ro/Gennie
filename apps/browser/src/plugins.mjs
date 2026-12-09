@@ -1,5 +1,5 @@
 // Recetas y bloques ejecutables reutilizables de plugins.
-import {validateWorkflow, executeWorkflow, guardedWorkflowSteps} from './workflow.mjs';
+import {validateWorkflow, executeWorkflow, guardedWorkflowSteps, iCloudRemindersObservation} from './workflow.mjs';
 import {validateReadFlow, executeReadFlow, readDefinitionSignature} from './read-flow.mjs';
 import * as pluginFs from 'node:fs/promises';
 import pluginPath from 'node:path';
@@ -722,7 +722,8 @@ function observationOnly(fn, manifest) {
   if (fn.transport === 'read_flow') {
     return fn.calls.every(call => observationOnly(manifest.functions.find(child => child.name === call.function), manifest));
   }
-  if (fn.workflow !== undefined) return fn.read_only === true && fn.workflow.startup !== 'browser' && !fn.workflow.requests?.length;
+  if (fn.workflow !== undefined) return iCloudRemindersObservation(manifest, fn)
+    || (fn.read_only === true && fn.workflow.startup !== 'browser' && !fn.workflow.requests?.length);
   return ['http','page','observe','gmail_inbox','gmail_print','gmail_importance','linkedin_conversations','linkedin_notifications'].includes(fn.transport) ||
     (fn.transport === 'sequence' && !fn.postcondition && Array.isArray(fn.steps) && fn.steps[0]?.action === 'navigate' &&
       (fn.read_only === true || (fn.selector !== undefined && ['array','string'].includes(fn.result_type) && fn.steps.slice(1).every(step=>['wait_visible','expect_text'].includes(step.action)))));
@@ -730,6 +731,12 @@ function observationOnly(fn, manifest) {
 
 function canComposeRead(fn) {
   return fn.workflow ? fn.read_only === true : observationOnly(fn);
+}
+function monitoringFields(fn) {
+  if (fn.result_type === 'array' && fn.fields) return Object.keys(fn.fields);
+  const collection = fn.workflow?.tracking?.collection;
+  const read = fn.workflow?.steps.find(step => step.action === 'read' && step.name === collection);
+  return Object.keys(read?.fields ?? {});
 }
 function guardedReadSteps(fn, manifest) {
   if (fn.transport === 'read_flow') {
@@ -1075,7 +1082,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return { status: 'deleted', plugin_id: record.manifest.id };
       }
       if (request.action === 'get') return { plugin: record };
-      if (!['run', 'verify', 'prepare', 'preflight', 'gmail_evidence', 'gmail_review'].includes(request.action)) pluginFail('invalid_plugin_arguments');
+      if (!['run', 'verify', 'prepare', 'preflight', 'inspect_read', 'gmail_evidence', 'gmail_review'].includes(request.action)) pluginFail('invalid_plugin_arguments');
       if (request.action === 'preflight' && !['run','verify'].includes(request.operation)) pluginFail('invalid_plugin_arguments');
       const fn = record.manifest.functions.find(fn => fn.name === request.function_name);
       if (!fn) return { status: 'function_not_found' };
@@ -1097,7 +1104,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return request.action==='gmail_evidence' ? gmailEvidence(context,args.id) : gmailReview(context,request.gmail_evidence);
       }
       if (request.action !== 'verify' && !(request.action === 'preflight' && request.operation === 'verify') && record.verified[fn.name]?.revision !== record.revision) return { status: 'verification_required', executed: false };
-      if (['prepare','preflight'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
+      if (['prepare','preflight','inspect_read'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(request.action === 'prepare' ? { monitoring_fields: monitoringFields(fn), monitoring_tracking: fn.workflow?.tracking } : {}), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
       let result;
       const interaction={started:false};
       try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction); }

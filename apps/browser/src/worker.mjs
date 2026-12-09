@@ -896,6 +896,10 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       if (idleError) { idleError = false; if (request?.method !== 'open') return { error: 'No se pudo cerrar o restaurar el navegador tras la inactividad.', code: 'idle_close_failed' }; }
       activeRequests++;
       try {
+        // La comprobación del encargo solo lee el catálogo publicado.
+        if (request?.method === 'plugin_run' && request.action === 'inspect_read') {
+          return await plugins.dispatch(request, signal);
+        }
         await withLifecycle(recoverIfNeeded);
         if (request?.method === 'plugin_run' && ['run', 'verify'].includes(request.action)) {
           const prepared = await plugins.dispatch({ ...request, operation: request.action, action: 'preflight' });

@@ -88,9 +88,10 @@ export function validateWorkflow(manifest, fn) {
   const tracking = flow.tracking;
   let tracksCollection = false;
   if (tracking !== undefined) {
-    fields(tracking, ['collection', 'key', 'identity'], ['collection', 'key', 'identity']);
+    fields(tracking, ['collection', 'key', 'identity', 'coverage'], ['collection', 'key', 'identity']);
     if (!readOnly || !id(tracking.collection) || !id(tracking.key)
-        || !['stable', 'visible'].includes(tracking.identity)) invalid();
+        || !['stable', 'visible'].includes(tracking.identity)
+        || (tracking.coverage !== undefined && !['window', 'complete'].includes(tracking.coverage))) invalid();
   }
   const visit = (steps, depth, item) => {
     if (depth > 5 || !Array.isArray(steps) || !steps.length || steps.length > 100) invalid();
@@ -140,8 +141,25 @@ export function guardedWorkflowSteps(fn) {
   return fn.workflow !== undefined && fn.read_only === true;
 }
 
+function iCloudRecordsRead(url) {
+  return url.protocol === 'https:' && !url.port && /^p\d+-ckdatabasews\.icloud\.com$/.test(url.hostname)
+    && /^\/database\/1\/com\.apple\.reminders\/production\/private\/records\/(query|lookup)$/.test(url.pathname);
+}
+
+export function iCloudRemindersObservation(manifest, fn) {
+  return manifest.origin === 'https://www.icloud.com' && /^\/reminders\/?$/.test(fn.path)
+    && guardedWorkflowSteps(fn) && (fn.workflow.requests ?? []).length > 0
+    && fn.workflow.requests.every(rule => iCloudRecordsRead(new URL(rule.path, rule.origin)));
+}
+
+function iCloudSessionStartup(url) {
+  return url.protocol === 'https:' && !url.port && /^(?:p\d+-)?setup\.icloud\.com$/.test(url.hostname)
+    && /^\/setup\/ws\/1\/(validate|accountLogin)$/.test(url.pathname);
+}
+
 export async function executeWorkflow(context, target, manifest, fn, args, signal, interaction) {
   const flow = fn.workflow, readOnly = fn.read_only === true;
+  const remindersObservation = iCloudRemindersObservation(manifest, fn);
   const tabs = new Map(), startupTabs = new Set(), blocked = [], pendingDialogs = new Set();
   const data = Object.create(null);
   const timeout = flow.timeout_ms ?? 15000;
@@ -219,7 +237,8 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
         try { subframe = request.frame().parentFrame() !== null; } catch { /* Documento sin frame propio todavía. */ }
       }
       const browserStartup = startup && flow.startup === 'browser' && method === 'POST' && !navigation
-        && ['xhr', 'fetch'].includes(request.resourceType());
+        && ['xhr', 'fetch'].includes(request.resourceType())
+        && (!remindersObservation || iCloudRecordsRead(url) || iCloudSessionStartup(url));
       const allowed = declared && (!navigation || url.origin === manifest.origin || subframe)
         && (safeMethod || knownRead || browserStartup || (!readOnly && !startup));
       if (allowed) {
@@ -228,7 +247,18 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
           interactionPostStarted = true;
           interaction.started = true;
         }
-        await route.continue();
+        if (remindersObservation && method === 'POST') {
+          let response;
+          try {
+            response = await route.fetch({ maxRedirects: 0, timeout });
+            if (response.status() >= 300 && response.status() < 400) await route.abort();
+            else await route.fulfill({ response });
+          } catch {
+            await route.abort().catch(() => {});
+          } finally {
+            await response?.dispose();
+          }
+        } else await route.continue();
       } else {
         if (blocked.length < 20) {
           const pathname = url.pathname.split('/').map(part => /^[a-zA-Z_-][a-zA-Z0-9_.-]{0,39}$/.test(part) ? part : (part ? ':segment' : '')).join('/');

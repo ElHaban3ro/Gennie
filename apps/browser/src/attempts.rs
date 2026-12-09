@@ -114,6 +114,37 @@ impl Store {
             if changed!=1 {return Err("El intento cambió o pertenece a otra revisión".into());} Ok(())
         })
     }
+    /// Archiva el resultado perdido de una lectura revalidada, sin atribuirle un efecto.
+    pub fn close_interrupted_observation(
+        &self,
+        plugin: &str,
+        function: &str,
+        revision: i64,
+        id: i64,
+    ) -> Result<bool> {
+        self.0.with_connection(|c| {
+            let changed = c.execute(
+                "UPDATE browser_web_attempts SET state='completed',
+                 closed_unconfirmed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                 WHERE id=?1 AND plugin_id=?2 AND function_name=?3 AND plugin_revision=?4
+                   AND candidate_id IS NULL AND operation='run' AND state='uncertain'
+                   AND reason IN ('transport_error','interrupted')",
+                params![id, plugin, function, revision],
+            )?;
+            if changed != 0 {
+                return Ok(true);
+            }
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM browser_web_attempts
+                 WHERE id=?1 AND plugin_id=?2 AND function_name=?3 AND plugin_revision=?4
+                   AND candidate_id IS NULL AND operation='run' AND state='completed'
+                   AND closed_unconfirmed_at IS NOT NULL AND reason IN ('transport_error','interrupted'))",
+                params![id, plugin, function, revision],
+                |r| r.get(0),
+            )?)
+        })
+    }
     pub fn close_deleted_unconfirmed(&self, plugin: &str) -> Result<usize> {
         if !identifier(plugin) {
             return Err("Referencia web inválida".into());
