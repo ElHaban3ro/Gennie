@@ -124,6 +124,16 @@ impl Policy {
     }
 }
 
+/// Otra llamada ocupa la función y esta solicitud no llegó a enviarse.
+#[derive(Debug)]
+pub struct TargetBusy;
+impl std::fmt::Display for TargetBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("La función del encargo sigue ocupada")
+    }
+}
+impl std::error::Error for TargetBusy {}
+
 /// Preparar valida sin efectos; ejecutar usa exactamente el destino/revisión reservados.
 pub trait Runtime: Send + Sync {
     fn guide_available(&self) -> Result<bool> {
@@ -569,12 +579,24 @@ impl Controller {
             store::Due::Advanced => return Ok(true),
             store::Due::Run(id, policy) => (id, policy),
         };
-        let prepare = self.0.runtime.prepare(&policy.target, &policy.arguments);
-        if prepare.as_ref().ok() != Some(&policy.route) {
-            self.0
-                .store
-                .finish_execution(run_id, "rejected", "preflight_failed", None, true)?;
-            return Ok(true);
+        match self.0.runtime.prepare(&policy.target, &policy.arguments) {
+            Ok(route) if route == policy.route => {}
+            Err(error) if error.is::<TargetBusy>() => {
+                self.0
+                    .store
+                    .finish_execution(run_id, "skipped", "target_busy", None, false)?;
+                return Ok(true);
+            }
+            _ => {
+                self.0.store.finish_execution(
+                    run_id,
+                    "rejected",
+                    "preflight_failed",
+                    None,
+                    true,
+                )?;
+                return Ok(true);
+            }
         }
         {
             let accepting = self
@@ -643,6 +665,7 @@ impl Controller {
                     });
                 ("uncertain", "effect_unconfirmed", reference, true)
             }
+            Err(error) if error.is::<TargetBusy>() => ("skipped", "target_busy", None, false),
             Err(_) => ("uncertain", "effect_unconfirmed", None, true),
         };
         self.0

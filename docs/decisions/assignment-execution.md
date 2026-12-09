@@ -58,6 +58,12 @@ La proyección de lectura upcoming_execution_times pertenece a Assignments: máx
 
 La función `gmail_inbox` se resuelve como vía web y exige autorización web vigente. Si el host confirma que un intento de lectura controlada terminó sin resultado y no requiere revisión, la ocurrencia se registra como `rejected` con código `controlled_read_failed`, sin afirmar éxito ni pedir una comprobación de efecto. No se repite esa ocurrencia inmediatamente; una política recurrente conserva sus próximas ocurrencias autorizadas. El detalle muestra «Lectura fallida» y la comunicación del bot no afirma que la ejecución estuviera pausada o no se enviara. Un programa o resultado sin clasificación confiable sigue siendo incierto y mantiene la revisión humana.
 
+### Solapamiento con otra ejecución web
+
+Si el navegador informa que la misma función tiene un intento activo, Encargos registra la ocurrencia que quedó sin enviar como `skipped` con código `target_busy`. Aplica durante la comprobación previa y también si la otra llamada llega entre esa comprobación y el despacho. El calendario conserva la siguiente ocurrencia que ya calculó, sin duplicar la lectura ni reintentar esa fecha. El aviso atribuye la omisión a la función ocupada. Un intento incierto, una reserva sin ejecución activa o un rechazo de permisos o de revisión conservan el bloqueo. Las políticas ya pausadas se reanudan mediante la configuración habitual.
+
+La regresión con reloj controlado reproduce la pausa anterior y verifica tres ocurrencias: lectura, omisión por solapamiento y siguiente lectura. El fixture del navegador distingue la llamada activa de su resultado incierto tras cancelar y confirma que la llamada bloqueada no llega al transporte. La suite del workspace se verificó en serie con 656 pruebas correctas y 75 optativas omitidas, sin usar la cuenta de iCloud.
+
 
 ## Activación desde el chat
 

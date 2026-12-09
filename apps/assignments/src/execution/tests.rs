@@ -7,6 +7,8 @@ struct Fake {
     guide_ready: AtomicBool,
     effects: AtomicUsize,
     uncertain: AtomicBool,
+    busy_preparing: AtomicBool,
+    busy_dispatching: AtomicBool,
     response: Mutex<Option<Value>>,
     accepted: Mutex<Vec<notices::Notice>>,
     notice_down: AtomicBool,
@@ -19,6 +21,8 @@ impl Default for Fake {
             guide_ready: AtomicBool::new(true),
             effects: AtomicUsize::new(0),
             uncertain: AtomicBool::new(false),
+            busy_preparing: AtomicBool::new(false),
+            busy_dispatching: AtomicBool::new(false),
             response: Mutex::new(None),
             accepted: Mutex::new(Vec::new()),
             notice_down: AtomicBool::new(false),
@@ -58,9 +62,15 @@ impl Runtime for Fake {
         Ok(())
     }
     fn prepare(&self, _: &Target, _: &Value) -> Result<Route> {
+        if self.busy_preparing.load(Ordering::SeqCst) {
+            return Err(TargetBusy.into());
+        }
         Ok(Route::Http)
     }
     fn execute(&self, _: &Target, _: &Value) -> Result<Value> {
+        if self.busy_dispatching.load(Ordering::SeqCst) {
+            return Err(TargetBusy.into());
+        }
         self.effects.fetch_add(1, Ordering::SeqCst);
         if let Some((entered, resume)) = self.pause.lock().unwrap().take() {
             entered.send(()).unwrap();
@@ -338,6 +348,45 @@ fn occurrence_is_reserved_once_and_rollback_of_clock_never_repeats_it() {
     assert_eq!(runs(&c, pid)["runs"].as_array().unwrap().len(), 2);
     assert_eq!(policies(&c, id)["policies"][0]["enabled"], true);
 }
+#[test]
+fn overlapping_web_read_skips_one_occurrence_and_the_next_still_runs() {
+    for during_prepare in [true, false] {
+        let (c, clock, runtime, reference) = setup();
+        let busy = if during_prepare {
+            &runtime.busy_preparing
+        } else {
+            &runtime.busy_dispatching
+        };
+        let id = reference.id;
+        let policy = c.configure(configuration(reference)).unwrap();
+        let pid = policy["id"].as_str().unwrap();
+
+        clock.fetch_add(60, Ordering::SeqCst);
+        assert!(c.step().unwrap());
+
+        busy.store(true, Ordering::SeqCst);
+        clock.fetch_add(60, Ordering::SeqCst);
+        assert!(c.step().unwrap());
+        let next = &policies(&c, id)["policies"][0];
+        assert_eq!(next["state"], "active");
+        assert_eq!(
+            next["next_at"],
+            schedule::utc(clock.load(Ordering::SeqCst) + 60).unwrap()
+        );
+        let skipped = &runs(&c, pid)["runs"][0];
+        assert_eq!(skipped["state"], "skipped");
+        assert_eq!(skipped["code"], "target_busy");
+        assert_eq!(runtime.effects.load(Ordering::SeqCst), 1);
+
+        busy.store(false, Ordering::SeqCst);
+        clock.fetch_add(60, Ordering::SeqCst);
+        assert!(c.step().unwrap());
+        assert!(!c.step().unwrap());
+        assert_eq!(runs(&c, pid)["runs"][0]["state"], "succeeded");
+        assert_eq!(runtime.effects.load(Ordering::SeqCst), 2);
+    }
+}
+
 #[test]
 fn missed_policy_coalesces_or_skips_without_a_backlog() {
     for latest in [false, true] {

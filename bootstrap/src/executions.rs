@@ -76,6 +76,20 @@ fn request(target: &Target, arguments: &Value, prepare: bool) -> Value {
         }
     }
 }
+impl Host {
+    fn request_target(&self, target: &Target, arguments: &Value, prepare: bool) -> Result<Value> {
+        let result = self.plugins.request(request(target, arguments, prepare))?;
+        if matches!(target, Target::Web { .. })
+            && result["status"] == "review_required"
+            && result["executed"] == false
+            && result["attempt"]["state"] == "running"
+            && result["attempt"]["active"] == true
+        {
+            return Err(gennie_assignments::execution::TargetBusy.into());
+        }
+        Ok(result)
+    }
+}
 impl Runtime for Host {
     fn guide_available(&self) -> Result<bool> {
         self.guide.as_ref().map_or(Ok(false), |g| g.available())
@@ -146,7 +160,7 @@ impl Runtime for Host {
             })
     }
     fn prepare(&self, target: &Target, arguments: &Value) -> Result<Route> {
-        let prepared = self.plugins.request(request(target, arguments, true))?;
+        let prepared = self.request_target(target, arguments, true)?;
         if prepared["status"] != "ready" {
             return Err("La función necesita parámetros, permisos o una revisión vigente antes de programarse".into());
         }
@@ -169,7 +183,7 @@ impl Runtime for Host {
         }
     }
     fn execute(&self, target: &Target, arguments: &Value) -> Result<Value> {
-        self.plugins.request(request(target, arguments, false))
+        self.request_target(target, arguments, false)
     }
 }
 
