@@ -155,7 +155,7 @@ impl Store {
             )?;
             let latest = version(c, &id, latest)?;
             Ok(state == "succeeded"
-                && original.contextual_notice
+                && (original.contextual_notice || original.contextual_follow_up())
                 && original.delivery.as_ref() == Some(destination)
                 && current(c, &original)?
                 && serde_json::to_value(&original)? == serde_json::to_value(&latest)?)

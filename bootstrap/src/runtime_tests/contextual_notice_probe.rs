@@ -79,6 +79,7 @@ fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
         observation: Some(case.observation.clone()),
         observation_truncated: false,
         guidance: Some(gennie_assignments::execution::notices::Guidance {
+            use_remote_guide: true,
             objective: case.request.clone(),
             scope: "Datos ficticios de esta solicitud".into(),
             signals: vec![],

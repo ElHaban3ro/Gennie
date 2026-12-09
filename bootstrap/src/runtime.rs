@@ -937,6 +937,30 @@ impl Backend {
                     });
                 let mut assignment_tools =
                     gennie_assignments::tools_with_origin(assignments.clone(), chat_origin.clone());
+                if active.contains("plugins") && active.contains("browser") {
+                    let service = plugins.clone();
+                    let records = assignments.clone();
+                    let origin = chat_origin.clone();
+                    assignment_tools.push(gennie_mcp::Tool {
+                        definition: serde_json::json!({
+                            "name": "assignments_prepare",
+                            "description": "Prepara en segundo plano las fuentes web de un encargo vigente. Usa esta herramienta, después de guardar el encargo, si el usuario pidió ejecutarlo y falta un método verificado. Conserva asociación con el encargo y chat, para vincular y programar lo ya autorizado tras publicar. Llama una sola vez y permite que el chat continúe. No ejecuta el encargo.",
+                            "inputSchema": {"type":"object","properties":{"id":{"type":"integer","minimum":1},"expected_revision":{"type":"integer","minimum":1}},"required":["id","expected_revision"],"additionalProperties":false}
+                        }),
+                        call: Box::new(move |input| {
+                            origin()?.ok_or("Falta el chat de origen del encargo")?;
+                            let id = input["id"].as_i64().filter(|id| *id > 0).ok_or("Encargo inválido")?;
+                            let record = records.get(id)?;
+                            if input["expected_revision"].as_u64() != Some(u64::from(record.revision))
+                                || record.document.status != gennie_assignments::Status::Active
+                                || !record.document.authorization.as_ref().is_some_and(|auth| auth.allowed_routes.contains(&gennie_assignments::Route::Web))
+                            {
+                                return Err("El encargo cambió, está pausado o no tiene autorización web".into());
+                            }
+                            service.prepare_assignment(&serde_json::to_value(&record)?, None)
+                        }),
+                    });
+                }
                 if active.contains("llm") {
                     let slot = chat_executions.clone();
                     assignment_tools.extend(gennie_assignments::execution::chat::tools(

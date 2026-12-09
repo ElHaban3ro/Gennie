@@ -8,6 +8,7 @@ fn fixture() -> (Database, Arc<crate::notices::tests::Journal>, Update) {
     update.reference.state = "succeeded".into();
     update.code = "reported_success".into();
     update.guidance = Some(Guidance {
+        use_remote_guide: true,
         objective: "Detectar cambios útiles".into(),
         scope: "Solo novedades de esta fuente".into(),
         signals: vec!["¿Cambió algo que requiera ayuda?".into()],
@@ -606,4 +607,24 @@ fn permission_read_failure_keeps_prepared_text_for_a_later_check_without_inferen
     )
     .unwrap();
     assert_eq!(messages(&db), 1);
+}
+
+#[test]
+fn contextual_chat_follow_up_does_not_call_the_remote_guide() {
+    let (db, journal, mut update) = fixture();
+    update.guidance.as_mut().unwrap().use_remote_guide = false;
+    Store(db.clone()).accept(&update).unwrap();
+    let guide: GuideFactory = Arc::new(TestGuide {
+        permitted: Box::new(|_| Ok(true)),
+        prepare: Box::new(|_| panic!("El seguimiento del bot no debe consultar a la guía remota")),
+    });
+    let render = |_: &Settings, _: &str, input: &str, output| -> Result<String> {
+        let input: Value = serde_json::from_str(input)?;
+        assert_eq!(output, crate::codex::ScopedOutput::ContextualDecision);
+        assert!(input["guide_advice"].is_null());
+        Ok(r#"{"action":"ask","reason":"Se observó un vencimiento","message":"¿Completaste esta tarea?"}"#.into())
+    };
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
+    assert_eq!(messages(&db), 1);
+    assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
 }

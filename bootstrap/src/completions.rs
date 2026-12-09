@@ -174,7 +174,7 @@ fn tools(
     registry.register(tools)?;
     Ok(CompletionTools {
         registry,
-        context: json!({"assignment":record,"plugin_id":update.plugin_id,"job_id":update.job_id,"instruction":"Consulta el catálogo real y el encargo. Vincula únicamente el método verificado. Completa solo la programación ya solicitada y autorizada; no hagas consultas a la cuenta ahora."}),
+        context: json!({"assignment":record,"plugin_id":update.plugin_id,"job_id":update.job_id,"instruction":"Consulta el catálogo real y el encargo. Vincula únicamente el método verificado. Si el encargo tiene follow_up y una cadencia en preparation.interval_minutes, activa trigger=preparation para el seguimiento por cambios. Usa trigger=delivery para una entrega a hora acordada. Completa solo la programación ya solicitada y autorizada; no hagas consultas a la cuenta ahora."}),
     })
 }
 

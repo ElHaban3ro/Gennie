@@ -1837,6 +1837,10 @@ fn instructions(settings: &Settings, tool_names: &[String]) -> String {
     text.push_str("\n\nCapacidades de esta sesión, derivadas de las herramientas registradas y los permisos vigentes; no son una autorización general para actuar:\n");
     text.push_str(&session_capabilities(settings, tool_names).to_string());
     text.push_str("\nPara una captura del escritorio pedida por el usuario, usa screen_capture si aparece como disponible en las capacidades actuales. Si falta o falla, informa de la causa conocida. No uses comandos ni herramientas de conversaciones anteriores como sustituto. Si es una captura de una página de Gennie Web, usa browser_screenshot.");
+    if settings.local_actions && tool_names.iter().any(|name| name == "assignments_prepare") {
+        text.push_str("\n\n");
+        text.push_str(include_str!("continuous-web-instructions.md"));
+    }
     if !settings.local_actions {
         text.push_str(
             " No controles la interfaz de otras aplicaciones, tampoco mediante comandos.",

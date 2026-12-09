@@ -66,7 +66,7 @@ pub fn tools(provider: Provider, origin: ScopedOrigin) -> Vec<Tool> {
     let activation = Tool {
         definition: definition(
             "assignments_execution_activate",
-            "Activa o reconfigura la ejecución local de un encargo por petición del usuario desde este chat. Una petición aceptada de informe periódico con horario autoriza completar el flujo sin pedir que vaya a Encargos: registra, prepara/verifica, vincula method y activa aquí. Consulta antes assignments_get, el catálogo del plugin y assignments_execution_policies; usa sus revisiones reales. No inventes parámetros ni funciones. El host fija los avisos a esta sesión, no aceptas un destino arbitrario. Reutiliza el horario del documento; esta llamada no ejecuta la función ahora. Por defecto trigger=delivery, misfire=skip_missed, retraso máximo=5 minutos, DST=earlier/skip, sin vencimiento. Puedes fijar estas opciones según lo acordado. Confirma activación y próxima fecha solo tras éxito; Gennie debe permanecer abierto. Función no verificada, permisos ausentes, método pendiente o incertidumbre previa impiden activar. No es una herramienta para reconciliar efectos inciertos. Si el constructor sigue trabajando, termina este turno y deja libre el chat: la continuación en segundo plano completará la activación autorizada cuando se publique el plugin. No confundas registro o publicación con activación.",
+            "Activa o reconfigura la ejecución local de un encargo por petición del usuario desde este chat. Una petición aceptada de informe periódico con horario autoriza completar el flujo sin pedir que vaya a Encargos: registra, prepara/verifica, vincula method y activa aquí. Consulta antes assignments_get, el catálogo del plugin y assignments_execution_policies; usa sus revisiones reales. No inventes parámetros ni funciones. El host fija los avisos a esta sesión, no aceptas un destino arbitrario. Reutiliza el horario del documento; esta llamada no ejecuta la función ahora. Para acompañamiento continuo con follow_up e interval_minutes, usa trigger=preparation: revisa al ritmo guardado y el bot decide si hace falta avisar. Para entregas a una hora concreta usa trigger=delivery. Por defecto misfire=skip_missed, retraso máximo=5 minutos, DST=earlier/skip, sin vencimiento. Puedes fijar estas opciones según lo acordado. Confirma activación y próxima fecha solo tras éxito; Gennie debe permanecer abierto. Función no verificada, permisos ausentes, método pendiente o incertidumbre previa impiden activar. No es una herramienta para reconciliar efectos inciertos. Si el constructor sigue trabajando, termina este turno y deja libre el chat: la continuación en segundo plano completará la activación autorizada cuando se publique el plugin. No confundas registro o publicación con activación.",
             json!({
                 "assignment":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"instance_id":{"type":"string","minLength":32,"maxLength":32},"revision":{"type":"integer","minimum":1}},"required":["id","instance_id","revision"],"additionalProperties":false},
                 "expected_policy_revision":{"type":"integer","minimum":0},
@@ -87,11 +87,20 @@ pub fn tools(provider: Provider, origin: ScopedOrigin) -> Vec<Tool> {
             let request: Activation = serde_json::from_value(value)?;
             let controller = activate()?;
             let delivery = destination(&controller, &activate_origin)?;
-            let mut result = controller.request(json!({"action":"configure","configuration": Configure {
-                contextual_notice:false, assignment:request.assignment, expected_policy_revision:request.expected_policy_revision,
-                trigger:request.trigger, dst:request.dst, target:request.target, arguments:request.arguments,
-                misfire:request.misfire,max_lateness_minutes:request.max_lateness_minutes,until:request.until,enabled:true,delivery:Some(delivery),
-            }}))?;
+            let mut result = controller.configure_from_chat(Configure {
+                contextual_notice: false,
+                assignment: request.assignment,
+                expected_policy_revision: request.expected_policy_revision,
+                trigger: request.trigger,
+                dst: request.dst,
+                target: request.target,
+                arguments: request.arguments,
+                misfire: request.misfire,
+                max_lateness_minutes: request.max_lateness_minutes,
+                until: request.until,
+                enabled: true,
+                delivery: Some(delivery),
+            })?;
             result["execution_activated"] = json!(true);
             Ok(result)
         }),

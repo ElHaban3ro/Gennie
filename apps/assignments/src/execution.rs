@@ -100,6 +100,8 @@ pub struct Configure {
 pub struct Policy {
     #[serde(default)]
     pub contextual_notice: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    chat_follow_up: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<notices::Delivery>,
     pub assignment: Baseline,
@@ -112,6 +114,15 @@ pub struct Policy {
     pub max_lateness_minutes: u32,
     pub until: Option<String>,
 }
+impl Policy {
+    fn contextual_follow_up(&self) -> bool {
+        self.chat_follow_up
+            && self.delivery.is_some()
+            && self.assignment.document.follow_up.is_some()
+            && self.trigger == Trigger::Preparation
+    }
+}
+
 /// Preparar valida sin efectos; ejecutar usa exactamente el destino/revisión reservados.
 pub trait Runtime: Send + Sync {
     fn guide_available(&self) -> Result<bool> {
@@ -416,6 +427,14 @@ impl Controller {
         Ok(result)
     }
     fn configure(&self, request: Configure) -> Result<Value> {
+        self.configure_policy(request, false)
+    }
+    fn configure_from_chat(&self, request: Configure) -> Result<Value> {
+        let result = self.configure_policy(request, true)?;
+        let _ = self.0.wake.try_send(());
+        Ok(result)
+    }
+    fn configure_policy(&self, request: Configure, from_chat: bool) -> Result<Value> {
         if request.enabled && !self.0.runner_active {
             return Err("Activa Plugins para habilitar el ejecutor periódico".into());
         }
@@ -503,6 +522,10 @@ impl Controller {
         }
         let policy = Policy {
             contextual_notice: request.contextual_notice,
+            chat_follow_up: from_chat
+                && request.trigger == Trigger::Preparation
+                && request.delivery.is_some()
+                && record.document.follow_up.is_some(),
             delivery: request.delivery,
             assignment: record.into(),
             trigger: request.trigger,

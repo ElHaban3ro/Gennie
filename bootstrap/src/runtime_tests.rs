@@ -1858,6 +1858,7 @@ fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_with
         observation: Some("Observación ficticia".into()),
         observation_truncated: false,
         guidance: Some(gennie_assignments::execution::notices::Guidance {
+            use_remote_guide: true,
             objective: "Consultar novedades de prueba".into(),
             scope: "Fuente de prueba".into(),
             signals: vec![],

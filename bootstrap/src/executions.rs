@@ -115,6 +115,7 @@ impl Runtime for Host {
             .accept_execution_notice(&gennie_llm::notices::Update {
                 guidance: notice.guidance.as_ref().map(|g| {
                     gennie_llm::notices::guidance::Guidance {
+                        use_remote_guide: g.use_remote_guide,
                         objective: g.objective.clone(),
                         scope: g.scope.clone(),
                         signals: g.signals.clone(),

@@ -30,9 +30,15 @@ impl Delivery {
         Ok(())
     }
 }
+fn remote_guide_default() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Guidance {
+    #[serde(default = "remote_guide_default")]
+    pub use_remote_guide: bool,
     pub objective: String,
     pub scope: String,
     pub signals: Vec<String>,
@@ -118,10 +124,10 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
             |r| r.get::<_, String>(0),
         )
         .map(|s| serde_json::from_str(&s))??;
-    let Some(destination) = policy.delivery else {
+    let Some(destination) = policy.delivery.clone() else {
         return Ok(());
     };
-    let guidance = if policy.contextual_notice {
+    let guidance = if policy.contextual_notice || policy.contextual_follow_up() {
         let follow = policy
             .assignment
             .document
@@ -129,6 +135,7 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
             .as_ref()
             .ok_or("Faltan los criterios de seguimiento consentidos")?;
         Some(Guidance {
+            use_remote_guide: policy.contextual_notice,
             objective: policy.assignment.document.description.clone(),
             scope: follow.scope.clone(),
             signals: follow.signals.clone(),

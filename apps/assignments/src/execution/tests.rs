@@ -1026,3 +1026,38 @@ fn chat_activation_cannot_bypass_document_changes_or_uncertain_effects() {
         .is_err()
     );
 }
+
+#[test]
+fn preparation_delivers_contextual_history_to_its_bot_without_remote_guide() {
+    let (controller, clock, runtime, reference) = setup();
+    let mut row = controller.0.store.get(reference.id).unwrap();
+    row.document.follow_up = Some(crate::FollowUpPolicy {
+        scope: "Fuente ficticia".into(),
+        signals: vec!["Tareas nuevas".into()],
+        decision_guidance: "Pregunta solo por una novedad útil".into(),
+        action_scope: None,
+    });
+    let row = controller
+        .0
+        .store
+        .update(reference.id, row.revision, row.document)
+        .unwrap();
+    let mut configuration = configuration(reference);
+    configuration.assignment.revision = row.revision;
+    runtime.guide_ready.store(false, Ordering::SeqCst);
+    let destination = runtime.notice_origin(None).unwrap();
+    configuration.delivery = Some(destination.clone());
+    controller.configure_from_chat(configuration).unwrap();
+    clock.fetch_add(60, Ordering::SeqCst);
+    assert!(controller.step().unwrap());
+    let notice = controller.0.store.next_execution_notice().unwrap().unwrap();
+    let guidance = notice.guidance.unwrap();
+    assert!(!guidance.use_remote_guide);
+    assert!(
+        controller
+            .0
+            .store
+            .contextual_notice_permitted(notice.run_id, &destination)
+            .unwrap()
+    );
+}
