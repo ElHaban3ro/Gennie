@@ -16,11 +16,15 @@ if 'action' in schema['properties']:
     action = sys.argv[1]
     assert action in schema['properties']['action']['enum']
     assert schema['properties']['message']['type'] == ['string', 'null']
-    output.update(action=action, reason='Necesidad concreta según el acuerdo')
+    output.update(action=action, reason='Necesidad concreta según el acuerdo', follow_up_to=None)
     if action == 'record': output['message'] = None
 assert set(output) == set(schema['properties'])
 def emit(value): print(json.dumps(value), flush=True)
 emit({'id': request['id'], 'result': {'turn': {'id': 'fixture-turn'}}})
+def usage(turn, n):
+    emit({'method': 'thread/tokenUsage/updated', 'params': {'threadId': params['threadId'], 'turnId': turn, 'tokenUsage': {'total': {'inputTokens': 999}, 'last': {'inputTokens': n, 'outputTokens': 8}}}})
+usage('fixture-turn', 41)
+usage('unrelated-turn', 1000)
 emit({'method': 'item/completed', 'params': {'threadId': params['threadId'], 'turnId': 'fixture-turn', 'item': {'type': 'agentMessage', 'id': 'reply', 'text': json.dumps(output)}}})
 emit({'method': 'turn/completed', 'params': {'turn': {'id': 'fixture-turn', 'status': 'completed'}}})
 "#;
@@ -60,7 +64,18 @@ emit({'method': 'turn/completed', 'params': {'turn': {'id': 'fixture-turn', 'sta
         cancellation: None,
         ticket: None,
     };
-    let result = session.render_scoped_turn("isolated-bot", prompt, output);
+    let result = session
+        .render_scoped_turn_with_timeout("isolated-bot", prompt, output, 5, false)
+        .map(|(text, usage)| {
+            assert_eq!(
+                usage,
+                ReportedTokens {
+                    input: Some(41),
+                    output: Some(8)
+                }
+            );
+            text
+        });
     drop(session);
     assert!(cleanup.0.lock().unwrap().is_none());
     result

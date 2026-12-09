@@ -84,6 +84,70 @@ pub struct Candidate {
     pub questions: Vec<String>,
     pub document: Option<Document>,
 }
+
+/// Registra una pregunta local sobre el alcance a partir de una novedad ya evaluada.
+pub(crate) fn queue_action_review(
+    db: &SqliteConnection,
+    event: i64,
+    assignment: &Baseline,
+    destination: &crate::execution::notices::Delivery,
+) -> Result<i64> {
+    let request = Begin {
+        request_key: format!("monitoring-action:{event}"),
+        assignments: vec![Reference {
+            id: assignment.id,
+            revision: assignment.revision,
+            instance_id: assignment.instance_id.clone(),
+        }],
+        origin: Origin {
+            conversation_id: destination.conversation_id,
+            epoch: destination.epoch,
+        },
+        instructions: "Revisar si una novedad justifica autorizar otra acción para este encargo."
+            .into(),
+        use_guide: false,
+    };
+    let scope = Scope {
+        initial_instructions: None,
+        editable_ids: None,
+        origin: request.origin.clone(),
+        assignments: vec![assignment.clone()],
+        instructions: request.instructions.clone(),
+        use_guide: false,
+    };
+    let candidate = Candidate {
+        assignment_id: assignment.id,
+        title: "Revisar acciones del seguimiento".into(),
+        rationale:
+            "La valoración señaló que conviene revisar el alcance de las acciones acordadas.".into(),
+        expected_benefit:
+            "Acordar la función, sus parámetros y su destinatario antes de autorizar un efecto."
+                .into(),
+        related_ids: vec![],
+        document: None,
+        questions: vec![
+            "¿Qué acción, en qué casos y con qué destinatario quieres autorizar para este encargo?"
+                .into(),
+        ],
+    };
+    let id: String = db.query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
+    db.execute(
+        "INSERT INTO assignment_reviews(id,request_key,request,scope,state,submission)
+        VALUES(?1,?2,?3,?4,'ready',?5)",
+        params![
+            id,
+            request.request_key,
+            serde_json::to_string(&request)?,
+            serde_json::to_string(&scope)?,
+            serde_json::to_string(&[&candidate])?
+        ],
+    )?;
+    db.execute(
+        "INSERT INTO assignment_proposals(review_id,ordinal,candidate) VALUES(?1,0,?2)",
+        params![id, serde_json::to_string(&candidate)?],
+    )?;
+    Ok(db.last_insert_rowid())
+}
 fn invalid_proposal_input(index: usize, field: &str, reason: &str) -> String {
     format!(
         "invalid_proposal_input: proposals[{index}].{field}: {reason}. No se guardó este lote ni se consultó la guía en este envío. Corrige el lote completo solo si la revisión sigue esperando borradores; no elimines elementos ni inventes valores."
@@ -225,6 +289,9 @@ impl Store {
             let assignments=request.assignments.iter().map(|reference| {
                 let row=read(&tx,reference.id)?;
                 if row.instance_id!=reference.instance_id || row.revision!=reference.revision {return Err("El encargo cambió desde que abriste la selección".into());}
+                if row.document.monitoring.is_some() && row.document.method.is_none() {
+                    return Err("Vincula primero el método del seguimiento acordado; después abre la revisión de la ampliación".into());
+                }
                 Ok(Baseline::from(row))
             }).collect::<Result<Vec<_>>>()?;
             let scope=Scope {initial_instructions:None,editable_ids:None,origin:request.origin.clone(),assignments,instructions:request.instructions.clone(),use_guide:request.use_guide};
@@ -332,14 +399,16 @@ impl Store {
             }
             if let Some(document) = &mut candidate.document {
                 self.validate(document)?;
-                if &s
+                let baseline = &s
                     .assignments
                     .iter()
                     .find(|a| a.id == candidate.assignment_id)
                     .ok_or("Encargo ausente")?
-                    .document
-                    == document
-                {
+                    .document;
+                if let Some(plan) = &document.monitoring {
+                    plan.validate_provider_change(baseline.monitoring.as_ref())?;
+                }
+                if baseline == document {
                     return Err("La propuesta no cambia el encargo".into());
                 }
             }
@@ -392,8 +461,12 @@ impl Store {
                 if !current(&tx,&review_id,&s)? {return Err("Los encargos cambiaron; revisa una propuesta nueva".into());}
                 let document=candidate.document.ok_or("No hay cambios para aplicar")?;
                 let baseline=s.assignments.iter().find(|a|a.id==candidate.assignment_id).ok_or("Encargo no incluido")?;
+                if let Some(plan)=&document.monitoring {plan.validate_provider_change(baseline.document.monitoring.as_ref())?;}
                 let changed=tx.execute("UPDATE assignments SET document=?2,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND instance_id=?3 AND revision=?4",params![candidate.assignment_id,serde_json::to_string(&document)?,baseline.instance_id,baseline.revision])?;
                 if changed!=1 {return Err("El encargo cambió antes de confirmar".into());}
+                if baseline.document.monitoring.is_some() {
+                    crate::monitoring::work::cancel_pending(&tx, &baseline.instance_id, true)?;
+                }
                 Some(read(&tx,candidate.assignment_id)?.revision)
             } else {None};
             tx.execute("UPDATE assignment_proposals SET resolution=?2,applied_revision=?3,resolved_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![proposal_id,requested,revision])?;

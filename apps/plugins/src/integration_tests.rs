@@ -608,6 +608,7 @@ fn real_builder_runs_comparison_fixture() {
         write_files: settings_value["write_files"].as_bool().unwrap(),
         run_commands: settings_value["run_commands"].as_bool().unwrap(),
         local_actions: settings_value["local_actions"].as_bool().unwrap(),
+        ..Settings::default()
     };
     let root = std::env::temp_dir().join(format!(
         "gennie-comparison-{}-{}",

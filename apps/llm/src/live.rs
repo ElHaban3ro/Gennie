@@ -125,6 +125,11 @@ impl Session {
         if stop.load(Ordering::Acquire) {
             return Ok(());
         }
+        if self.settings.provider()? != gennie_configs::conversation::Provider::Codex {
+            return Err(
+                "La voz en tiempo real de Codex requiere el proveedor Codex con ChatGPT".into(),
+            );
+        }
         let mut request = json!({
             "threadId":self.thread_id, "model":"gpt-live-1-codex", "version":"v3",
             "outputModality":"audio", "transport":{"type":"webrtc","sdp":offer},

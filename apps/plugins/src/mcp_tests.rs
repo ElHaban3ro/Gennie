@@ -791,12 +791,11 @@ fn scheduled_preflight_validates_locally_without_transport_or_attempt_reservatio
         .unwrap();
     assert_eq!(ready["status"], "ready");
     assert_eq!(ready["executed"], false);
-    assert_eq!(
-        service
-            .prepare_execution("fixture", "echo", revision, json!({}))
-            .unwrap()["status"],
-        "invalid_arguments"
-    );
+    let missing = service
+        .prepare_execution("fixture", "echo", revision, json!({}))
+        .unwrap();
+    assert_eq!(missing["status"], "invalid_arguments");
+    assert_eq!(missing["fields"], json!([{"name":"text"}]));
     assert_eq!(
         service
             .prepare_execution("fixture", "echo", revision - 1, json!({"text":"fixture"}))

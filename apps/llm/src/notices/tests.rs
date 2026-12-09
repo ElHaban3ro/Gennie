@@ -65,6 +65,7 @@ pub(super) fn fixture() -> (Database, Arc<Journal>, Update) {
         commits: AtomicUsize::new(0),
     });
     let update = Update {
+        template: None,
         event_key: "assignment-execution:9".into(),
         origin: Origin {
             conversation_id: 3,
@@ -73,6 +74,7 @@ pub(super) fn fixture() -> (Database, Arc<Journal>, Update) {
             provider_thread: Some("origin".into()),
         },
         reference: Reference {
+            novelty: None,
             assignment_id: 4,
             instance_id: "a".repeat(32),
             policy_id: "policy-fixture".into(),
@@ -98,6 +100,111 @@ fn messages(db: &Database) -> Vec<String> {
     })
     .unwrap()
 }
+
+struct EscalationPermission(bool);
+
+impl guidance::Guide for EscalationPermission {
+    fn prepare(&self, _: &Update) -> Result<guidance::GuideInvocation> {
+        panic!("El escalamiento ya tiene decisión del Guía")
+    }
+    fn permitted(&self, _: &Update) -> Result<bool> {
+        panic!("El escalamiento comprueba su propia autorización")
+    }
+    fn escalation_permitted(&self, _: &SqliteConnection, _: &Update) -> Result<bool> {
+        Ok(self.0)
+    }
+}
+
+fn escalation_fixture() -> (Database, Arc<Journal>, Update) {
+    let (db, journal, mut update) = fixture();
+    update.event_key = "assignment-escalation:4".into();
+    update.code = "monitoring_escalated".into();
+    update.state = "succeeded".into();
+    update.reference.state = update.state.clone();
+    update.reference.novelty = Some(Novelty {
+        kind: "semantic".into(),
+        id: 4,
+        asked: false,
+    });
+    update.observation = Some(json!({"criterio":"Urgencia acordada","novedad":{"body":"CUARTO_MENSAJE","thread_excerpt":"HILO_DEL_CUARTO"}}).to_string());
+    (db, journal, update)
+}
+
+#[test]
+fn escalation_uses_one_scoped_bot_turn_and_keeps_only_its_receipt() {
+    let (db, journal, update) = escalation_fixture();
+    let store = Store(db.clone());
+    store.accept(&update).unwrap();
+    store.accept(&update).unwrap();
+    let calls = AtomicUsize::new(0);
+    let render = |_: &Settings, instructions: &str, input: &str, output| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(output, crate::codex::ScopedOutput::Message);
+        assert!(instructions.contains("No tienes herramientas"));
+        assert!(instructions.contains("Empieza por lo que observaste"));
+        let input: serde_json::Value = serde_json::from_str(input).unwrap();
+        assert_eq!(
+            input["origin_context"][0]["text"],
+            "Solo la sesión de origen"
+        );
+        assert_eq!(
+            input["escalation"]["novedad"],
+            json!({"body":"CUARTO_MENSAJE","thread_excerpt":"HILO_DEL_CUARTO"})
+        );
+        assert_eq!(input["escalation"]["criterio"], "Urgencia acordada");
+        Ok(json!({"message":"La novedad requiere atención."}).to_string())
+    };
+    let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true));
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
+    store.recover().unwrap();
+    store.accept(&update).unwrap();
+    assert!(
+        !step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(messages(&db), vec!["La novedad requiere atención."]);
+    db.with_connection(|c| {
+        let (state, payload, reserved): (String, Option<String>, bool) = c.query_row(
+            "SELECT state,json_extract(document,'$.observation'),render_attempted_at IS NOT NULL FROM llm_execution_notices", [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        assert_eq!(state, "delivered");
+        assert_eq!(payload, None);
+        assert!(reserved);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn unavailable_or_interrupted_escalation_never_replays_the_bot_turn() {
+    let (db, journal, update) = escalation_fixture();
+    let store = Store(db.clone());
+    assert!(!store.accept_when(&update, |_| Ok(false)).unwrap());
+    assert!(store.next().unwrap().is_none());
+    store.accept(&update).unwrap();
+    let render =
+        |_: &Settings, _: &str, _: &str, _| -> Result<String> { panic!("No debe llamar al bot") };
+    let denied: guidance::GuideFactory = Arc::new(EscalationPermission(false));
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&denied)).unwrap());
+    let mut next = update;
+    next.event_key = "assignment-escalation:5".into();
+    next.reference.novelty.as_mut().unwrap().id = 5;
+    store.accept(&next).unwrap();
+    let (reserved, ready) = store.next().unwrap().unwrap();
+    assert!(!ready);
+    store
+        .reserve(
+            &reserved,
+            &employees::load(&db, employees::Role::Bot).unwrap(),
+        )
+        .unwrap();
+    store.recover().unwrap();
+    store.accept(&next).unwrap();
+    let allowed: guidance::GuideFactory = Arc::new(EscalationPermission(true));
+    assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&allowed)).unwrap());
+    assert!(messages(&db).is_empty());
+}
+
 #[test]
 fn controlled_read_failure_does_not_claim_execution_was_paused_or_not_sent() {
     let (_, _, mut update) = fixture();
@@ -108,6 +215,19 @@ fn controlled_read_failure_does_not_claim_execution_was_paused_or_not_sent() {
     assert!(text.contains("lectura no se completó"));
     assert!(!text.contains("pausada"));
     assert!(!text.contains("no se envió"));
+}
+
+#[test]
+fn unavailable_source_explains_why_this_occurrence_was_skipped() {
+    let (_, _, mut update) = fixture();
+    update.state = "skipped".into();
+    update.reference.state = "skipped".into();
+    update.code = "preflight_unavailable".into();
+    assert!(
+        update
+            .fallback()
+            .contains("La fuente no estuvo disponible para esta ocurrencia.")
+    );
 }
 
 #[test]

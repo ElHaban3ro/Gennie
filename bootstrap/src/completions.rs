@@ -174,7 +174,7 @@ fn tools(
     registry.register(tools)?;
     Ok(CompletionTools {
         registry,
-        context: json!({"assignment":record,"plugin_id":update.plugin_id,"job_id":update.job_id,"instruction":"Consulta el catálogo real y el encargo. Vincula únicamente el método verificado. Si el encargo tiene follow_up y una cadencia en preparation.interval_minutes, elige la función de lectura verificada que declare workflow.tracking cuando el objetivo incluya comparar observaciones. Activa trigger=preparation para iniciar el historial aunque hoy falten ejemplos. Usa trigger=delivery para una entrega a hora acordada. Completa solo la programación ya solicitada y autorizada; no hagas consultas a la cuenta ahora."}),
+        context: json!({"assignment":record,"plugin_id":update.plugin_id,"job_id":update.job_id,"instruction":"Consulta el catálogo real y el encargo. Vincula únicamente el método verificado. Para monitoring v1 usa trigger=preparation y los argumentos exactos de monitoring.source.arguments. Si faltan campos, comunica el impedimento; si processing=observing, confirma el sondeo y el registro de novedades. Los avisos locales se rigen por notify_template y el destino acordado. Las novedades semánticas pueden valorarse con el proveedor y los campos autorizados del plan. Si es un encargo anterior y tiene follow_up y una cadencia en preparation.interval_minutes, elige la función de lectura verificada que declare workflow.tracking cuando el objetivo incluya comparar observaciones. Activa trigger=preparation para iniciar el historial aunque hoy falten ejemplos. Usa trigger=delivery para una entrega a hora acordada. Completa solo la programación ya solicitada y autorizada; no hagas consultas a la cuenta ahora."}),
     })
 }
 

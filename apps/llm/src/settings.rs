@@ -13,6 +13,7 @@ pub(crate) fn save(db: &Database, settings: &Settings) -> Result<Settings> {
     bot.write_files = settings.write_files;
     bot.run_commands = settings.run_commands;
     bot.local_actions = settings.local_actions;
+    bot.provider = settings.provider.clone();
     bot.model = settings.model.clone();
     bot.effort = Some(settings.effort.clone());
     // La API anterior solo edita esos seis campos; conserva la personalización avanzada.

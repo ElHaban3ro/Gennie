@@ -5,6 +5,13 @@ use std::path::PathBuf;
 #[derive(Clone, Default)]
 pub struct BuilderControl(codex::ProcessHandle, codex::ProcessHandle);
 impl BuilderControl {
+    pub fn with_credentials(credentials: crate::ModelCredentials) -> Self {
+        Self(
+            codex::ProcessHandle::with_credentials(credentials.clone()),
+            codex::ProcessHandle::with_credentials(credentials),
+        )
+    }
+
     pub fn cancel(&self) {
         self.0.cancel();
         self.1.cancel();

@@ -27,9 +27,11 @@ fn notice(j: &crate::history::Journal, conversation: i64, run: i64, text: &str) 
         .unwrap()
         .unwrap();
     let update = notices::Update {
+        template: None,
         event_key: format!("assignment-execution:{run}"),
         origin,
         reference: notices::Reference {
+            novelty: None,
             assignment_id: 1,
             instance_id: "a".repeat(32),
             policy_id: "policy".into(),

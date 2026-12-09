@@ -227,7 +227,7 @@ impl LlmModule {
             .clone();
         let mut session = codex::Session::connect_channel(
             &self.channel_database()?,
-            codex::ProcessHandle::default(),
+            codex::ProcessHandle::with_credentials(self.model_credentials.clone()),
             settings,
             journal,
             tools,

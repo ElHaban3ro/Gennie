@@ -56,6 +56,7 @@ fn project_real_gennie_subagents() {
         effort: value["effort"].as_str().unwrap().into(),
         personality: value["personality"].as_str().unwrap_or("").into(),
         instructions: value["instructions"].as_str().unwrap_or("").into(),
+        ..Settings::default()
     };
     let process = ProcessHandle::default();
     let started = Instant::now();

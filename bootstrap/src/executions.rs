@@ -1,7 +1,12 @@
 //! Composición del ejecutor con los mismos contratos/permisos de Plugins.
+mod monitoring;
 use gennie_assignments::{
     Route,
-    execution::{Runtime, Target},
+    execution::{Runtime, SourceContract, Target, TargetBlocked, TargetBusy},
+    monitoring::{
+        Monitoring,
+        observations::{Batch, Coverage, Identity, Observation, Read},
+    },
 };
 use gennie_core::Result;
 use serde_json::{Value, json};
@@ -10,6 +15,46 @@ pub(crate) struct NoticeGuide {
     pub guide: gennie_proactivity::Controller,
 }
 impl gennie_llm::notices::guidance::Guide for NoticeGuide {
+    fn escalation_permitted(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &gennie_llm::notices::Update,
+    ) -> Result<bool> {
+        monitoring::escalation_permitted(db, update)
+    }
+    fn reserve_escalation(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &gennie_llm::notices::Update,
+    ) -> Result<bool> {
+        let Some(novelty) = &update.reference.novelty else {
+            return Ok(false);
+        };
+        Ok(monitoring::escalation_permitted(db, update)?
+            && gennie_assignments::monitoring::work::reserve_llm(db, novelty.id)?)
+    }
+    fn finish_escalation(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &gennie_llm::notices::Update,
+        result: gennie_llm::notices::guidance::EscalationResult,
+    ) -> Result<()> {
+        use gennie_assignments::monitoring::inference;
+        use gennie_llm::notices::guidance::EscalationResult;
+        let Some(novelty) = &update.reference.novelty else {
+            return Ok(());
+        };
+        match result {
+            EscalationResult::Omitted => inference::omit_llm(db, novelty.id),
+            EscalationResult::Unconfirmed => {
+                inference::finish_llm(db, novelty.id, false, None, None)
+            }
+            EscalationResult::Finished {
+                input_tokens,
+                output_tokens,
+            } => inference::finish_llm(db, novelty.id, true, input_tokens, output_tokens),
+        }
+    }
     fn permitted(&self, update: &gennie_llm::notices::Update) -> Result<bool> {
         self.store.contextual_notice_permitted(
             update.reference.run_id,
@@ -78,24 +123,272 @@ fn request(target: &Target, arguments: &Value, prepare: bool) -> Value {
 }
 impl Host {
     fn request_target(&self, target: &Target, arguments: &Value, prepare: bool) -> Result<Value> {
-        let result = self.plugins.request(request(target, arguments, prepare))?;
-        if matches!(target, Target::Web { .. })
-            && result["status"] == "review_required"
-            && result["executed"] == false
-            && result["attempt"]["state"] == "running"
-            && result["attempt"]["active"] == true
+        target_result(
+            target,
+            self.plugins.request(request(target, arguments, prepare)),
+        )
+    }
+}
+fn target_result(target: &Target, result: Result<Value>) -> Result<Value> {
+    let result = match result {
+        Err(error) if error.is::<gennie_browser::BusyError>() => return Err(TargetBusy.into()),
+        Err(error)
+            if error.is::<gennie_browser::AutomationPermissionRequired>()
+                || error.is::<gennie_plugins::McpPermissionRequired>() =>
         {
-            return Err(gennie_assignments::execution::TargetBusy.into());
+            return Err(TargetBlocked(error.to_string()).into());
         }
-        Ok(result)
+        result => result?,
+    };
+    if result["executed"] == false
+        && match target {
+            Target::Web { .. } => {
+                result["status"] == "review_required"
+                    && result["attempt"]["state"] == "running"
+                    && result["attempt"]["active"] == true
+            }
+            Target::Mcp { .. } => result["status"] == "busy" && result["review_required"] != true,
+        }
+    {
+        return Err(TargetBusy.into());
+    }
+    Ok(result)
+}
+fn prepared_route(prepared: &Value) -> Result<Route> {
+    let blocked = match prepared["status"].as_str() {
+        Some("ready") => None,
+        Some("input_required" | "invalid_arguments") => {
+            let fields = prepared["fields"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|field| field["name"].as_str())
+                .filter(|name| {
+                    !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
+                })
+                .collect::<Vec<_>>();
+            if !fields.is_empty() {
+                return Err(TargetBlocked(format!(
+                    "Parámetros que faltan o requieren corrección: {}",
+                    fields.join(", ")
+                ))
+                .into());
+            }
+            Some("Faltan parámetros de la fuente o no cumplen su contrato")
+        }
+        Some("verification_required") => {
+            Some("Falta verificar la función en la revisión vigente de la fuente")
+        }
+        Some("permission_required") => Some("Faltan permisos para consultar la fuente"),
+        Some("revision_conflict") => {
+            Some("La revisión de la fuente cambió; consulta su catálogo antes de activar")
+        }
+        Some("plugin_not_found" | "function_not_found") => {
+            Some("La función acordada ya no está disponible en el catálogo")
+        }
+        Some("review_required") => {
+            Some("La función tiene un intento pendiente de revisión en Plugins")
+        }
+        Some("schema_unavailable") => Some("La fuente no publica un esquema de argumentos válido"),
+        _ => {
+            return Err("No se pudo comprobar la disponibilidad de la función de la fuente".into());
+        }
+    };
+    if let Some(message) = blocked {
+        return Err(TargetBlocked(message.into()).into());
+    }
+    match prepared["transport"].as_str() {
+        Some("http") => Ok(Route::Http),
+        Some(
+            "page"
+            | "observe"
+            | "sequence"
+            | "read_flow"
+            | "gmail_inbox"
+            | "gmail_print"
+            | "gmail_archive"
+            | "gmail_importance"
+            | "linkedin_conversations"
+            | "linkedin_notifications",
+        ) => Ok(Route::Web),
+        Some("mcp") => Ok(Route::Mcp),
+        _ => Err(TargetBlocked("La función no tiene una vía de ejecución admitida".into()).into()),
+    }
+}
+
+fn monitoring_contract(prepared: &Value) -> Result<SourceContract> {
+    let route = prepared_route(prepared)?;
+    if prepared["observation_only"] != true {
+        return Err(TargetBlocked(
+            "La fuente no acredita una función de solo lectura para el seguimiento".into(),
+        )
+        .into());
+    }
+    let fields = serde_json::from_value(prepared["monitoring_fields"].clone()).map_err(|_| {
+        TargetBlocked("La fuente no publica los campos de su lectura para seguimiento".into())
+    })?;
+    let incremental = route == Route::Mcp && prepared["monitoring_incremental"] == true;
+    let tracking = &prepared["monitoring_tracking"];
+    let complete_identity = tracking["key"]
+        .as_str()
+        .filter(|_| tracking["coverage"] == "complete" && tracking["identity"] == "stable")
+        .map(str::to_owned);
+    Ok(SourceContract {
+        route,
+        fields,
+        incremental,
+        complete_identity,
+    })
+}
+fn incomplete_read() -> Read {
+    Read::Observed(Batch {
+        identity: Identity::Approximate,
+        coverage: Coverage::Incomplete,
+        version: None,
+        rows: vec![],
+    })
+}
+fn monitoring_read(result: Value, plan: &Monitoring, incremental: bool) -> Read {
+    if result["status"] != "ok" || result["review_required"] == true {
+        return if incremental {
+            incomplete_read()
+        } else {
+            Read::Execution(result)
+        };
+    }
+    let tracking = &result["tracking"];
+    let stable = tracking["identity"] == "stable" && tracking["key"] == plan.source.identity_field;
+    let data = tracking["collection"]
+        .as_str()
+        .map_or(&result["data"], |name| &result["data"][name]);
+    let Some(rows) = data.as_array() else {
+        return if incremental {
+            incomplete_read()
+        } else {
+            Read::Execution(result)
+        };
+    };
+    let coverage =
+        if result["truncated"] == true || (tracking.is_object() && result["truncated"] != false) {
+            Coverage::Incomplete
+        } else if incremental {
+            match tracking["cursor"].as_str() {
+                Some(next) if stable && tracking["coverage"] == "delta" => {
+                    Coverage::Delta { next: next.into() }
+                }
+                _ => Coverage::Incomplete,
+            }
+        } else if stable && tracking["coverage"] == "complete" {
+            Coverage::Complete
+        } else {
+            Coverage::Window
+        };
+    let rows = rows
+        .iter()
+        .map(|row| {
+            let key = &row[&plan.source.identity_field];
+            let identity = (key.is_string() || key.is_number())
+                .then(|| key.to_string())
+                .filter(|_| {
+                    key.as_str()
+                        .is_none_or(|id| !id.trim().is_empty() && !id.chars().any(char::is_control))
+                });
+            Observation {
+                identity,
+                fields: row
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .map(|(name, value)| (name.clone(), value.clone()))
+                    .collect(),
+            }
+        })
+        .collect();
+    Read::Observed(Batch {
+        identity: if stable {
+            Identity::Stable
+        } else {
+            Identity::Approximate
+        },
+        coverage,
+        version: None,
+        rows,
+    })
+}
+fn notice_update(
+    notice: &gennie_assignments::execution::notices::Notice,
+) -> gennie_llm::notices::Update {
+    gennie_llm::notices::Update {
+        template: notice
+            .template
+            .as_ref()
+            .map(|template| template.text.clone()),
+        guidance: notice
+            .guidance
+            .as_ref()
+            .map(|g| gennie_llm::notices::guidance::Guidance {
+                use_remote_guide: g.use_remote_guide,
+                objective: g.objective.clone(),
+                scope: g.scope.clone(),
+                signals: g.signals.clone(),
+                decision_guidance: g.decision_guidance.clone(),
+                recontact_interval_minutes: g.recontact_interval_minutes,
+            }),
+        event_key: notice.event_key.clone(),
+        origin: gennie_llm::delegation::Origin {
+            conversation_id: notice.destination.conversation_id,
+            bot_id: notice.destination.bot_id.clone(),
+            epoch: notice.destination.epoch,
+            provider_thread: notice.destination.provider_thread.clone(),
+        },
+        reference: gennie_llm::notices::Reference {
+            assignment_id: notice.assignment_id,
+            instance_id: notice.instance_id.clone(),
+            policy_id: notice.policy_id.clone(),
+            policy_revision: notice.policy_revision,
+            run_id: notice.run_id,
+            state: notice.state.clone(),
+            novelty: notice
+                .template
+                .as_ref()
+                .map(|template| gennie_llm::notices::Novelty {
+                    kind: template.kind.clone(),
+                    id: template.id,
+                    asked: template.asked,
+                }),
+        },
+        title: notice.title.clone(),
+        scheduled_at: notice.scheduled_at.clone(),
+        state: notice.state.clone(),
+        code: notice.code.clone(),
+        observation: notice.observation.clone(),
+        observation_truncated: notice.observation_truncated,
     }
 }
 impl Runtime for Host {
+    fn monitoring_processor(
+        &self,
+    ) -> Option<std::sync::Arc<dyn gennie_assignments::monitoring::work::Processor>> {
+        let guide = self.guide.clone()?;
+        Some(std::sync::Arc::new(monitoring::MonitoringProcessor {
+            db: self.db.clone(),
+            guide,
+            bot: self.bot.clone(),
+            plugins: self.plugins.clone(),
+        }))
+    }
     fn guide_available(&self) -> Result<bool> {
         self.guide.as_ref().map_or(Ok(false), |g| g.available())
     }
     fn notice_details(&self, run_id: i64) -> Result<Option<Value>> {
         gennie_llm::notices::decision_details(&self.db, run_id)
+    }
+    fn contextual_usage_totals(
+        &self,
+    ) -> Result<gennie_assignments::monitoring::inference::UsageTotals> {
+        Ok(serde_json::from_value(
+            gennie_llm::notices::contextual_usage_totals(&self.db)?,
+        )?)
     }
     fn execution_available(&self) -> bool {
         self.execution_available
@@ -126,64 +419,117 @@ impl Runtime for Host {
         self.bot
             .as_ref()
             .ok_or("El bot no está disponible; el aviso sigue guardado")?
-            .accept_execution_notice(&gennie_llm::notices::Update {
-                guidance: notice.guidance.as_ref().map(|g| {
-                    gennie_llm::notices::guidance::Guidance {
-                        use_remote_guide: g.use_remote_guide,
-                        objective: g.objective.clone(),
-                        scope: g.scope.clone(),
-                        signals: g.signals.clone(),
-                        decision_guidance: g.decision_guidance.clone(),
-                    }
-                }),
-                event_key: notice.event_key.clone(),
-                origin: gennie_llm::delegation::Origin {
-                    conversation_id: notice.destination.conversation_id,
-                    bot_id: notice.destination.bot_id.clone(),
-                    epoch: notice.destination.epoch,
-                    provider_thread: notice.destination.provider_thread.clone(),
-                },
-                reference: gennie_llm::notices::Reference {
-                    assignment_id: notice.assignment_id,
-                    instance_id: notice.instance_id.clone(),
-                    policy_id: notice.policy_id.clone(),
-                    policy_revision: notice.policy_revision,
-                    run_id: notice.run_id,
-                    state: notice.state.clone(),
-                },
-                title: notice.title.clone(),
-                scheduled_at: notice.scheduled_at.clone(),
-                state: notice.state.clone(),
-                code: notice.code.clone(),
-                observation: notice.observation.clone(),
-                observation_truncated: notice.observation_truncated,
+            .accept_execution_notice(&notice_update(notice))
+    }
+    fn deliver_template(
+        &self,
+        notice: &gennie_assignments::execution::notices::Notice,
+    ) -> Result<bool> {
+        notice.validate()?;
+        self.bot
+            .as_ref()
+            .ok_or("El bot no está disponible; la plantilla sigue guardada")?
+            .deliver_execution_template(&notice_update(notice), |tx| {
+                gennie_assignments::execution::notices::template_permitted(tx, notice)
             })
     }
     fn prepare(&self, target: &Target, arguments: &Value) -> Result<Route> {
-        let prepared = self.request_target(target, arguments, true)?;
-        if prepared["status"] != "ready" {
-            return Err("La función necesita parámetros, permisos o una revisión vigente antes de programarse".into());
-        }
-        match prepared["transport"].as_str() {
-            Some("http") => Ok(Route::Http),
-            Some(
-                "page"
-                | "observe"
-                | "sequence"
-                | "read_flow"
-                | "gmail_inbox"
-                | "gmail_print"
-                | "gmail_archive"
-                | "gmail_importance"
-                | "linkedin_conversations"
-                | "linkedin_notifications",
-            ) => Ok(Route::Web),
-            Some("mcp") => Ok(Route::Mcp),
-            _ => Err("La función no tiene una vía de ejecución admitida".into()),
-        }
+        prepared_route(&self.request_target(target, arguments, true)?)
+    }
+    fn prepare_monitoring(&self, target: &Target, arguments: &Value) -> Result<SourceContract> {
+        monitoring_contract(&self.request_target(target, arguments, true)?)
     }
     fn execute(&self, target: &Target, arguments: &Value) -> Result<Value> {
         self.request_target(target, arguments, false)
+    }
+    fn recover_observation(
+        &self,
+        target: &Target,
+        arguments: &Value,
+        attempt: Option<i64>,
+    ) -> Result<bool> {
+        let Target::Web {
+            plugin_id,
+            function,
+            revision,
+        } = target
+        else {
+            return Ok(false);
+        };
+        self.plugins.recover_web_observation(
+            plugin_id,
+            function,
+            i64::try_from(*revision)?,
+            arguments,
+            attempt,
+        )
+    }
+    fn observe(
+        &self,
+        target: &Target,
+        arguments: &Value,
+        plan: &Monitoring,
+        cursor: Option<&str>,
+        incremental: bool,
+    ) -> Result<Read> {
+        if incremental
+            && let Target::Mcp {
+                server_id,
+                tool,
+                revision,
+            } = target
+        {
+            let mut input = arguments.clone();
+            if let Some(cursor) = cursor {
+                input["cursor"] = json!(cursor);
+            } else if plan.include_existing {
+                input["include_existing"] = json!(true);
+            }
+            let result = target_result(
+                target,
+                self.plugins.observe_feed(server_id, tool, *revision, input),
+            );
+            return Ok(match result {
+                Err(error) if error.is::<TargetBusy>() || error.is::<TargetBlocked>() => {
+                    return Err(error);
+                }
+                Ok(result) if result["status"] == "ok" => {
+                    monitoring_read(result["result"]["structuredContent"].clone(), plan, true)
+                }
+                Ok(result)
+                    if matches!(
+                        result["status"].as_str(),
+                        Some(
+                            "permission_required"
+                                | "revision_conflict"
+                                | "verification_required"
+                                | "invalid_arguments"
+                                | "function_not_found"
+                                | "schema_unavailable"
+                                | "review_required"
+                        )
+                    ) =>
+                {
+                    Read::Execution(result)
+                }
+                _ => incomplete_read(),
+            });
+        }
+        if cursor.is_some() {
+            return Ok(incomplete_read());
+        }
+        let result = self.request_target(target, arguments, false)?;
+        if matches!(target, Target::Mcp { .. })
+            && result["status"] == "ok"
+            && result["review_required"] != true
+        {
+            return Ok(monitoring_read(
+                result["result"]["structuredContent"].clone(),
+                plan,
+                false,
+            ));
+        }
+        Ok(monitoring_read(result, plan, false))
     }
 }
 

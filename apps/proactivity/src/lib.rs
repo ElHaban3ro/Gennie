@@ -2,29 +2,41 @@
 use gennie_core::{AppModule, AppState, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io::Read,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
+mod choice;
+mod transport;
+pub use choice::{
+    ChoiceOption, Decision, DecisionActivity, DecisionProvider, DecisionStatus, PreparedDecision,
+    ReportedUsage,
+};
+use transport::MAX_BYTES;
+
 const ENDPOINT: &str = "https://openrouter.ai/api/alpha/decisions";
-const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Model {
     Jev,
     OpenaiDecisions,
+    OpenaiLuna,
 }
 impl Model {
     pub fn id(self) -> &'static str {
         match self {
             Self::Jev => "typesafe/jev-1.14",
             Self::OpenaiDecisions => "openai/gpt-6-luna-decisions",
+            Self::OpenaiLuna => "gpt-6-luna",
+        }
+    }
+
+    fn provider(self) -> DecisionProvider {
+        match self {
+            Self::Jev | Self::OpenaiDecisions => DecisionProvider::OpenRouter,
+            Self::OpenaiLuna => DecisionProvider::OpenAi,
         }
     }
 }
@@ -53,12 +65,11 @@ impl PreparedEvaluation {
         self.settings.revision
     }
     pub fn evaluate(self, state: Value, questions: Value) -> Result<Value> {
-        self.evaluate_at(ENDPOINT, state, questions)
+        let endpoint = self.settings.model.provider().endpoint();
+        self.evaluate_at(endpoint, state, questions)
     }
     fn evaluate_at(self, endpoint: &str, state: Value, questions: Value) -> Result<Value> {
-        if !self.controller.available()? || (self.controller.inner.guide)()? != self.settings {
-            return Err("La configuración de la guía cambió antes de consultar".into());
-        }
+        self.controller.revalidate(&self.settings)?;
         let (model, state, questions) = compose_guide_request(self.settings, state, questions)?;
         self.controller
             .evaluate_at(endpoint, model, state, questions)
@@ -71,7 +82,8 @@ pub struct Controller {
     inner: Arc<Inner>,
 }
 struct Inner {
-    key: Option<String>,
+    openrouter_key: Option<String>,
+    openai_key: Option<String>,
     enabled: AtomicBool,
     guide: GuideProvider,
 }
@@ -94,10 +106,18 @@ impl ProactivityModule {
         )
     }
     pub fn with_guide(key: Option<String>, guide: GuideProvider) -> Self {
+        Self::with_decision_keys(key, None, guide)
+    }
+    pub fn with_decision_keys(
+        openrouter_key: Option<String>,
+        openai_key: Option<String>,
+        guide: GuideProvider,
+    ) -> Self {
         Self {
             controller: Controller {
                 inner: Arc::new(Inner {
-                    key,
+                    openrouter_key,
+                    openai_key,
                     enabled: AtomicBool::new(false),
                     guide,
                 }),
@@ -127,33 +147,51 @@ impl AppModule for ProactivityModule {
 impl Controller {
     /// Sin red: permite confirmar modelo/revisión antes de iniciar una única llamada.
     pub fn prepare(&self) -> Result<PreparedEvaluation> {
-        if !self.inner.enabled.load(Ordering::Acquire) {
-            return Err("Proactividad está desactivada".into());
-        }
-        if self.inner.key.is_none() {
-            return Err("Falta configurar GENNIE_OPENROUTER_API_KEY".into());
-        }
-        let settings = (self.inner.guide)()?;
-        if !settings.enabled || settings.revision <= 0 {
-            return Err("La guía remota no está disponible".into());
-        }
+        let settings = self.guide_settings()?;
+        settings.model.provider().key(self)?;
         Ok(PreparedEvaluation {
             controller: self.clone(),
             settings,
         })
     }
+    fn check_enabled(&self) -> Result<()> {
+        if !self.inner.enabled.load(Ordering::Acquire) {
+            return Err("Proactividad está desactivada".into());
+        }
+        Ok(())
+    }
+    fn guide_settings(&self) -> Result<GuideSettings> {
+        self.check_enabled()?;
+        let settings = (self.inner.guide)()?;
+        if !settings.enabled {
+            return Err("La guía remota está desactivada".into());
+        }
+        if settings.revision <= 0 {
+            return Err("La guía remota no está disponible".into());
+        }
+        Ok(settings)
+    }
+    fn revalidate(&self, settings: &GuideSettings) -> Result<()> {
+        if !self.inner.enabled.load(Ordering::Acquire) || (self.inner.guide)()? != *settings {
+            return Err("La configuración de la guía cambió antes de consultar".into());
+        }
+        Ok(())
+    }
     pub fn configured(&self) -> bool {
-        self.inner.key.is_some()
+        (self.inner.guide)().is_ok_and(|guide| guide.model.provider().key(self).is_ok())
     }
     pub fn available(&self) -> Result<bool> {
-        Ok(self.inner.enabled.load(Ordering::Acquire)
-            && self.configured()
-            && (self.inner.guide)()?.enabled)
+        if !self.inner.enabled.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let guide = (self.inner.guide)()?;
+        Ok(guide.enabled && guide.revision > 0 && guide.model.provider().key(self).is_ok())
     }
     /// Ejecutar fuera del hilo visual. Solo usa el estado y preguntas proporcionados por el llamador.
     pub fn evaluate(&self, state: Value, questions: Value) -> Result<Value> {
-        self.evaluate_configured_at(ENDPOINT, state, questions)
+        self.prepare()?.evaluate(state, questions)
     }
+    #[cfg(test)]
     fn evaluate_configured_at(
         &self,
         endpoint: &str,
@@ -166,6 +204,7 @@ impl Controller {
         let (model, state, questions) = self.guide_request(state, questions)?;
         self.evaluate_at(endpoint, model, state, questions)
     }
+    #[cfg(test)]
     fn guide_request(&self, state: Value, questions: Value) -> Result<(Model, Value, Value)> {
         let guide = (self.inner.guide)()?;
         compose_guide_request(guide, state, questions)
@@ -179,6 +218,22 @@ fn compose_guide_request(
     if !guide.enabled {
         return Err("La guía remota está desactivada".into());
     }
+    validate_guide_text(&guide)?;
+    // Validar antes de componer para no convertir preguntas inválidas en válidas.
+    request(guide.model, state.clone(), &questions)?;
+    for question in questions
+        .as_object_mut()
+        .ok_or("Las preguntas deben tener nombres")?
+        .values_mut()
+    {
+        let criterion = question["instructions"]
+            .as_str()
+            .ok_or("Pregunta no válida")?;
+        question["instructions"] = json!(guide_instructions(&guide, criterion));
+    }
+    Ok((guide.model, state, questions))
+}
+fn validate_guide_text(guide: &GuideSettings) -> Result<()> {
     for (text, max) in [(&guide.personality, 4000), (&guide.instructions, 64000)] {
         if text.chars().count() > max
             || text
@@ -188,23 +243,16 @@ fn compose_guide_request(
             return Err("Configuración de la guía no válida".into());
         }
     }
-    // Validar antes de componer para no convertir preguntas inválidas en válidas.
-    request(guide.model, state.clone(), questions.clone())?;
-    for question in questions
-        .as_object_mut()
-        .ok_or("Las preguntas deben tener nombres")?
-        .values_mut()
-    {
-        let criterion = question["instructions"]
-            .as_str()
-            .ok_or("Pregunta no válida")?;
-        question["instructions"] = json!(format!(
-            "Personalidad:\n{}\n\nInstrucciones:\n{}\n\nCriterio de esta valoración:\n{criterion}",
-            guide.personality, guide.instructions
-        ));
-    }
-    Ok((guide.model, state, questions))
+    Ok(())
 }
+
+fn guide_instructions(guide: &GuideSettings, criterion: &str) -> String {
+    format!(
+        "Personalidad:\n{}\n\nInstrucciones:\n{}\n\nCriterio de esta valoración:\n{criterion}",
+        guide.personality, guide.instructions
+    )
+}
+
 impl Controller {
     fn evaluate_at(
         &self,
@@ -216,58 +264,49 @@ impl Controller {
         if !self.inner.enabled.load(Ordering::Acquire) {
             return Err("Proactividad está desactivada".into());
         }
-        let key = self
-            .inner
-            .key
-            .as_deref()
-            .ok_or("Falta configurar GENNIE_OPENROUTER_API_KEY")?;
-        let body = request(model, state, questions)?;
-        let client = reqwest::blocking::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|_| "No se pudo preparar el cliente de OpenRouter")?;
-        let response = client
-            .post(endpoint)
-            .bearer_auth(key)
-            .header("Content-Type", "application/json")
-            .body(body)
-            .send()
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "La clasificación agotó el tiempo de espera"
-                } else {
-                    "No se pudo conectar con OpenRouter"
+        let provider = model.provider();
+        let key = provider.key(self)?;
+        let body = request(model, state, &questions)?;
+        let provider_name = match provider {
+            DecisionProvider::OpenAi => "OpenAI",
+            DecisionProvider::OpenRouter => "OpenRouter",
+        };
+        let transport::Reply { status, body } =
+            transport::post(endpoint, key, body).map_err(|error| match error {
+                transport::Failure::Unavailable => {
+                    format!("No se pudo conectar con {provider_name}")
+                }
+                transport::Failure::Unconfirmed => {
+                    format!("No se pudo confirmar la clasificación de {provider_name}")
+                }
+                transport::Failure::InvalidResponse => {
+                    format!("Respuesta de {provider_name} no válida")
                 }
             })?;
-        let status = response.status();
         if !status.is_success() {
             return Err(format!(
-                "OpenRouter rechazó la clasificación (HTTP {})",
+                "{provider_name} rechazó la clasificación (HTTP {})",
                 status.as_u16()
             )
             .into());
         }
-        if response.content_length().is_some_and(|n| n > MAX_BYTES) {
-            return Err("Respuesta de OpenRouter demasiado grande".into());
+        let mut value = body.ok_or_else(|| format!("Respuesta de {provider_name} no válida"))?;
+        if provider == DecisionProvider::OpenAi {
+            value["answers"] = predicate_answers(&value["answers"], &questions)?;
         }
-        let mut bytes = Vec::new();
-        response
-            .take(MAX_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "No se pudo leer la respuesta de OpenRouter")?;
-        if bytes.len() as u64 > MAX_BYTES {
-            return Err("Respuesta de OpenRouter demasiado grande".into());
-        }
-        let value: Value =
-            serde_json::from_slice(&bytes).map_err(|_| "Respuesta de OpenRouter no válida")?;
         if !value["answers"].is_object() {
-            return Err("Respuesta de OpenRouter sin decisiones".into());
+            return Err(format!("Respuesta de {provider_name} sin decisiones").into());
+        }
+        if let Some(cost) =
+            choice::ReportedUsage::from_response(provider, model.id(), &value["usage"])
+                .cost_estimated
+        {
+            value["usage"]["cost_estimated"] = json!(cost);
         }
         Ok(value)
     }
 }
-fn request(model: Model, state: Value, questions: Value) -> Result<String> {
+fn request(model: Model, state: Value, questions: &Value) -> Result<String> {
     if !matches!(state, Value::String(_) | Value::Object(_) | Value::Array(_)) {
         return Err("El estado debe ser texto, objeto o lista".into());
     }
@@ -288,16 +327,55 @@ fn request(model: Model, state: Value, questions: Value) -> Result<String> {
             return Err("Pregunta de decisión no válida".into());
         }
     }
-    let encoded =
-        serde_json::to_string(&json!({"model":model.id(),"state":state,"questions":questions}))?;
+    let payload = if model.provider() == DecisionProvider::OpenAi {
+        let mut predicates = Vec::with_capacity(items.len());
+        for (name, question) in items {
+            if question["type"] != "noul" {
+                return Err("Esta valoración de OpenAI requiere preguntas de probabilidad".into());
+            }
+            predicates.push(
+                json!({"name":name,"type":"predicate","instructions":question["instructions"]}),
+            );
+        }
+        let input = match state {
+            Value::String(text) => text,
+            structured => serde_json::to_string(&structured)?,
+        };
+        json!({"model":model.id(),"input":input,"questions":predicates})
+    } else {
+        json!({"model":model.id(),"state":state,"questions":questions})
+    };
+    let encoded = serde_json::to_string(&payload)?;
     if encoded.len() > MAX_BYTES as usize {
         return Err("Solicitud de clasificación demasiado grande".into());
     }
     Ok(encoded)
 }
+
+fn predicate_answers(raw: &Value, questions: &Value) -> Result<Value> {
+    let expected = questions.as_object().ok_or("Preguntas no válidas")?;
+    let replies = raw
+        .as_array()
+        .filter(|replies| replies.len() == expected.len())
+        .ok_or("OpenAI devolvió una valoración incompleta")?;
+    let mut answers = serde_json::Map::new();
+    for reply in replies {
+        let name = reply["name"]
+            .as_str()
+            .filter(|name| expected.contains_key(*name) && !answers.contains_key(*name))
+            .ok_or("OpenAI respondió a una pregunta desconocida o repetida")?;
+        let probability = reply["probability"]
+            .as_f64()
+            .filter(|value| reply["type"] == "predicate" && (0.0..=1.0).contains(value))
+            .ok_or("OpenAI no devolvió una probabilidad válida")?;
+        answers.insert(name.into(), json!({"type":"noul","noul":probability}));
+    }
+    Ok(Value::Object(answers))
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     #[test]
     fn configured_guide_text_replaces_the_old_hidden_personalization() {
         let guide = GuideSettings {
@@ -490,17 +568,16 @@ mod tests {
             (Model::OpenaiDecisions, "openai/gpt-6-luna-decisions"),
         ] {
             let payload: Value =
-                serde_json::from_str(&request(model, json!("ejemplo"), q.clone()).unwrap())
-                    .unwrap();
+                serde_json::from_str(&request(model, json!("ejemplo"), &q).unwrap()).unwrap();
             assert_eq!(payload["model"], id);
             assert_eq!(payload["questions"], q);
         }
-        assert!(request(Model::Jev, json!("ejemplo"), json!({})).is_err());
+        assert!(request(Model::Jev, json!("ejemplo"), &json!({})).is_err());
         assert!(
             request(
                 Model::Jev,
                 json!("ejemplo"),
-                json!({"a":{"type":"unknown","instructions":"x"}})
+                &json!({"a":{"type":"unknown","instructions":"x"}})
             )
             .is_err()
         );

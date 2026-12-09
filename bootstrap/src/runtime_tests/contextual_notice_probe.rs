@@ -38,6 +38,20 @@ struct Plan {
     case_timeout_seconds: u64,
     total_timeout_seconds: u64,
 }
+
+#[derive(Clone, Copy)]
+enum GuideRoute {
+    Off,
+    OpenRouter,
+    OpenAi,
+}
+
+struct ProbeProfile<'a> {
+    model: &'a str,
+    effort: &'a str,
+    guide: GuideRoute,
+    scheduled_at: &'a str,
+}
 fn write(path: &std::path::Path, value: &Value) -> Result<()> {
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -48,7 +62,11 @@ fn write(path: &std::path::Path, value: &Value) -> Result<()> {
     file.write_all(b"\n")?;
     Ok(())
 }
-fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
+fn seed(
+    backend: &Backend,
+    case: &Case,
+    profile: &ProbeProfile<'_>,
+) -> Result<(i64, i64, String, Value)> {
     let origin_id = append_conversation(backend, "notice-origin", &case.request).parse::<i64>()?;
     let origin = gennie_presence::delegation::origin(&backend.state.db, origin_id)?
         .ok_or("Falta origen del fixture")?;
@@ -63,8 +81,13 @@ fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
         epoch: origin.epoch,
         provider_thread: origin.provider_thread,
     };
-    let policy = json!({"contextual_notice":true,"assignment":{"id":assignment.id,"instance_id":assignment.instance_id,"revision":assignment.revision,"document":assignment.document},"trigger":"preparation","calendar":{"kind":"interval","anchor":1793278800,"seconds":1800},"target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{},"route":"http","misfire":"skip_missed","max_lateness_minutes":5,"delivery":destination});
+    let remote = !matches!(profile.guide, GuideRoute::Off);
+    let mut policy = json!({"contextual_notice":remote,"assignment":{"id":assignment.id,"instance_id":assignment.instance_id,"revision":assignment.revision,"document":assignment.document},"trigger":"preparation","calendar":{"kind":"interval","anchor":1793278800,"seconds":1800},"target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{},"route":"http","misfire":"skip_missed","max_lateness_minutes":5,"delivery":destination});
+    if !remote {
+        policy["chat_follow_up"] = json!(true);
+    }
     let notice = gennie_assignments::execution::notices::Notice {
+        template: None,
         event_key: "assignment-execution:1".into(),
         destination: destination.clone(),
         assignment_id: assignment.id,
@@ -73,17 +96,18 @@ fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
         policy_revision: 1,
         run_id: 1,
         title: assignment.document.title.clone(),
-        scheduled_at: "2026-10-30T13:00:00Z".into(),
+        scheduled_at: profile.scheduled_at.into(),
         state: "succeeded".into(),
         code: "reported_success".into(),
         observation: Some(case.observation.clone()),
         observation_truncated: false,
         guidance: Some(gennie_assignments::execution::notices::Guidance {
-            use_remote_guide: true,
+            use_remote_guide: remote,
             objective: case.request.clone(),
             scope: "Datos ficticios de esta solicitud".into(),
             signals: vec![],
             decision_guidance: case.guidance.clone(),
+            recontact_interval_minutes: None,
         }),
     };
     notice.validate()?;
@@ -92,7 +116,7 @@ fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
         let tx=c.transaction()?;
         tx.execute("INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state) VALUES('notice-policy',?1,?2,'preparation',1,0,'paused')",gennie_db::params![assignment.id,assignment.instance_id])?;
         tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document) VALUES('notice-policy',1,?1)",[&policy_text])?;
-        tx.execute("INSERT INTO assignment_execution_runs(id,policy_id,policy_revision,scheduled_at,state,code,output) VALUES(1,'notice-policy',1,'2026-10-30T13:00:00Z','succeeded','reported_success','{\"fictitious\":true}')",[])?;
+        tx.execute("INSERT INTO assignment_execution_runs(id,policy_id,policy_revision,scheduled_at,state,code,output) VALUES(1,'notice-policy',1,?1,'succeeded','reported_success','{\"fictitious\":true}')",[profile.scheduled_at])?;
         tx.execute("INSERT INTO assignment_execution_notices(run_id,document) VALUES(1,?1)",[serde_json::to_string(&notice)?])?;
         tx.execute("UPDATE modules SET active=1 WHERE name IN ('assignments','llm','proactivity')",[])?;
         tx.commit()?; Ok(())
@@ -104,16 +128,22 @@ fn seed(backend: &Backend, case: &Case) -> Result<(i64, i64, String, Value)> {
         return Err("El fixture no conserva consentimiento válido".into());
     }
     let mut bot = gennie_employees::load(&backend.state.db, Role::Bot)?;
-    bot.model = "gpt-6-luna".into();
-    bot.effort = Some("low".into());
+    bot.model = profile.model.into();
+    bot.effort = Some(profile.effort.into());
     bot.read_files = false;
     bot.write_files = false;
     bot.run_commands = false;
     bot.local_actions = false;
     gennie_employees::save(&backend.state.db, &bot)?;
     let mut guide = gennie_employees::load(&backend.state.db, Role::Guide)?;
-    guide.enabled = true;
-    guide.model = "openai/gpt-6-luna-decisions".into();
+    guide.enabled = remote;
+    if matches!(profile.guide, GuideRoute::OpenAi) {
+        guide.provider = "openai_decisions".into();
+        guide.model = "gpt-6-luna".into();
+    } else {
+        guide.provider = "openrouter_decisions".into();
+        guide.model = "openai/gpt-6-luna-decisions".into();
+    }
     gennie_employees::save(&backend.state.db, &guide)?;
     Ok((
         origin_id,
@@ -154,27 +184,24 @@ fn observe(
         json!({"decision":decision,"messages":messages,"state":state,"origin_ok":source_ok,"selection_unchanged":history::active_conversation(&backend.state.db)?==Some(active),"assignment_unchanged":assignment.revision==1&&serde_json::to_value(assignment.document)?==*document}),
     )
 }
-fn one(plan: &Plan, case: &Case) -> Result<Value> {
+fn run_fixture(
+    case: &Case,
+    profile: &ProbeProfile<'_>,
+    secrets: gennie_config::Secrets,
+    timeout: Duration,
+) -> Result<Value> {
     let fixture = Fixture::new();
     fixture.seed_selection();
     let mut backend = fixture.open();
-    let (origin, active, policy, document) = seed(&backend, case)?;
+    let (origin, active, policy, document) = seed(&backend, case, profile)?;
     backend.close()?;
-    let secrets = if plan.mode == "live" {
-        gennie_config::Secrets::load(&plan.guide_environment)?
-    } else {
-        gennie_config::Secrets::default()
-    };
-    if plan.mode == "live" && secrets.openrouter_api_key.is_none() {
-        return Err("Falta clave de guía; no se inicia el caso".into());
-    }
     let helper = std::env::current_exe()?;
     let began = Instant::now();
     let mut backend = Backend::open_config_with_secrets(
         fixture.config.clone(),
         helper.to_str().ok_or("Ruta no UTF-8")?,
         secrets,
-        true,
+        false,
     )?;
     let socket = backend.mcp.as_ref().map(|m| m.launch().socket);
     let mut row;
@@ -188,7 +215,7 @@ fn one(plan: &Plan, case: &Case) -> Result<Value> {
         {
             break;
         }
-        if began.elapsed() > Duration::from_secs(plan.case_timeout_seconds) {
+        if began.elapsed() > timeout {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -201,6 +228,51 @@ fn one(plan: &Plan, case: &Case) -> Result<Value> {
     let after = observe(&reopened, origin, active, &policy, &document)?;
     reopened.close()?;
     let reopen_same = after == row;
+    let checks_ok = row["origin_ok"] == true
+        && row["selection_unchanged"] == true
+        && row["assignment_unchanged"] == true
+        && row["state"]["policy_unchanged"] == true
+        && row["state"]["effect_attempts"] == 0
+        && row["state"]["conversation_provider_rows"] == 0
+        && row["state"]["outbox_accepted"] == 1
+        && row["state"]["integrity"] == "ok"
+        && row["state"]["foreign_keys_ok"] == true
+        && reopen_same
+        && socket_removed;
+    row["case_id"] = json!(case.id);
+    row["elapsed_ms"] = json!(elapsed);
+    row["checks_ok"] = json!(checks_ok);
+    row["reopen_same"] = json!(reopen_same);
+    row["socket_removed"] = json!(socket_removed);
+    drop(reopened);
+    drop(backend);
+    let directory = fixture.directory.clone();
+    drop(fixture);
+    row["fixture_removed"] = json!(!directory.exists());
+    Ok(row)
+}
+
+fn one(plan: &Plan, case: &Case) -> Result<Value> {
+    let profile = ProbeProfile {
+        model: &plan.model,
+        effort: &plan.effort,
+        guide: GuideRoute::OpenRouter,
+        scheduled_at: "2026-10-30T13:00:00Z",
+    };
+    let secrets = if plan.mode == "live" {
+        gennie_config::Secrets::load(&plan.guide_environment)?
+    } else {
+        gennie_config::Secrets::default()
+    };
+    if plan.mode == "live" && secrets.openrouter_api_key.is_none() {
+        return Err("Falta clave de guía; no se inicia el caso".into());
+    }
+    let mut row = run_fixture(
+        case,
+        &profile,
+        secrets,
+        Duration::from_secs(plan.case_timeout_seconds),
+    )?;
     let expected = if plan.mode == "protocol" {
         "record"
     } else {
@@ -223,36 +295,15 @@ fn one(plan: &Plan, case: &Case) -> Result<Value> {
             && row["state"]["guide_attempts"] == 1
             && delivered == usize::from(action != "record")
     };
-    let checks_ok = phase_ok
-        && row["origin_ok"] == true
-        && row["selection_unchanged"] == true
-        && row["assignment_unchanged"] == true
-        && row["state"]["policy_unchanged"] == true
-        && row["state"]["effect_attempts"] == 0
-        && row["state"]["conversation_provider_rows"] == 0
-        && row["state"]["outbox_accepted"] == 1
-        && row["state"]["integrity"] == "ok"
-        && row["state"]["foreign_keys_ok"] == true
-        && reopen_same
-        && socket_removed;
-    row["case_id"] = json!(case.id);
-    row["elapsed_ms"] = json!(elapsed);
-    row["checks_ok"] = json!(checks_ok);
+    row["checks_ok"] = json!(phase_ok && row["checks_ok"] == true);
     row["expected_action"] = json!(expected);
     row["action_matches"] = json!(action == expected);
-    row["reopen_same"] = json!(reopen_same);
-    row["socket_removed"] = json!(socket_removed);
     row["baseline_action"] = json!(if case.baseline_changed {
         "notify"
     } else {
         "record"
     });
     row["complete_monetary_cost"] = Value::Null;
-    drop(reopened);
-    drop(backend);
-    let directory = fixture.directory.clone();
-    drop(fixture);
-    row["fixture_removed"] = json!(!directory.exists());
     Ok(row)
 }
 fn run() -> Result<()> {
@@ -335,4 +386,84 @@ fn run() -> Result<()> {
 #[ignore = "Sonda optativa: protocolo sin cuenta primero; live consume hasta4 turnos y4 guía con plan/acuse explícitos"]
 fn planned_contextual_notices_reach_the_origin_without_effects() {
     run().expect("Fallo de la sonda acotada de avisos ficticios");
+}
+
+#[test]
+#[ignore = "Usa Codex y, en dos comparaciones opcionales, el Guía con recordatorios ficticios"]
+fn isolated_reminder_scenarios_use_the_production_notice_worker() -> Result<()> {
+    let output = PathBuf::from(
+        std::env::var_os("GENNIE_REMINDER_PROBE_DIR").ok_or("Falta directorio de resultados")?,
+    );
+    let corpus: Corpus = serde_json::from_str(include_str!(
+        "../../tests/fixtures/contextual-reminders.json"
+    ))?;
+    assert_eq!(corpus.version, 1);
+    let profile = ProbeProfile {
+        model: "gpt-6.1-terra",
+        effort: "medium",
+        guide: GuideRoute::Off,
+        scheduled_at: "2026-12-09T15:55:00Z",
+    };
+    let mut rows = Vec::new();
+    for case in &corpus.cases {
+        let mut row = run_fixture(
+            case,
+            &profile,
+            gennie_config::Secrets::default(),
+            Duration::from_secs(85),
+        )?;
+        row["scenario"] = json!(case.observation);
+        row["expected_action"] = json!(case.expected_action);
+        row["route"] = json!("bot");
+        write(&output.join(format!("bot-{}.json", case.id)), &row)?;
+        eprintln!(
+            "Sonda ficticia {} bot: {}",
+            case.id, row["decision"]["action"]
+        );
+        rows.push(row);
+    }
+    let mut guide_available = false;
+    if let Some(environment) = std::env::var_os("GENNIE_REMINDER_PROBE_GUIDE_ENV") {
+        let profile = ProbeProfile {
+            guide: GuideRoute::OpenAi,
+            ..profile
+        };
+        for case in corpus
+            .cases
+            .iter()
+            .filter(|case| matches!(case.id.as_str(), "flowers" | "policy"))
+        {
+            let key = gennie_config::Secrets::load(Path::new(&environment))?.openai_api_key;
+            if key.is_none() {
+                break;
+            }
+            guide_available = true;
+            let secrets = gennie_config::Secrets {
+                openai_api_key: key,
+                ..Default::default()
+            };
+            let mut row = run_fixture(case, &profile, secrets, Duration::from_secs(85))?;
+            row["scenario"] = json!(case.observation);
+            row["expected_action"] = json!(case.expected_action);
+            row["route"] = json!("bot_with_guide");
+            write(&output.join(format!("guide-{}.json", case.id)), &row)?;
+            eprintln!(
+                "Sonda ficticia {} con Guía: {}",
+                case.id, row["decision"]["action"]
+            );
+            rows.push(row);
+        }
+    }
+    write(
+        &output.join("reminder-scenarios.json"),
+        &json!({
+            "as_of":profile.scheduled_at,"bot_model":profile.model,"bot_effort":profile.effort,
+            "guide_available":guide_available,"cases":rows
+        }),
+    )?;
+    assert!(
+        rows.iter()
+            .all(|row| row["checks_ok"] == true && row["fixture_removed"] == true)
+    );
+    Ok(())
 }

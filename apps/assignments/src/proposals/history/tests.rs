@@ -318,7 +318,7 @@ fn upgrading_eight_migrations_and_reopening_preserves_archived_source_and_both_c
                 c.query_row("SELECT count(*) FROM _soc_migrations_events", [], |r| {
                     r.get(0)
                 })?;
-            assert_eq!(count, 10);
+            assert_eq!(count, migrations.len() as i64);
             let issues: i64 =
                 c.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
                     r.get(0)

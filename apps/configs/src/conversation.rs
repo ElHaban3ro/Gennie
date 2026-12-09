@@ -1,11 +1,34 @@
 use gennie_core::Result;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+    Codex,
+    OpenAi,
+    OpenRouter,
+}
+impl Provider {
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Codex => "codex_chatgpt",
+            Self::OpenAi => "openai_responses",
+            Self::OpenRouter => "openrouter_responses",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        [Self::Codex, Self::OpenAi, Self::OpenRouter]
+            .into_iter()
+            .find(|provider| provider.id() == id)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub read_files: bool,
     pub write_files: bool,
     pub run_commands: bool,
     pub local_actions: bool,
+    pub provider: String,
     pub model: String,
     pub effort: String,
     pub personality: String,
@@ -19,6 +42,7 @@ impl Default for Settings {
             write_files: true,
             run_commands: true,
             local_actions: true,
+            provider: Provider::Codex.id().into(),
             model: "gpt-6-luna".into(),
             effort: "low".into(),
             personality: String::new(),
@@ -28,16 +52,30 @@ impl Default for Settings {
 }
 
 impl Settings {
+    pub fn provider(&self) -> Result<Provider> {
+        Provider::from_id(&self.provider)
+            .ok_or_else(|| "Proveedor de conversación no admitido".into())
+    }
+
     pub fn validate(&self) -> Result<()> {
+        let provider = self.provider()?;
         validate_text(&self.personality, 4000)?;
         validate_text(&self.instructions, 64000)?;
         if self.model.trim() != self.model
             || self.model.is_empty()
             || self.model.len() > 100
-            || !self
-                .model
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            || !self.model.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.')
+                    || (provider == Provider::OpenRouter && matches!(c, '/' | ':'))
+            })
+            || (provider == Provider::OpenRouter
+                && !self.model.split_once('/').is_some_and(|(namespace, name)| {
+                    !namespace.is_empty()
+                        && !namespace.contains(':')
+                        && !name.is_empty()
+                        && !name.contains('/')
+                }))
         {
             return Err("Identificador de modelo inválido".into());
         }

@@ -294,6 +294,7 @@ fn assistant_chat_page(
                     policy_id: e.policy_id,
                     policy_revision: e.policy_revision,
                     run_id: e.run_id.to_string(),
+                    novelty: e.novelty,
                 }),
                 delegation: entry.delegation.map(|d| DelegationCall {
                     job_id: d.job_id.to_string(),
@@ -666,10 +667,17 @@ impl Backend {
         let transcription = Arc::new(gennie_transcription::TranscriptionModule::with_mode(
             modes.transcription,
         ));
-        let llm = Arc::new(gennie_llm::LlmModule::with_mode(
-            modes.chat,
-            presence.conversation_journal(state.db.clone()),
-        ));
+        let model_credentials = gennie_llm::ModelCredentials::new(
+            secrets.openai_api_key.clone(),
+            secrets.openrouter_api_key.clone(),
+        );
+        let llm = Arc::new(
+            gennie_llm::LlmModule::with_mode(
+                modes.chat,
+                presence.conversation_journal(state.db.clone()),
+            )
+            .with_model_credentials(model_credentials.clone()),
+        );
         let tts = Arc::new(gennie_tts::TtsModule::with_inworld_api_key(
             secrets.inworld_api_key,
         ));
@@ -690,6 +698,7 @@ impl Backend {
                 llm: llm.clone(),
             }),
             gennie_plugins::AgentSettings {
+                credentials: model_credentials,
                 user: Arc::new(move || {
                     // El transporte MCP manual no necesita conversación ni inferencia.
                     let settings = gennie_employees::runtime_settings(
@@ -741,13 +750,17 @@ impl Backend {
         );
         modules.push(plugins_module);
         let guide_db = state.db.clone();
-        let proactivity = Arc::new(gennie_proactivity::ProactivityModule::with_guide(
+        let proactivity = Arc::new(gennie_proactivity::ProactivityModule::with_decision_keys(
             secrets.openrouter_api_key,
+            secrets.openai_api_key,
             Arc::new(move || {
                 let profile = gennie_employees::load(&guide_db, gennie_employees::Role::Guide)?;
-                let model = match profile.model.as_str() {
-                    "typesafe/jev-1.14" => gennie_proactivity::Model::Jev,
-                    "openai/gpt-6-luna-decisions" => gennie_proactivity::Model::OpenaiDecisions,
+                let model = match (profile.provider.as_str(), profile.model.as_str()) {
+                    ("openrouter_decisions", "typesafe/jev-1.14") => gennie_proactivity::Model::Jev,
+                    ("openrouter_decisions", "openai/gpt-6-luna-decisions") => {
+                        gennie_proactivity::Model::OpenaiDecisions
+                    }
+                    ("openai_decisions", "gpt-6-luna") => gennie_proactivity::Model::OpenaiLuna,
                     _ => return Err("Modelo de guía no admitido".into()),
                 };
                 Ok(gennie_proactivity::GuideSettings {
@@ -969,7 +982,7 @@ impl Backend {
                             {
                                 return Err("El encargo cambió, está pausado o no tiene autorización web".into());
                             }
-                            service.prepare_assignment(&serde_json::to_value(&record)?, None)
+                            service.prepare_assignment(&assignment_for_preparation(&record)?, None)
                         }),
                     });
                 }
@@ -1778,7 +1791,7 @@ impl Backend {
                     .parse()?;
                 let result = self
                     .plugins
-                    .prepare_assignment(&serde_json::to_value(record)?, Some(chat))?;
+                    .prepare_assignment(&assignment_for_preparation(&record)?, Some(chat))?;
                 let sources = result["sources"]
                     .as_array()
                     .ok_or("Resultado del constructor inválido")?;
@@ -2417,6 +2430,9 @@ impl Backend {
         }
         self.llm.take();
         self.voice.take();
+        if let Some(runner) = &self.executions {
+            runner.wait_for_running_execution(Duration::from_secs(5));
+        }
         let result = startup::stop_all(&self.modules, &self.started, &self.state);
         let mcp_result = self.mcp.take().map(|mut mcp| mcp.stop()).unwrap_or(Ok(()));
         let ingress = self
@@ -2511,6 +2527,14 @@ fn resolve_config_path(mut config: gennie_config::Config, env_file: &str) -> gen
         config.database_path = parent.join(&config.database_path);
     }
     config
+}
+
+fn assignment_for_preparation(record: &gennie_assignments::Record) -> Result<serde_json::Value> {
+    let mut value = serde_json::to_value(record)?;
+    if let Some(plan) = &record.document.monitoring {
+        value["monitoring_fields"] = serde_json::to_value(plan.required_fields())?;
+    }
+    Ok(value)
 }
 
 #[cfg(test)]

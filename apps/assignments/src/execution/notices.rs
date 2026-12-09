@@ -1,4 +1,5 @@
 //! Outbox de hechos de ejecución; el bot decide su redacción y posee la entrega al chat.
+pub use super::templates::permitted as template_permitted;
 use super::*;
 use gennie_db::{SqliteConnection, params};
 
@@ -43,12 +44,16 @@ pub struct Guidance {
     pub scope: String,
     pub signals: Vec<String>,
     pub decision_guidance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recontact_interval_minutes: Option<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guidance: Option<Guidance>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<Template>,
     pub event_key: String,
     pub destination: Delivery,
     pub assignment_id: i64,
@@ -63,10 +68,21 @@ pub struct Notice {
     pub observation: Option<String>,
     pub observation_truncated: bool,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Template {
+    pub kind: String,
+    pub id: i64,
+    pub asked: bool,
+    pub text: String,
+}
 impl Notice {
     pub fn validate(&self) -> Result<()> {
         self.destination.validate()?;
         if let Some(g) = &self.guidance {
+            if g.recontact_interval_minutes == Some(0) {
+                return Err("Intervalo para volver a preguntar no válido".into());
+            }
             for (text, max) in [
                 (&g.objective, 4000),
                 (&g.scope, 2000),
@@ -81,10 +97,28 @@ impl Notice {
                 crate::text(signal, 500, "Aspecto de seguimiento")?;
             }
         }
+        let expected_key = if let Some(template) = &self.template {
+            if !matches!(
+                template.kind.as_str(),
+                "deadline" | "content" | "change" | "semantic" | "operation"
+            ) || template.id <= 0
+                || self.guidance.is_some()
+                || self.observation.is_some()
+                || self.observation_truncated
+                || template.text.trim().is_empty()
+                || template.text.chars().count() > 1000
+                || template.text.contains('\0')
+            {
+                return Err("La plantilla de seguimiento no es válida".into());
+            }
+            format!("assignment-local:{}:{}", template.kind, template.id)
+        } else {
+            format!("assignment-execution:{}", self.run_id)
+        };
         if self.assignment_id <= 0
             || self.run_id <= 0
             || self.policy_revision == 0
-            || self.event_key != format!("assignment-execution:{}", self.run_id)
+            || self.event_key != expected_key
             || self.instance_id.len() != 32
             || !self.instance_id.bytes().all(|b| b.is_ascii_hexdigit())
             || self.policy_id.is_empty()
@@ -124,6 +158,15 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
             |r| r.get::<_, String>(0),
         )
         .map(|s| serde_json::from_str(&s))??;
+    if policy.assignment.document.monitoring.is_some() {
+        return templates::queue_operation(c, run_id, code.as_deref().unwrap_or_default());
+    }
+    if code.as_deref() == Some("target_busy")
+        && policy.trigger == super::Trigger::Preparation
+        && (policy.contextual_notice || policy.contextual_follow_up())
+    {
+        return Ok(());
+    }
     let Some(destination) = policy.delivery.clone() else {
         return Ok(());
     };
@@ -140,6 +183,7 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
             scope: follow.scope.clone(),
             signals: follow.signals.clone(),
             decision_guidance: follow.decision_guidance.clone(),
+            recontact_interval_minutes: follow.recontact_interval_minutes,
         })
     } else {
         None
@@ -153,6 +197,7 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
             .is_some_and(|s| s.chars().count() > MAX_OBSERVATION_CHARACTERS);
     let notice = Notice {
         guidance,
+        template: None,
         event_key: format!("assignment-execution:{run_id}"),
         destination,
         assignment_id: policy.assignment.id,
@@ -181,6 +226,15 @@ impl Store {
             let text=q.query_map([],|r|r.get::<_,String>(0))?.next().transpose()?;
             text.map(|s|Ok(serde_json::from_str(&s)?)).transpose()
         })
+    }
+    pub(super) fn next_template_notice(&self) -> Result<Option<Notice>> {
+        self.db.with_connection(|db| templates::pending(db))
+    }
+    pub(super) fn confirm_template(&self, notice: &Notice, delivered: bool) -> Result<()> {
+        self.db
+            .with_connection(|c| templates::confirm(c, notice, delivered))?;
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
     }
     pub(super) fn accept_execution_notice(&self, notice: &Notice) -> Result<()> {
         self.db.with_connection(|c| {

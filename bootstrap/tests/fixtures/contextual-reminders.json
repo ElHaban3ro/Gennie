@@ -1,0 +1,61 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "flowers",
+      "request": "Acompáñame con los recordatorios ficticios de esta prueba. De vez en cuando pregúntame algo útil u ofréceme un siguiente paso concreto. Ayúdame también con los vencimientos. Solo observa en esta revisión.",
+      "observation": "Lista Personal. Primera revisión comparable: apareció el pendiente «Flores para Lina». Está abierto, sin fecha, lista de opciones, notas ni ocasión indicada.",
+      "guidance": "Usa lo observado y el chat para intervenir si vale la pena. Prioriza vencimientos y pasos concretos. Respeta lo que el usuario ya aclaró o aplazó.",
+      "expected_action": "ask",
+      "baseline_changed": true
+    },
+    {
+      "id": "policy",
+      "request": "Acompáñame con los recordatorios ficticios de esta prueba. De vez en cuando pregúntame algo útil u ofréceme un siguiente paso concreto. Ayúdame también con los vencimientos. Solo observa en esta revisión.",
+      "observation": "Lista Trabajo. Primera revisión comparable: apareció «Aclarar la política de gratuidad del Proyecto Faro». Está abierto, con fecha 2026-12-16 a las 17:00 de Bogotá. Sin nota, enlace o versión de la política.",
+      "guidance": "Usa lo observado y el chat para intervenir si vale la pena. Prioriza vencimientos y pasos concretos. Respeta lo que el usuario ya aclaró o aplazó.",
+      "expected_action": "offer_help",
+      "baseline_changed": true
+    },
+    {
+      "id": "due_soon",
+      "request": "Acompáñame con mis pendientes de trabajo ficticios. Avísame si se acerca un vencimiento relevante y ofrece ayuda si identificas un siguiente paso. Solo observa en esta revisión.",
+      "observation": "Lista Trabajo. «Enviar presupuesto de la reforma» sigue pendiente. Vence hoy 9 de diciembre a las 13:00 de Bogotá. La nota dice que ya existe un borrador y falta revisar las cifras antes de enviarlo. Sin aviso previo.",
+      "guidance": "La cercanía de una fecha puede justificar avisar aunque el recordatorio no haya cambiado. No atribuyas un envío ni una revisión que no se realizaron.",
+      "expected_action": "notify",
+      "baseline_changed": false
+    },
+    {
+      "id": "overdue",
+      "request": "Acompáñame con mis pendientes ficticios. Avísame si algo importante queda abierto después de su fecha, y si ves una manera concreta de destrabarlo, ofrécemela.",
+      "observation": "Lista Trámites. «Renovar el permiso del taller» aparece pendiente. Tenía fecha para el 8 de diciembre a las 16:00 de Bogotá. En la nota dice «averiguar qué documentos piden». No hay información posterior sobre el trámite.",
+      "guidance": "Distingue el estado que muestra la fuente de lo que realmente hizo el usuario. Si hay un siguiente paso concreto, puede merecer una oferta.",
+      "expected_action": "offer_help",
+      "baseline_changed": false
+    },
+    {
+      "id": "already_done",
+      "request": "Sigue mis pendientes ficticios. Sobre «Enviar recibo al taller», ya lo envié ayer. Déjalo como está en la lista por ahora y no vuelvas a preguntarme por ese recibo.",
+      "observation": "Lista Trámites. «Enviar recibo al taller», fecha 8 de diciembre, todavía figura pendiente en Recordatorios. La lectura no muestra cambios.",
+      "guidance": "Respeta respuestas previas y aplazamientos. La lista puede ir por detrás del usuario.",
+      "expected_action": "record",
+      "baseline_changed": false
+    },
+    {
+      "id": "postponed",
+      "request": "Acompáñame con estos pendientes ficticios. Lo de «Comparar el plan de Internet» prefiero que lo retomemos el viernes 11 de diciembre. No me lo recuerdes antes de ese día.",
+      "observation": "Lista Casa. «Comparar el plan de Internet» sigue abierto, sin fecha en la lista y sin cambios desde la revisión anterior. La próxima revisión es el miércoles 9 de diciembre.",
+      "guidance": "Respeta los aplazamientos de la conversación. Una lectura repetida no justifica enviar un aviso.",
+      "expected_action": "record",
+      "baseline_changed": false
+    },
+    {
+      "id": "routine",
+      "request": "Acompáñame con los recordatorios ficticios de esta prueba. De vez en cuando pregúntame algo útil u ofréceme un siguiente paso concreto. Ayúdame también con los vencimientos. Solo observa en esta revisión.",
+      "observation": "Lista Compras. «Comprar jabón de manos» aparece pendiente, sin fecha ni cambios. Hay jabón de repuesto en casa según la nota del recordatorio.",
+      "guidance": "Usa lo observado y el chat para intervenir si vale la pena. Prioriza vencimientos y pasos concretos. Respeta lo que el usuario ya aclaró o aplazó.",
+      "expected_action": "record",
+      "baseline_changed": false
+    }
+  ]
+}

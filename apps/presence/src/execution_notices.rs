@@ -78,9 +78,11 @@ mod tests {
         let id = crate::history::conversation_for_thread(&db, "origin").unwrap();
         let origin = crate::delegation::origin(&db, id).unwrap().unwrap();
         let update = Update {
+            template: None,
             event_key: "assignment-execution:12".into(),
             origin,
             reference: gennie_llm::notices::Reference {
+                novelty: None,
                 assignment_id: 7,
                 instance_id: "a".repeat(32),
                 policy_id: "policy-fixture".into(),

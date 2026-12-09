@@ -1,8 +1,8 @@
 //! Perfiles, configuración y permisos efectivos de los empleados.
 pub mod appearance;
 pub mod avatar;
-pub use gennie_configs::conversation::Settings;
 use gennie_configs::conversation::validate_text;
+pub use gennie_configs::conversation::{Provider, Settings};
 use gennie_core::{AppModule, AppState, Migration};
 
 pub const CATALOG_MIGRATION: Migration = Migration {
@@ -67,12 +67,6 @@ impl Role {
             Self::Guide => "proactivity_guide",
         }
     }
-    fn provider(self) -> &'static str {
-        match self {
-            Self::Bot | Self::Helper => "codex_chatgpt",
-            Self::Guide => "openrouter_decisions",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,26 +103,41 @@ impl Profile {
         if let Some(role) = [Role::Bot, Role::Helper, Role::Guide]
             .into_iter()
             .find(|role| role.id() == self.id)
-            && (self.role != role.as_str() || self.provider != role.provider())
+            && self.role != role.as_str()
         {
-            return Err("No se puede cambiar el tipo o proveedor de un empleado base".into());
+            return Err("No se puede cambiar el tipo de un empleado base".into());
         }
-        if !["codex_chatgpt", "openrouter_decisions"].contains(&self.provider.as_str())
-            || (matches!(self.role.as_str(), "bot" | "helper") && self.provider != "codex_chatgpt")
-            || (self.role == "guide" && self.provider != "openrouter_decisions")
-        {
+        let llm = Provider::from_id(&self.provider).is_some();
+        let decisions = matches!(
+            self.provider.as_str(),
+            "openrouter_decisions" | "openai_decisions"
+        );
+        let provider_supported = match self.role.as_str() {
+            "bot" | "helper" => llm,
+            "guide" => decisions,
+            _ => llm || decisions,
+        };
+        if !provider_supported {
             return Err("Tipo y proveedor de empleado incompatibles".into());
         }
         validate_text(&self.personality, 4000)?;
         validate_text(&self.instructions, 64000)?;
-        if self.provider == "openrouter_decisions" {
+        if decisions {
+            let model_supported = matches!(
+                (self.provider.as_str(), self.model.as_str()),
+                (
+                    "openrouter_decisions",
+                    "typesafe/jev-1.14" | "openai/gpt-6-luna-decisions"
+                ) | ("openai_decisions", "gpt-6-luna")
+            );
+            if !model_supported {
+                return Err("El modelo no está disponible para el proveedor del Guía".into());
+            }
             if self.effort.is_some()
                 || self.read_files
                 || self.write_files
                 || self.run_commands
                 || self.local_actions
-                || !["typesafe/jev-1.14", "openai/gpt-6-luna-decisions"]
-                    .contains(&self.model.as_str())
             {
                 return Err("La guía solo admite clasificación remota sin herramientas".into());
             }
@@ -146,6 +155,7 @@ impl Profile {
             write_files: self.write_files,
             run_commands: self.run_commands,
             local_actions: self.local_actions,
+            provider: self.provider.clone(),
             model: self.model.clone(),
             effort: self.effort.clone().unwrap_or_default(),
             personality: self.personality.clone(),
@@ -197,8 +207,8 @@ pub fn runtime_settings(db: &Database, role: Role) -> Result<Settings> {
 pub fn runtime_settings_by_id(db: &Database, id: &str) -> Result<Settings> {
     db.with_connection(|c| {
         let profile = read(c, id)?;
-        if profile.provider != "codex_chatgpt" {
-            return Err("Este empleado no ejecuta sesiones Codex".into());
+        if Provider::from_id(&profile.provider).is_none() {
+            return Err("Este empleado no ejecuta sesiones de conversación".into());
         }
         if !profile.enabled {
             return Err(Box::new(HelperDisabled));

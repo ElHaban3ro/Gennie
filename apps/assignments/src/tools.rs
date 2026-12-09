@@ -19,7 +19,7 @@ pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
     let create = store.clone();
     let create_origin = origin.clone();
     tools.push(Tool {
-        definition: definition("assignments_create", "Registra un encargo, no lo ejecuta. Comprueba antes de enviar: applications contiene objetos {name,kind}, kind solo admite web o desktop; un servicio en la nube pedido expresamente se registra de ordinario con kind=web y la URL oficial. Si pidió consultar esa fuente, guarda la autorización de solo consulta con la vía web; authorization.scope es texto, allowed_routes es una lista de rutas explícitas o [] sin ninguna vía. Para revisiones de aplicaciones necesita los datos del plan y la fuente, no que el usuario copie listas, notas o capturas al chat. Identifica aplicación, ámbito/resultado y si la revisión es puntual o recurrente; incluye applications cuando dependa de una app, aunque su acceso esté pendiente. Antes de guardar concreta el efecto observable y qué debe conservarse usando el contexto existente. Si hay interpretaciones que cambian acciones, destino o conservación, acláralas con una pregunta breve; no pidas diseño técnico ni añadas requisitos no pedidos. Conserva el resultado acordado en description y el ámbito en context/authorization. Separa objetivo (description), método (method) y autorización (authorization). method referencia un plugin y funciones alternativas equivalentes en orden; el constructor aislado determina sus transportes al explorarlas y verificarlas. No inventes vías verificadas ni amplíes permisos ante fallos; MCP es el canal, no un método. Consulta method_resolution para evidencia vigente; no prueba ejecución. Deja el método pendiente si falta integración. Para cada día a una hora usa kind=recurring, recurrence={frequency:daily,local_time:HH:mm,weekdays:[]} y notify_at=null u omitido. No conviertas la hora diaria en fecha UTC ni rellenes notify_at para recurrencias. Si el backend rechaza campos incompatibles, corrige y reintenta la misma request_key. Separa aviso y preparación. Si pide acompañamiento continuo, incluye follow_up con alcance, aspectos abiertos a valorar y criterio contextual de intervención; no impongas importancia ni umbrales fijos. Guardar la política no activa revisiones ni autoriza efectos. Reutiliza contexto y fecha/zona de assignments_list; no preguntes la zona si no hay contradicción. Redacta título/descripción y deduce tipo, prioridad, pasos y política sin pedir que el usuario rellene campos. Pregunta solo por el principal dato indispensable ausente, como un horario obligatorio o una fuente ambigua. No inventes horarios ni autorizaciones; motivo y otros datos opcionales pueden quedar vacíos. Usa una request_key estable para no duplicar al repetir la llamada. Confirma solo tras éxito y resume los datos guardados. No ocultes bloqueos ni inventes disponibilidad. No añadas advertencias automáticas sobre implementación, ejecución o integración; esos metadatos no son texto de la confirmación. Tampoco afirman que una revisión se haya ejecutado.", json!({"type":"object","properties":{"request_key":{"type":"string","minLength":1,"maxLength":120},"document":create_document},"required":["request_key","document"],"additionalProperties":false}),false),
+        definition: definition("assignments_create", "Registra un encargo, no lo ejecuta. Comprueba antes de enviar: applications contiene objetos {name,kind}, kind solo admite web o desktop; un servicio en la nube pedido expresamente se registra de ordinario con kind=web y la URL oficial. Si pidió consultar esa fuente, guarda la autorización de solo consulta con la vía web; authorization.scope es texto, allowed_routes es una lista de rutas explícitas o [] sin ninguna vía. Para revisiones de aplicaciones necesita los datos del plan y la fuente, no que el usuario copie listas, notas o capturas al chat. Identifica aplicación, ámbito/resultado y si la revisión es puntual o recurrente; incluye applications cuando dependa de una app, aunque su acceso esté pendiente. Antes de guardar concreta el efecto observable y qué debe conservarse usando el contexto existente. Si hay interpretaciones que cambian acciones, destino o conservación, acláralas con una pregunta breve; no pidas diseño técnico ni añadas requisitos no pedidos. Conserva el resultado acordado en description y el ámbito en context/authorization. Separa objetivo (description), método (method) y autorización (authorization). method referencia un plugin y funciones alternativas equivalentes en orden; el constructor aislado determina sus transportes al explorarlas y verificarlas. No inventes vías verificadas ni amplíes permisos ante fallos; MCP es el canal, no un método. Consulta method_resolution para evidencia vigente; no prueba ejecución. Deja el método pendiente si falta integración. Para cada día a una hora usa kind=recurring, recurrence={frequency:daily,local_time:HH:mm,weekdays:[]} y notify_at=null u omitido. No conviertas la hora diaria en fecha UTC ni rellenes notify_at para recurrencias. Si el backend rechaza campos incompatibles, corrige y reintenta la misma request_key. Separa aviso y preparación. Para seguimiento condicional nuevo guarda monitoring v1 con fuente, alcance, condiciones, opciones, destino y permisos acordados; usa preparation.interval_minutes para la cadencia. Un vencimiento usa deadline y un mensaje importante usa important_message. Distingue los nombres de campos que el plan requiere de los campos que la función verificada efectivamente ofrece. Conserva follow_up en encargos anteriores. Vincula el método base antes de abrir una revisión para cualquier ampliación pendiente. Guardar la política no activa revisiones ni autoriza efectos. Reutiliza contexto y fecha/zona de assignments_list; no preguntes la zona si no hay contradicción. Redacta título/descripción y deduce tipo, prioridad, pasos y política sin pedir que el usuario rellene campos. Pregunta solo por el principal dato indispensable ausente, como un horario obligatorio o una fuente ambigua. No inventes horarios ni autorizaciones; motivo y otros datos opcionales pueden quedar vacíos. Usa una request_key estable para no duplicar al repetir la llamada. Confirma solo tras éxito y resume los datos guardados. No ocultes bloqueos ni inventes disponibilidad. No añadas advertencias automáticas sobre implementación, ejecución o integración; esos metadatos no son texto de la confirmación. Tampoco afirman que una revisión se haya ejecutado.", json!({"type":"object","properties":{"request_key":{"type":"string","minLength":1,"maxLength":120},"document":create_document},"required":["request_key","document"],"additionalProperties":false}),false),
         call: Box::new(move |mut v| {
             if let Some(document) = v.get_mut("document").and_then(Value::as_object_mut)
                 && !document.contains_key("timezone") {
@@ -27,7 +27,9 @@ pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
                 document.insert("timezone".into(), json!(zone));
             }
             normalize_action_scope(&mut v)?;
-            let a:Create=serde_json::from_value(v)?; Ok(json!({"assignment":create.create_guarded(&a.request_key,a.document,create_origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),
+            let a:Create=serde_json::from_value(v)?;
+            crate::monitoring::actions::require_user_approval(&a.document,None)?;
+            Ok(json!({"assignment":create.create_guarded(&a.request_key,a.document,create_origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),
     });
     let executions = store.clone();
     let activity = store.clone();
@@ -70,7 +72,10 @@ pub fn tools_with_origin(store: Store, origin: ScopedOrigin) -> Vec<Tool> {
     });
     tools.push(Tool {
         definition: definition("assignments_update","Sustituye el plan completo de un encargo después de consultarlo. expected_revision evita sobrescribir cambios concurrentes. También permite pausar, completar o cancelar el registro; cambiar su revisión invalida la configuración programada anterior antes de otro envío. Esta herramienta no activa ejecuciones.",json!({"type":"object","properties":{"id":{"type":"integer","minimum":1},"expected_revision":{"type":"integer","minimum":1},"document":document},"required":["id","expected_revision","document"],"additionalProperties":false}),false),
-        call:Box::new(move |v| { let a:Update=serde_json::from_value(v)?; Ok(json!({"assignment":store.update_guarded(a.id,a.expected_revision,a.document,origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),
+        call:Box::new(move |v| { let a:Update=serde_json::from_value(v)?;
+            let origin=origin()?;
+            if origin.is_none() { crate::monitoring::actions::require_user_approval(&a.document,None)?; }
+            Ok(json!({"assignment":store.update_guarded(a.id,a.expected_revision,a.document,origin.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),
     });
     tools
 }
@@ -149,8 +154,10 @@ pub(crate) fn document_schema() -> Value {
             "scope":{"type":"string","minLength":1,"maxLength":2000,"description":"Qué observar y qué cambios conservar en el futuro historial, aunque no se avise: completadas, reabiertas u otros cambios propios de esta necesidad."},
             "signals":{"type":"array","maxItems":24,"items":{"type":"string","minLength":1,"maxLength":500},"description":"Aspectos o preguntas pertinentes que propone el agente para este encargo. Son libres, sin catálogo obligatorio de importancia/dificultad ni umbrales predeterminados. Vacío si basta con la orientación general; no inventar valoraciones de tareas que no se han leído."},
             "decision_guidance":{"type":"string","minLength":1,"maxLength":4000,"description":"Cómo decidir en cada revisión si registrar sin interrumpir, avisar, preguntar, proponer ayuda o considerar una acción delegada, usando cambios, contexto, relevancia e historial. No equivale a una notificación por cada revisión. El agente propone una orientación breve adecuada al encargo: agrupar asuntos relacionados, evitar repetir la misma pregunta mientras se espera respuesta y respetar aplazamientos. Sin reglas ni plazos universales."},
+            "recontact_interval_minutes":{"type":["integer","null"],"minimum":1,"maximum":u32::MAX,"description":"Minutos desde el último aviso sobre el mismo asunto antes de poder retomarlo. El agente elige el plazo para cada encargo según urgencia, plazo y contexto, respetando lo pedido por el usuario. Guárdalo al crear un seguimiento que pueda volver a preguntar. Omitir si el encargo no necesita volver a preguntar. Es independiente de preparation.interval_minutes."},
             "action_scope":{"type":["string","null"],"minLength":1,"maxLength":2000,"description":"Solo acciones delegadas expresamente por el usuario y sus límites. null si no hay delegación de ejecución; no inventar autorización ni reemplazar permisos del sistema. El texto no ejecuta acciones."}
         }},
+        "monitoring":crate::monitoring::schema(),
         "method":{"type":["object","null"],"additionalProperties":false,"required":["plugin_id","functions"],"description":"Referencia al plugin; las funciones son alternativas equivalentes para el objetivo en orden de preferencia. El constructor descubre HTTP/web; no guardar resultados ni transportes inventados. Ausente significa método pendiente.","properties":{"plugin_id":{"type":"string"},"functions":{"type":"array","minItems":1,"maxItems":20,"uniqueItems":true,"items":{"type":"string"}}}},
         "authorization":{"type":["object","null"],"additionalProperties":false,"required":["scope"],"description":"Solo alcance y vías aceptados por el usuario; no inferir permisos nuevos por un fallo. Una lista vacía conserva el alcance sin autorizar ninguna vía. Ausente no concede autorización.","properties":{"scope":{"type":"string","minLength":1,"maxLength":2000},"allowed_routes":{"type":"array","minItems":0,"maxItems":4,"uniqueItems":true,"items":{"enum":["http","web","computer_use","mcp"]}}}},
         "applications":{"type":"array","description":"Aplicaciones de las que depende el trabajo. Si el usuario pide revisar una app, identifica y registra esa fuente; no requiere leerla, conectarla ni pedir capturas para guardar el encargo. Vacío para planes que no dependan de una aplicación.","maxItems":20,"items":{"type":"object","additionalProperties":false,"required":["name"],"anyOf":[{"required":["kind"]},{"required":["type"]}],"properties":{"type":{"enum":["desktop","web"],"description":"Alias de kind; usa solo uno."},"name":{"type":"string","description":"Nombre de la aplicación o servicio confirmado o inequívoco en la petición. No pedir al usuario datos técnicos que no hagan falta para identificarlo."},"kind":{"enum":["desktop","web"]},"url":optional_text,"plugin_available":{"type":"boolean","description":"Indicador histórico normalizado a false; consultar method_resolution para evidencia vigente"},"manual_required":{"type":"boolean","description":"Indicador histórico normalizado a true; no implica acceso autorizado ni ejecución"}}}}
@@ -171,6 +178,20 @@ mod tests {
         let store = Store::new(db);
         let mut registry = gennie_mcp::Registry::default();
         registry.register(tools(store.clone()))?;
+        let listing = registry
+            .respond(json!({"jsonrpc":"2.0","id":0,"method":"tools/list","params":{}}))
+            .unwrap();
+        let create = listing["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "assignments_create")
+            .unwrap();
+        assert_eq!(
+            create["inputSchema"]["properties"]["document"]["properties"]["follow_up"]["properties"]
+                ["recontact_interval_minutes"]["minimum"],
+            1
+        );
         let document = json!({"title":"Revisar correo", "description":"Revisión diaria", "kind":"recurring", "priority":"normal", "status":"active", "recurrence":{"frequency":"daily","local_time":"09:00"}, "applications":[{"name":"Correo", "type":"web"}], "authorization":{"scope":"Revisar el correo", "allowed_routes":[]}});
         let call = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"assignments_create","arguments":{"request_key":"fixture","document":document}}});
         let result = registry.respond(call).unwrap();
@@ -183,7 +204,7 @@ mod tests {
         );
         assert!(saved.authorization.unwrap().allowed_routes.is_empty());
         let mut structured = document.clone();
-        structured["follow_up"] = json!({"scope":"Correo", "decision_guidance":"Revisar con cuidado", "action_scope":{"actions":["Archivar spam"],"limits":["Conservar los demás"]}});
+        structured["follow_up"] = json!({"scope":"Correo", "decision_guidance":"Revisar con cuidado", "recontact_interval_minutes":75,"action_scope":{"actions":["Archivar spam"],"limits":["Conservar los demás"]}});
         structured["preparation"] =
             json!({"interval_minutes":1440,"rationale":"Una revisión diaria"});
         let request = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"assignments_create","arguments":{"request_key":"structured","document":structured}}});
@@ -196,7 +217,9 @@ mod tests {
             .into_iter()
             .find(|row| row.document.follow_up.is_some())
             .unwrap();
-        let scope = saved.document.follow_up.unwrap().action_scope.unwrap();
+        let follow_up = saved.document.follow_up.unwrap();
+        assert_eq!(follow_up.recontact_interval_minutes, Some(75));
+        let scope = follow_up.action_scope.unwrap();
         assert!(scope.contains("Archivar spam") && scope.contains("Conservar los demás"));
         let mut conflict = document.clone();
         conflict["applications"][0]["kind"] = json!("desktop");

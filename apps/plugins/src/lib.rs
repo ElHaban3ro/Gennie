@@ -10,6 +10,7 @@ mod store;
 mod strategy;
 mod tools;
 mod worker;
+pub use external_mcp::McpPermissionRequired;
 use gennie_core::{AppModule, AppState, Migration, Result};
 use gennie_db::Database;
 use gennie_llm::{Settings, codex::builder::BuilderControl};
@@ -128,12 +129,14 @@ pub type SettingsProvider = Arc<dyn Fn() -> Result<Settings> + Send + Sync>;
 pub struct AgentSettings {
     pub user: SettingsProvider,
     pub helper: SettingsProvider,
+    pub credentials: gennie_llm::ModelCredentials,
 }
 impl AgentSettings {
     pub fn shared(settings: SettingsProvider) -> Self {
         Self {
             user: settings.clone(),
             helper: settings,
+            credentials: gennie_llm::ModelCredentials::default(),
         }
     }
 }
@@ -166,6 +169,7 @@ struct Inner {
     browser: gennie_browser::Controller,
     journal: Arc<dyn BuildJournal>,
     settings: SettingsProvider,
+    credentials: gennie_llm::ModelCredentials,
     helper: PathBuf,
     root: PathBuf,
     enabled: AtomicBool,
@@ -203,6 +207,7 @@ impl PluginsModule {
                 browser,
                 journal,
                 settings: settings.helper,
+                credentials: settings.credentials,
                 helper,
                 root,
                 enabled: AtomicBool::new(false),
@@ -400,6 +405,19 @@ impl Controller {
                 .call(json!({"method":"plugins","action":"list"}))
         })
     }
+    pub fn recover_web_observation(
+        &self,
+        plugin: &str,
+        function: &str,
+        revision: i64,
+        arguments: &Value,
+        attempt: Option<i64>,
+    ) -> Result<bool> {
+        self.check()?;
+        self.0
+            .browser
+            .recover_web_observation(plugin, function, revision, arguments, attempt)
+    }
     fn catalogue_with(&self, fetch: impl FnOnce() -> Result<Value>) -> Result<Value> {
         self.check()?;
         // Los trabajos son independientes del proceso del navegador. Una operación web
@@ -470,8 +488,15 @@ impl Controller {
         let applications = document["applications"]
             .as_array()
             .ok_or("Fuentes no válidas")?;
+        let monitoring_source = document["monitoring"]["source"]["name"].as_str();
+        let is_web_source = |app: &Value| {
+            app["kind"] == "web" && monitoring_source.is_none_or(|name| app["name"] == name)
+        };
         let mut sources = Vec::new();
-        if !applications.iter().any(|app| app["kind"] == "web") {
+        if !applications.iter().any(is_web_source) {
+            if monitoring_source.is_some() {
+                return Err("La fuente del seguimiento necesita una aplicación web con el mismo nombre y su URL oficial para prepararla".into());
+            }
             return Ok(json!({"sources":sources}));
         }
         self.check()?;
@@ -486,7 +511,7 @@ impl Controller {
             .ok()
             .and_then(|v| v["plugins"].as_array());
         for (index, app) in applications.iter().enumerate() {
-            if app["kind"] != "web" {
+            if !is_web_source(app) {
                 continue;
             }
             if let Some((job_id, state)) =
@@ -541,7 +566,29 @@ impl Controller {
                 sources.push(json!({"source":app["name"],"status":"not_started","message":"No se pudo consultar el catálogo de plugins; vuelve a intentarlo."}));
                 continue;
             }
-            let objective = assignment_objective(document);
+            let mut objective = assignment_objective(document);
+            if let Some(fields) = assignment["monitoring_fields"].as_array() {
+                let fields = fields
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                objective.push_str(&format!("\nVerifica una función de consulta acotada que proyecte una colección de registros con estos campos: {fields}. No inventes valores ausentes para acreditar el contrato."));
+                if let Some(identity) = document["monitoring"]["source"]["identity_field"]
+                    .as_str()
+                    .filter(|_| {
+                        document["monitoring"]["conditions"]
+                            .as_array()
+                            .is_some_and(|conditions| {
+                                conditions.iter().any(|c| c["kind"] == "important_message")
+                            })
+                    })
+                {
+                    objective.push_str(&format!(" Usa un workflow con una colección tracking y un paso read de primer nivel. Para confirmar mensajes nuevos se requiere tracking.key={identity}, identity=stable y coverage=complete del ámbito acordado. Si la fuente ofrece solo una ventana, indica la limitación y conserva la cobertura observada."));
+                } else {
+                    objective.push_str(" Para HTTP o una página usa result_type=array y fields. Para workflow usa una colección tracking con un paso read de primer nivel.");
+                }
+            }
             let request_key = match assignment_instance(assignment)? {
                 Some(instance) => format!("assignment_{id}_{revision}_{index}_{instance}"),
                 None => format!("assignment_{id}_{revision}_{index}"),
@@ -806,6 +853,17 @@ impl Controller {
         }
     }
     /// FRB recibe un documento pequeño; solo las operaciones del catálogo son editables.
+    /// Ruta de lectura incremental del ejecutor. No se registra como herramienta del modelo.
+    pub fn observe_feed(
+        &self,
+        server: &str,
+        tool: &str,
+        revision: i64,
+        arguments: Value,
+    ) -> Result<Value> {
+        self.0.mcp.observe_feed(server, tool, revision, arguments)
+    }
+
     pub fn request(&self, request: Value) -> Result<Value> {
         self.check()?;
         match request["action"].as_str() {

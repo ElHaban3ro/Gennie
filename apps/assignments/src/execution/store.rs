@@ -1,12 +1,18 @@
 use super::*;
+use crate::monitoring::{deadlines, inference, local};
 use crate::read;
 pub(super) enum Due {
     Idle,
     Advanced,
     Run(i64, Box<Policy>),
 }
+pub(super) struct ObservationRecovery {
+    pub run_id: i64,
+    pub web_attempt: Option<i64>,
+    pub policy: Policy,
+}
 use gennie_db::{SqliteConnection, params};
-fn version(c: &SqliteConnection, id: &str, revision: u32) -> Result<Policy> {
+pub(crate) fn version(c: &SqliteConnection, id: &str, revision: u32) -> Result<Policy> {
     let text: String = c.query_row(
         "SELECT document FROM assignment_execution_versions WHERE policy_id=?1 AND revision=?2",
         params![id, revision],
@@ -14,7 +20,14 @@ fn version(c: &SqliteConnection, id: &str, revision: u32) -> Result<Policy> {
     )?;
     Ok(serde_json::from_str(&text)?)
 }
-fn current(c: &SqliteConnection, policy: &Policy) -> Result<bool> {
+fn next_observation(policy: &Policy, now: i64) -> Result<Option<i64>> {
+    let until = policy.until.as_deref().map(schedule::epoch).transpose()?;
+    Ok(policy
+        .calendar
+        .next_after(now)?
+        .filter(|date| until.is_none_or(|end| *date <= end)))
+}
+pub(crate) fn current(c: &SqliteConnection, policy: &Policy) -> Result<bool> {
     let mut q = c.prepare("SELECT instance_id,revision,document FROM assignments WHERE id=?1")?;
     let row = q
         .query_map([policy.assignment.id], |r| {
@@ -52,9 +65,52 @@ fn present(c: &SqliteConnection, id: &str) -> Result<Value> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     let policy = version(c, id, revision)?;
-    let running:i64=c.query_row("SELECT count(*) FROM assignment_execution_runs WHERE policy_id=?1 AND state IN ('reserved','running')",[id],|r|r.get(0))?;
+    let running:bool=c.query_row("SELECT EXISTS(SELECT 1 FROM assignment_execution_runs WHERE policy_id=?1 AND state IN ('reserved','running'))",[id],|r|r.get(0))?;
+    let mut reviews = c.prepare("SELECT completed_at FROM assignment_execution_runs WHERE policy_id=?1 AND state='succeeded' ORDER BY id DESC LIMIT 1")?;
+    let last_review_at = reviews
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .next()
+        .transpose()?;
+    let mut latest = c.prepare("SELECT state,code,scheduled_at,policy_revision FROM assignment_execution_runs WHERE policy_id=?1 ORDER BY id DESC LIMIT 1")?;
+    let last_attempt = latest.query_map([id], |r| Ok(json!({
+        "state": r.get::<_,String>(0)?, "code": r.get::<_,Option<String>>(1)?, "scheduled_at": r.get::<_,String>(2)?,
+        "policy_revision": r.get::<_,u32>(3)?,
+    })))?.next().transpose()?;
+    let current = current(c, &policy)?;
+    let block_reason = if state == "review_required" {
+        Some("Hay un resultado incierto pendiente de revisión")
+    } else if !current {
+        Some("El encargo cambió o dejó de estar activo")
+    } else if state == "stale" {
+        Some("La función tiene un resultado incierto pendiente de revisión")
+    } else if state == "paused"
+        && last_attempt.as_ref().is_some_and(|attempt| {
+            attempt["state"] == "rejected" && attempt["policy_revision"] == revision
+        })
+    {
+        match last_attempt
+            .as_ref()
+            .and_then(|attempt| attempt["code"].as_str())
+        {
+            Some("destination_unavailable") => Some("El chat de destino dejó de estar disponible"),
+            Some("preflight_failed") => {
+                Some("Falló la comprobación de la fuente, la función o sus permisos")
+            }
+            Some("rejected_before_effect") => {
+                Some("La función rechazó la lectura o ejecución antes de empezar")
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let monitoring = policy.assignment.document.monitoring.as_ref();
     Ok(
-        json!({"id":id,"revision":revision,"enabled":enabled,"state":state,"next_at":next,"current":current(c,&policy)?,"running":running>0,"configuration":policy}),
+        json!({"id":id,"revision":revision,"enabled":enabled,"state":state,"next_at":next,"current":current,"running":running,"configuration":policy,
+        "last_review_at":last_review_at,"last_attempt":last_attempt,"block_reason":block_reason,
+        "plan_version":monitoring.map(|plan| plan.version),"processing":monitoring.map(|_| "observing"),
+        "guide_authorized":monitoring.is_some_and(|plan| plan.guide_authorized()),
+        "guide_provider":monitoring.and_then(|plan| plan.guide_provider)}),
     )
 }
 fn trigger(trigger: Trigger) -> &'static str {
@@ -122,13 +178,32 @@ impl Store {
         })
     }
     /// Retirar consentimiento no depende del catálogo, disponibilidad o efecto de un plugin.
-    pub(super) fn revoke_contextual_notice(&self, id: &str, expected: u32) -> Result<Value> {
+    pub(super) fn revoke_guide(&self, id: &str, expected: u32) -> Result<Value> {
         let value=self.db.with_connection(|c| {let tx=c.transaction()?;
             let revision:u32=tx.query_row("SELECT revision FROM assignment_execution_policies WHERE id=?1",[id],|r|r.get(0))?;
             if revision!=expected {return Err("La configuración cambió; vuelve a consultarla".into());}
-            let mut policy=version(&tx,id,revision)?;policy.contextual_notice=false;policy.delivery=None;
+            let mut policy=version(&tx,id,revision)?;
             let next=revision.checked_add(1).ok_or("Revisión agotada")?;
+            let mut previous=None;
+            if policy.assignment.document.monitoring.is_some() {
+                if !current(&tx,&policy)? {return Err("El encargo cambió; consulta su revisión antes de retirar el permiso".into());}
+                let original=policy.clone();
+                let plan=policy.assignment.document.monitoring.as_mut().ok_or("Falta el seguimiento")?;
+                if !plan.guide_authorized() {return present(&tx,id);}
+                plan.revoke_guide();
+                if tx.execute("UPDATE assignments SET document=?3,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    WHERE id=?1 AND revision=?2",params![policy.assignment.id,policy.assignment.revision,serde_json::to_string(&policy.assignment.document)?])?!=1 {
+                    return Err("El encargo cambió antes de retirar el permiso".into());
+                }
+                policy.assignment=read(&tx,policy.assignment.id)?.into();
+                work::cancel_pending(&tx,&policy.assignment.instance_id,false)?;
+                previous=Some(original);
+            } else {
+                policy.contextual_notice=false;
+                policy.delivery=None;
+            }
             tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document) VALUES(?1,?2,?3)",params![id,next,serde_json::to_string(&policy)?])?;
+            if let Some(original)=previous { observations::retain_reference_without_guide(&tx,id,&original,&policy,next)?; }
             tx.execute("UPDATE assignment_execution_policies SET revision=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![id,next])?;
             let result=present(&tx,id)?;tx.commit()?;Ok(result)
         })?;
@@ -189,6 +264,11 @@ impl Store {
                 if pending {return Err("Revisa los intentos inciertos de esta configuración antes de sustituir su función".into());}
                 let running:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM assignment_execution_runs WHERE policy_id=?1 AND state IN ('reserved','running'))",[&id],|r|r.get(0))?;
                 if running {return Err("Espera a que termine la ejecución antes de cambiar su función o parámetros".into());}
+                if policy.assignment.document.monitoring.is_some() {
+                    let previous=version(&tx,&id,revision)?;
+                    let changed_source=previous.target!=policy.target || previous.arguments!=policy.arguments;
+                    work::cancel_pending(&tx, &policy.assignment.instance_id, changed_source)?;
+                }
                 (id,revision.checked_add(1).ok_or("Revisión agotada")?)
             }else{
                 if expected!=0 {return Err("La configuración ya no existe".into());}
@@ -203,11 +283,22 @@ impl Store {
         Ok(result)
     }
     pub fn execution_policies(&self, assignment_id: i64) -> Result<Value> {
+        self.execution_policies_at(assignment_id, jiff::Timestamp::now().as_second())
+    }
+    pub(super) fn execution_policies_at(&self, assignment_id: i64, now: i64) -> Result<Value> {
+        let now = schedule::utc(now)?;
         self.db.with_connection(|c| {
             let record=read(c,assignment_id)?;
             let ids={let mut q=c.prepare("SELECT id FROM assignment_execution_policies WHERE instance_id=?1 ORDER BY trigger")?;q.query_map([&record.instance_id],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?};
-            let pending:i64=c.query_row("SELECT count(*) FROM assignment_execution_notices n JOIN assignment_execution_runs r ON r.id=n.run_id JOIN assignment_execution_policies p ON p.id=r.policy_id WHERE p.instance_id=?1 AND n.state='pending'",[&record.instance_id],|r|r.get(0))?;
-            Ok(json!({"policies":ids.iter().map(|id|present(c,id)).collect::<Result<Vec<_>>>()?,"notices_pending":pending}))
+            let pending:i64=c.query_row("SELECT (SELECT count(*) FROM assignment_execution_notices n JOIN assignment_execution_runs r ON r.id=n.run_id JOIN assignment_execution_policies p ON p.id=r.policy_id WHERE p.instance_id=?1 AND n.state='pending')+(SELECT count(*) FROM assignment_monitoring_notices n JOIN assignment_execution_runs r ON r.id=n.run_id JOIN assignment_execution_policies p ON p.id=r.policy_id WHERE p.instance_id=?1 AND n.state='pending')",[&record.instance_id],|r|r.get(0))?;
+            let policies = ids.iter().map(|id| {
+                let mut policy = present(c, id)?;
+                if policy["plan_version"] == "v1" && policy["current"] == true {
+                    policy["next_deadline"] = json!(deadlines::next_known(c, id, &now)?);
+                }
+                Ok(policy)
+            }).collect::<Result<Vec<_>>>()?;
+            Ok(json!({"policies":policies,"notices_pending":pending}))
         })
     }
     pub(super) fn pause_execution(&self, id: &str, expected: u32) -> Result<Value> {
@@ -219,6 +310,9 @@ impl Store {
             let policy=version(&tx,id,revision)?;
             tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document) VALUES(?1,?2,?3)",params![id,next,serde_json::to_string(&policy)?])?;
             tx.execute("UPDATE assignment_execution_policies SET enabled=0,state=CASE WHEN state='review_required' THEN state ELSE 'paused' END,revision=?2,next_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![id,next])?;
+            if policy.assignment.document.monitoring.is_some() {
+                work::cancel_pending(&tx, &policy.assignment.instance_id, false)?;
+            }
             let result=present(&tx,id)?;tx.commit()?;Ok(result)
         })?;
         self.revision.fetch_add(1, Ordering::Release);
@@ -228,6 +322,7 @@ impl Store {
         self.db.with_connection(|c| {
             let tx=c.transaction()?;
             let ids={let mut q=tx.prepare("SELECT id FROM assignment_execution_runs WHERE state IN ('reserved','running')")?;q.query_map([],|r|r.get::<_,i64>(0))?.collect::<std::result::Result<Vec<_>,_>>()?};
+            tx.execute("UPDATE assignment_execution_runs SET state='cancelled',code='interrupted_read',completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='running' AND EXISTS(SELECT 1 FROM assignment_execution_versions v WHERE v.policy_id=assignment_execution_runs.policy_id AND v.revision=assignment_execution_runs.policy_revision AND json_type(v.document,'$.assignment.document.monitoring')='object')",[])?;
             tx.execute("UPDATE assignment_execution_runs SET state='uncertain',code='interrupted_after_dispatch',completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='running'",[])?;
             tx.execute("UPDATE assignment_execution_runs SET state='cancelled',code='interrupted_before_dispatch',completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='reserved'",[])?;
             tx.execute("UPDATE assignment_execution_policies SET enabled=0,state='review_required',next_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id IN (SELECT policy_id FROM assignment_execution_runs WHERE state='uncertain' AND resolution IS NULL)",[])?;
@@ -238,15 +333,92 @@ impl Store {
         self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
-    pub(super) fn next_execution(&self) -> Result<Option<i64>> {
+    pub(super) fn observations_to_recover(&self, now: i64) -> Result<Vec<ObservationRecovery>> {
+        self.db.with_connection(|c| {
+            let mut query = c.prepare(
+                "SELECT r.id,r.policy_id,r.policy_revision,r.output
+                 FROM assignment_execution_runs r
+                 JOIN assignment_execution_policies p ON p.id=r.policy_id AND p.revision=r.policy_revision
+                 WHERE p.state='review_required' AND p.enabled=0 AND r.state='uncertain'
+                   AND r.resolution IS NULL AND r.code IN ('effect_unconfirmed','interrupted_after_dispatch')
+                 ORDER BY r.id",
+            )?;
+            let mut recoveries = Vec::new();
+            for row in query.query_map([], |r| {
+                Ok((r.get::<_,i64>(0)?, r.get::<_,String>(1)?, r.get::<_,u32>(2)?, r.get::<_,Option<String>>(3)?))
+            })? {
+                let (run_id, id, revision, output) = row?;
+                let policy = version(c, &id, revision)?;
+                if !current(c, &policy)? || next_observation(&policy, now)?.is_none() { continue; }
+                let output = output.map(|text| serde_json::from_str::<Value>(&text)).transpose()?;
+                let web_attempt = output.as_ref().and_then(|value| value["web_attempt_id"].as_i64());
+                recoveries.push(ObservationRecovery { run_id, web_attempt, policy });
+            }
+            Ok(recoveries)
+        })
+    }
+    pub(super) fn resume_observation(
+        &self,
+        recovery: &ObservationRecovery,
+        now: i64,
+    ) -> Result<()> {
+        let Some(next) = next_observation(&recovery.policy, now)? else {
+            return Ok(());
+        };
+        let resumed = self.db.with_connection(|c| {
+            let tx = c.transaction()?;
+            if !current(&tx, &recovery.policy)? { return Ok(false); }
+            let row = tx.prepare(
+                "SELECT r.policy_id,r.policy_revision FROM assignment_execution_runs r
+                 JOIN assignment_execution_policies p ON p.id=r.policy_id AND p.revision=r.policy_revision
+                 WHERE r.id=?1 AND r.state='uncertain' AND r.resolution IS NULL AND p.state='review_required'",
+            )?.query_map([recovery.run_id], |r| Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?)))?
+                .next().transpose()?;
+            let Some((id, revision)) = row else { return Ok(false); };
+            tx.execute("UPDATE assignment_execution_runs SET state='cancelled',code='interrupted_read' WHERE id=?1", [recovery.run_id])?;
+            tx.execute("DELETE FROM assignment_execution_notices WHERE run_id=?1 AND state='pending'", [recovery.run_id])?;
+            tx.execute(
+                "UPDATE assignment_execution_policies SET enabled=1,state='active',next_at=?3,
+                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND revision=?2
+                 AND NOT EXISTS(SELECT 1 FROM assignment_execution_runs WHERE policy_id=?1 AND state='uncertain' AND resolution IS NULL)",
+                params![id, revision, schedule::utc(next)?],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })?;
+        if resumed {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(())
+    }
+    pub(super) fn next_execution(&self, now: i64) -> Result<Option<i64>> {
         self.db.with_connection(|c| {
             let next: Option<String> = c.query_row(
                 "SELECT min(next_at) FROM assignment_execution_policies WHERE enabled=1",
                 [],
                 |r| r.get(0),
             )?;
-            next.as_deref().map(schedule::epoch).transpose()
+            let deadline = deadlines::next_wake(c, &schedule::utc(now)?)?;
+            next.into_iter()
+                .chain(deadline)
+                .min()
+                .as_deref()
+                .map(schedule::epoch)
+                .transpose()
         })
+    }
+    pub(super) fn detect_deadlines(&self, now: i64) -> Result<bool> {
+        let now = schedule::utc(now)?;
+        let changed = self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let changed = deadlines::detect(&tx, &now)?;
+            tx.commit()?;
+            Ok(changed)
+        })?;
+        if changed {
+            self.revision.fetch_add(1, Ordering::Release);
+        }
+        Ok(changed)
     }
     pub(super) fn reserve_execution(&self, now: i64) -> Result<Due> {
         let due = self.db.with_connection(|c| {
@@ -254,17 +426,22 @@ impl Store {
             let row={let mut q=tx.prepare("SELECT id,revision,next_at FROM assignment_execution_policies WHERE enabled=1 AND next_at<=?1 ORDER BY next_at,id LIMIT 1")?;q.query_map([&now_utc],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,String>(2)?)))?.next().transpose()?};
             let Some((id,revision,due))=row else{return Ok(Due::Idle);};
             let policy=version(&tx,&id,revision)?;
-            if !current(&tx,&policy)? || pending_target(&tx,&policy.target)? {
+            if !current(&tx,&policy)? {
                 tx.execute("UPDATE assignment_execution_policies SET enabled=0,state='stale',next_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",[id])?;tx.commit()?;return Ok(Due::Advanced);
             }
             let due=schedule::epoch(&due)?;
             let slot=if policy.misfire==Misfire::RunLatest {policy.calendar.latest_at(now)?.unwrap_or(due).max(due)}else{due};
             let until=policy.until.as_deref().map(schedule::epoch).transpose()?;
-            let skipped=now.saturating_sub(slot)>i64::from(policy.max_lateness_minutes)*60 || until.is_some_and(|at|now>at);
+            let skip_code=if now.saturating_sub(slot)>i64::from(policy.max_lateness_minutes)*60 || until.is_some_and(|at|now>at) {
+                Some("missed_or_expired")
+            } else if pending_target(&tx,&policy.target)? {
+                Some("target_review_pending")
+            } else { None };
+            let skipped=skip_code.is_some();
             let next=policy.calendar.next_after(now)?.filter(|at|until.is_none_or(|end|*at<=end));
             tx.execute("UPDATE assignment_execution_policies SET next_at=?2,enabled=?3,state=?4,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![id,next.map(schedule::utc).transpose()?,next.is_some(),if next.is_some(){"active"}else{"completed"}])?;
-            let changed=tx.execute("INSERT OR IGNORE INTO assignment_execution_runs(policy_id,policy_revision,scheduled_at,state,code,completed_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id,revision,schedule::utc(slot)?,if skipped{"skipped"}else{"reserved"},if skipped{Some("missed_or_expired")}else{None},if skipped{Some(now_utc)}else{None}])?;
-            if changed==1 && skipped { notices::queue(&tx,tx.last_insert_rowid())?; }
+            let changed=tx.execute("INSERT OR IGNORE INTO assignment_execution_runs(policy_id,policy_revision,scheduled_at,state,code,completed_at) VALUES(?1,?2,?3,?4,?5,?6)",params![id,revision,schedule::utc(slot)?,if skipped{"skipped"}else{"reserved"},skip_code,if skipped{Some(now_utc)}else{None}])?;
+            if changed==1 && skip_code==Some("missed_or_expired") { notices::queue(&tx,tx.last_insert_rowid())?; }
             let run=(changed==1 && !skipped).then(||tx.last_insert_rowid());
             tx.commit()?;Ok(run.map(|id|Due::Run(id,Box::new(policy))).unwrap_or(Due::Advanced))
         })?;
@@ -321,6 +498,45 @@ impl Store {
         self.revision.fetch_add(1, Ordering::Release);
         Ok(())
     }
+    pub(super) fn monitoring_cursor(&self, run: i64, policy: &Policy) -> Result<Option<String>> {
+        self.db.with_connection(|db| {
+            let id: String = db.query_row(
+                "SELECT policy_id FROM assignment_execution_runs WHERE id=?1",
+                [run],
+                |r| r.get(0),
+            )?;
+            observations::cursor(db, &id, policy)
+        })
+    }
+    pub(super) fn finish_observation(
+        &self,
+        run: i64,
+        policy: &Policy,
+        cursor: Option<&str>,
+        batch: observations::Batch,
+    ) -> Result<()> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let (id, at, valid): (String, String, bool) = tx.query_row(
+                "SELECT r.policy_id,r.started_at,p.revision=r.policy_revision AND p.state IN ('active','completed')
+                FROM assignment_execution_runs r JOIN assignment_execution_policies p ON p.id=r.policy_id
+                WHERE r.id=?1 AND r.state='running'", [run], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+            )?;
+            let (state, code, summary) = if valid && current(&tx, policy)? {
+                let (code, summary) = observations::commit(&tx, run, &id, policy, &at, cursor, batch)?;
+                (if matches!(code,"observation_recorded"|"page_recorded") {"succeeded"} else {"rejected"}, code, summary)
+            } else { ("cancelled","dispatch_not_permitted",None) };
+            tx.execute("UPDATE assignment_execution_runs SET state=?2,code=?3,output=?4,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
+                params![run,state,code,summary.map(|v|serde_json::to_string(&v)).transpose()?])?;
+            if code=="observation_recorded" && let Some(plan) = &policy.assignment.document.monitoring {
+                templates::queue_observation(&tx,run,plan)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
     pub(super) fn execution_runs(&self, id: &str, before: Option<i64>) -> Result<Value> {
         self.db.with_connection(|c| {
             let mut q=c.prepare("SELECT id,policy_revision,scheduled_at,state,code,output,output_omitted,started_at,completed_at,resolution FROM assignment_execution_runs WHERE policy_id=?1 AND (?2 IS NULL OR id<?2) ORDER BY id DESC LIMIT 50")?;
@@ -332,7 +548,16 @@ impl Store {
     pub(super) fn execution_run_details(&self, run_id: i64) -> Result<Value> {
         self.db.with_connection(|c| {
             let (id,revision,at,state,code,output,omitted,resolution)=c.query_row("SELECT policy_id,policy_revision,scheduled_at,state,code,output,output_omitted,resolution FROM assignment_execution_runs WHERE id=?1",[run_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?,r.get::<_,Option<String>>(5)?,r.get::<_,bool>(6)?,r.get::<_,Option<String>>(7)?)))?;
-            Ok(json!({"id":run_id,"policy_id":id,"policy_revision":revision,"scheduled_at":at,"state":state,"code":code,"output":output.map(|text|serde_json::from_str::<Value>(&text)).transpose()?,"output_omitted":omitted,"resolution":resolution,"configuration":version(c,&id,revision)?}))
+            let policy=version(c,&id,revision)?;
+            let mut detail=json!({"id":run_id,"policy_id":id,"policy_revision":revision,"scheduled_at":at,"state":state,"code":code,"output":output.map(|text|serde_json::from_str::<Value>(&text)).transpose()?,"output_omitted":omitted,"resolution":resolution,"configuration":policy});
+            if let Some(plan) = &policy.assignment.document.monitoring {
+                detail["monitoring_events"]=json!(work::activity(c,run_id)?);
+                detail["monitoring_deadlines"]=json!(deadlines::activity(c,run_id)?);
+                detail["monitoring_local_facts"]=json!(local::activity(c,run_id)?);
+                detail["monitoring_notices"]=json!(templates::activity(c,run_id)?);
+                detail["monitoring_usage"]=inference::activity(c,run_id,plan.inference_budget)?;
+            }
+            Ok(detail)
         })
     }
     pub(super) fn reconcile_execution(&self, run_id: i64, resolution: &str) -> Result<Value> {
@@ -367,8 +592,15 @@ impl Store {
         if !permitted {
             return Err("El resultado no está compartido con esta sesión del bot".into());
         }
-        Ok(
-            json!({"execution":{"run_id":run_id,"assignment_id":policy.assignment.id,"instance_id":policy.assignment.instance_id,"assignment_revision":policy.assignment.revision,"policy_id":details["policy_id"],"policy_revision":details["policy_revision"],"title":policy.assignment.document.title,"scheduled_at":details["scheduled_at"],"state":details["state"],"code":details["code"],"resolution":details["resolution"],"target":policy.target,"authorization":policy.assignment.document.authorization,"output":details["output"],"output_omitted":details["output_omitted"]},"read_only":true,"execution_activated":false}),
-        )
+        let mut result = json!({"execution":{"run_id":run_id,"assignment_id":policy.assignment.id,"instance_id":policy.assignment.instance_id,"assignment_revision":policy.assignment.revision,"policy_id":details["policy_id"],"policy_revision":details["policy_revision"],"title":policy.assignment.document.title,"scheduled_at":details["scheduled_at"],"state":details["state"],"code":details["code"],"resolution":details["resolution"],"target":policy.target,"authorization":policy.assignment.document.authorization,"output":details["output"],"output_omitted":details["output_omitted"]},"read_only":true,"execution_activated":false});
+        if let Some(events) = details.get("monitoring_events") {
+            result["execution"]["monitoring_events"] = events.clone();
+            result["execution"]["monitoring_deadlines"] = details["monitoring_deadlines"].clone();
+            result["execution"]["monitoring_local_facts"] =
+                details["monitoring_local_facts"].clone();
+            result["execution"]["monitoring_notices"] = details["monitoring_notices"].clone();
+            result["execution"]["monitoring_usage"] = details["monitoring_usage"].clone();
+        }
+        Ok(result)
     }
 }

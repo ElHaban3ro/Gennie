@@ -8,7 +8,8 @@ pub struct MessageDelegation {
     pub source_sequence: i64,
     pub plugin_id: String,
 }
-pub(crate) fn origin_in(c: &SqliteConnection, id: i64) -> Result<Option<Origin>> {
+/// Lee el origen con la conexión prestada de una transacción de entrega.
+pub fn origin_in(c: &SqliteConnection, id: i64) -> Result<Option<Origin>> {
     let mut s=c.prepare("SELECT c.id,a.assistant_id,c.delivery_epoch,c.provider_thread_id FROM presence_conversations c JOIN presence_assistant_conversations a ON a.conversation_id=c.id WHERE c.id=?1 AND c.deleted=0")?;
     Ok(s.query_map([id], |r| {
         Ok(Origin {

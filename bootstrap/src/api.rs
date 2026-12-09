@@ -107,6 +107,7 @@ pub struct ExecutionCall {
     pub policy_id: String,
     pub policy_revision: u32,
     pub run_id: String,
+    pub novelty: Option<gennie_llm::notices::Novelty>,
 }
 #[derive(Clone, Debug)]
 pub struct ChatEntry {

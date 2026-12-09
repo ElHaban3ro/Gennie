@@ -23,7 +23,15 @@ impl Worker {
         events: Sender<Event>,
         guide: Option<crate::notices::guidance::GuideFactory>,
     ) -> Result<Self> {
-        Self::start_with_completion(db, journal, events, guide, None, None)
+        Self::start_with_completion(
+            db,
+            journal,
+            events,
+            guide,
+            None,
+            None,
+            crate::ModelCredentials::default(),
+        )
     }
     pub fn start_with_completion(
         db: Database,
@@ -32,12 +40,13 @@ impl Worker {
         guide: Option<crate::notices::guidance::GuideFactory>,
         completion: Option<CompletionFactory>,
         helper: Option<std::path::PathBuf>,
+        credentials: crate::ModelCredentials,
     ) -> Result<Self> {
         let (receiver, signal) = Receiver::new(db, journal);
         receiver.0.store.recover()?;
         crate::notices::Store(receiver.0.store.0.clone()).recover()?;
         let stopping = Arc::new(AtomicBool::new(false));
-        let process = codex::ProcessHandle::default();
+        let process = codex::ProcessHandle::with_credentials(credentials);
         let thread_receiver = receiver.clone();
         let thread_stopping = stopping.clone();
         let thread_process = process.clone();
@@ -63,8 +72,8 @@ impl Worker {
                 })).and_then(|processed| {
                     if processed { return Ok(true); }
                     let Some(journal)=thread_receiver.0.journal.as_ref() else {return Ok(false);};
-                    crate::notices::step_with_guide(&thread_receiver.0.store.0,journal.as_ref(),&|settings,instructions,prompt,output| {
-                        codex::Session::render_scoped_message(thread_process.clone(),settings,instructions,prompt,output)
+                    crate::notices::step_with_measured_guide(&thread_receiver.0.store.0,journal.as_ref(),&|settings,instructions,prompt,output| {
+                        codex::Session::render_scoped_message_measured(thread_process.clone(),settings,instructions,prompt,output,None)
                     },&||thread_stopping.load(Ordering::Acquire),guide.as_ref())
                 });
                 match result {

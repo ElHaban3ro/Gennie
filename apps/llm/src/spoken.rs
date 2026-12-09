@@ -31,6 +31,33 @@ pub(crate) fn voice(text: &str) -> Option<String> {
         .flatten()
 }
 
+pub(crate) fn claims_reminder_completion(text: &str) -> bool {
+    text.split(['.', '!', '?', '\n', ';']).any(|clause| {
+        let clause = clause.to_lowercase();
+        let words = clause.split(|c: char| !c.is_alphabetic());
+        !clause.contains('¿')
+            && !words
+                .clone()
+                .any(|word| matches!(word, "no" | "nunca" | "si"))
+            && [
+                "quedó marcado",
+                "quedó marcada",
+                "quedó completado",
+                "quedó completada",
+                "marcado como hecho",
+                "marcada como hecha",
+                "marcado como completado",
+                "marcada como completada",
+                "lo marqué",
+                "la marqué",
+                "ya marqué el recordatorio",
+                "marqué el recordatorio",
+            ]
+            .iter()
+            .any(|phrase| clause.contains(phrase))
+    })
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum Phase {
     #[default]

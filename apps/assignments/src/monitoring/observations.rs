@@ -1,0 +1,637 @@
+//! Lecturas acotadas. La referencia comparable y el cursor viven en la misma transacción.
+use super::{Condition, Monitoring, deadlines, local, work};
+use crate::execution::Policy;
+use gennie_core::Result;
+use gennie_db::{SqliteConnection, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
+
+const MAX_ROWS: usize = 1000;
+const MAX_PAGES: usize = 64;
+const MAX_PROGRESS: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Identity {
+    Stable,
+    Approximate,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Coverage {
+    Complete,
+    Window,
+    Incomplete,
+    Page { next: Option<String> },
+    Delta { next: String },
+}
+
+pub struct Observation {
+    pub identity: Option<String>,
+    pub fields: BTreeMap<String, Value>,
+}
+
+pub struct Batch {
+    pub identity: Identity,
+    pub coverage: Coverage,
+    /// Una lectura paginada comparte una versión de instantánea en todas sus páginas.
+    pub version: Option<String>,
+    pub rows: Vec<Observation>,
+}
+
+pub enum Read {
+    Observed(Batch),
+    Execution(Value),
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct Progress {
+    reference: Option<Snapshot>,
+    #[serde(default)]
+    window: Option<Snapshot>,
+    staged: Option<Staged>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event_cursor: Option<String>,
+}
+
+impl Progress {
+    fn cursor(&self) -> Option<&str> {
+        self.staged
+            .as_ref()
+            .and_then(|page| page.cursors.last().map(String::as_str))
+            .or(self.event_cursor.as_deref())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct Staged {
+    version: String,
+    identity: Identity,
+    rows: Rows,
+    anonymous: usize,
+    cursors: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Snapshot {
+    identity: Identity,
+    authoritative: bool,
+    #[serde(default)]
+    ambiguous_absence: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    local_run: Option<i64>,
+    rows: Rows,
+}
+
+type Rows = BTreeMap<String, Option<Row>>;
+
+#[derive(Deserialize, Serialize)]
+struct Row {
+    fields: BTreeMap<String, String>,
+    local: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    context: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "local::Evidence::is_empty")]
+    local_evidence: local::Evidence,
+    since: String,
+}
+
+fn hash(value: &[u8]) -> String {
+    Sha256::digest(value)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn stream(policy: &Policy) -> Result<String> {
+    Ok(hash(&serde_json::to_vec(&(
+        &policy.assignment.instance_id,
+        policy.assignment.revision,
+        &policy.target,
+        &policy.arguments,
+    ))?))
+}
+
+fn load(c: &SqliteConnection, policy_id: &str, stream: &str) -> Result<Progress> {
+    let text: Option<String> = c
+        .prepare(
+            "SELECT document FROM assignment_monitoring_progress WHERE policy_id=?1 AND stream=?2",
+        )?
+        .query_map(params![policy_id, stream], |r| r.get(0))?
+        .next()
+        .transpose()?;
+    Ok(text
+        .map(|s| serde_json::from_str(&s))
+        .transpose()?
+        .unwrap_or_default())
+}
+
+pub(crate) fn retain_reference_without_guide(
+    db: &SqliteConnection,
+    id: &str,
+    original: &Policy,
+    updated: &Policy,
+    revision: u32,
+) -> Result<()> {
+    let previous_stream = stream(original)?;
+    let mut progress = load(db, id, &previous_stream)?;
+    // Solo las páginas todavía sin confirmar pueden contener datos preparados para la guía.
+    progress.staged = None;
+    let next_stream = stream(updated)?;
+    db.execute("UPDATE assignment_monitoring_progress SET stream=?3,document=?4 WHERE policy_id=?1 AND stream=?2",
+        params![id,previous_stream,next_stream,serde_json::to_string(&progress)?])?;
+    db.execute("UPDATE assignment_monitoring_deadlines SET stream=?3,policy_revision=?4,assignment_revision=?5
+        WHERE policy_id=?1 AND stream=?2 AND active=1 AND detected_at IS NULL",
+        params![id,previous_stream,next_stream,revision,updated.assignment.revision])?;
+    Ok(())
+}
+
+pub(crate) fn cursor(
+    c: &SqliteConnection,
+    policy_id: &str,
+    policy: &Policy,
+) -> Result<Option<String>> {
+    Ok(load(c, policy_id, &stream(policy)?)?
+        .cursor()
+        .map(str::to_owned))
+}
+
+fn save(c: &SqliteConnection, policy_id: &str, stream: &str, progress: &Progress) -> Result<bool> {
+    let document = serde_json::to_string(progress)?;
+    if document.len() > MAX_PROGRESS {
+        return Ok(false);
+    }
+    c.execute(
+        "INSERT INTO assignment_monitoring_progress(policy_id,stream,document) VALUES(?1,?2,?3)
+        ON CONFLICT(policy_id) DO UPDATE SET stream=excluded.stream,document=excluded.document",
+        params![policy_id, stream, document],
+    )?;
+    Ok(true)
+}
+
+fn project(plan: &Monitoring, observation: Observation, at: &str) -> Result<Option<(String, Row)>> {
+    let Some(identity) = observation.identity.filter(|id| valid_token(id, 500)) else {
+        return Ok(None);
+    };
+    let mut row = Row {
+        fields: BTreeMap::new(),
+        local: BTreeMap::new(),
+        context: BTreeMap::new(),
+        local_evidence: local::Evidence::default(),
+        since: at.into(),
+    };
+    for field in plan.required_fields() {
+        let Some(value) = observation
+            .fields
+            .get(field)
+            .filter(|v| v.is_string() || v.is_number() || v.is_boolean())
+        else {
+            continue;
+        };
+        let encoded = serde_json::to_vec(value)?;
+        row.fields.insert(field.into(), hash(&encoded));
+        if value.as_str().is_some_and(|text| text.trim().is_empty()) && plan.conditions.iter().any(|condition| {
+            matches!(condition, Condition::EmptyField { field: watched } if field == watched)
+        }) {
+            row.local_evidence.blank.insert(field.into());
+        }
+        if encoded.len() <= 256 && plan.conditions.iter().any(|condition| {
+            matches!(condition, Condition::Deadline { due_at_field, status_field, .. } if field == due_at_field || field == status_field)
+        }) {
+            row.local.insert(field.into(), value.clone());
+        }
+        if encoded.len() <= 4096 && plan.share_with_guide.iter().any(|allowed| allowed == field) {
+            row.context.insert(field.into(), value.clone());
+        }
+    }
+    Ok(Some((hash(identity.as_bytes()), row)))
+}
+
+fn valid_token(value: &str, max: usize) -> bool {
+    !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control)
+}
+
+fn add_rows(
+    rows: &mut Rows,
+    observations: Vec<Observation>,
+    plan: &Monitoring,
+    at: &str,
+    capture: bool,
+    known: Option<&Snapshot>,
+) -> Result<usize> {
+    let mut anonymous = 0;
+    for observation in observations {
+        let Some((key, mut row)) = project(plan, observation, at)? else {
+            anonymous += 1;
+            continue;
+        };
+        if !capture
+            || known.is_some_and(|snapshot| {
+                snapshot.rows.contains_key(&key) || snapshot.ambiguous_absence
+            })
+        {
+            row.context.clear();
+        }
+        match rows.entry(key) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some(row));
+            }
+            Entry::Occupied(mut entry) => {
+                entry.insert(None);
+            }
+        }
+    }
+    Ok(anonymous)
+}
+
+struct Reading<'a> {
+    db: &'a SqliteConnection,
+    policy_id: &'a str,
+    policy: &'a Policy,
+    stream: &'a str,
+    run_id: i64,
+}
+
+impl Reading<'_> {
+    fn event(&self, key: &str, condition: i64, kind: &str, context: Option<Value>) -> Result<bool> {
+        // Un mensaje que sale del ámbito y vuelve conserva la misma identidad para valorarlo.
+        let transition = (kind != "semantic").then_some(self.run_id);
+        let observation = hash(&serde_json::to_vec(&(self.stream, transition, key))?);
+        let inserted = self.db.execute(
+            "INSERT OR IGNORE INTO assignment_monitoring_events
+            (policy_id,run_id,instance_id,observation_key,condition_index,identity_key,kind)
+            VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![
+                self.policy_id,
+                self.run_id,
+                self.policy.assignment.instance_id,
+                observation,
+                condition,
+                key,
+                kind
+            ],
+        )?;
+        if inserted > 0 && kind == "semantic" {
+            let consent = self
+                .policy
+                .assignment
+                .document
+                .monitoring
+                .as_ref()
+                .is_some_and(|plan| plan.guide_authorized());
+            work::enqueue_evaluation(self.db, self.db.last_insert_rowid(), context, consent)?;
+        }
+        Ok(inserted > 0)
+    }
+
+    fn message(&self, key: &str, index: usize, row: &Row, body_field: &str) -> Result<bool> {
+        if !row.fields.contains_key(body_field) {
+            return Ok(false);
+        }
+        let context = row
+            .context
+            .contains_key(body_field)
+            .then(|| json!(row.context));
+        self.event(key, index as i64, "semantic", context)
+    }
+
+    fn record_delta(
+        &self,
+        plan: &Monitoring,
+        at: &str,
+        progress: &mut Progress,
+        next: String,
+        observations: Vec<Observation>,
+    ) -> Result<(&'static str, Option<Value>)> {
+        if progress.reference.is_some()
+            || progress.window.is_some()
+            || progress.staged.is_some()
+            || !valid_token(&next, 2048)
+            || (!observations.is_empty() && progress.cursor() == Some(&next))
+            || plan
+                .conditions
+                .iter()
+                .any(|condition| !matches!(condition, Condition::ImportantMessage { .. }))
+        {
+            return Ok(("reading_incomplete", None));
+        }
+        let baseline = progress.event_cursor.is_none();
+        let mut identities = BTreeSet::new();
+        let mut rows = Vec::with_capacity(observations.len());
+        for observation in observations {
+            let Some((key, row)) = project(plan, observation, at)? else {
+                return Ok(("reading_incomplete", None));
+            };
+            if !identities.insert(key.clone()) {
+                return Ok(("reading_incomplete", None));
+            }
+            rows.push((key, row));
+        }
+        let mut semantic = 0;
+        if !baseline || plan.include_existing {
+            for (key, row) in &rows {
+                for (index, condition) in plan.conditions.iter().enumerate() {
+                    if let Condition::ImportantMessage { body_field, .. } = condition {
+                        semantic += usize::from(self.message(key, index, row, body_field)?);
+                    }
+                }
+            }
+        }
+        progress.event_cursor = Some(next);
+        if !save(self.db, self.policy_id, self.stream, progress)? {
+            return Err("El cursor del seguimiento excede el límite del diario".into());
+        }
+        Ok((
+            "observation_recorded",
+            Some(json!({
+                "coverage":"delta","identity":"stable","baseline":baseline,"received":rows.len(),"semantic":semantic
+            })),
+        ))
+    }
+
+    fn compare(
+        &self,
+        previous: Option<Snapshot>,
+        mut current: Snapshot,
+        anonymous: usize,
+        plan: &Monitoring,
+    ) -> Result<(Snapshot, Value)> {
+        let baseline = previous
+            .as_ref()
+            .is_none_or(|old| old.identity != current.identity);
+        let stable = current.identity == Identity::Stable;
+        let coverage = if current.authoritative {
+            "complete"
+        } else {
+            "window"
+        };
+        let ambiguous = current.rows.values().filter(|row| row.is_none()).count() + anonymous;
+        let comparable =
+            previous.filter(|old| !baseline && old.authoritative == current.authoritative);
+        let local = if stable {
+            local::Evaluation::for_reading(
+                self.db,
+                self.run_id,
+                &self.policy.calendar,
+                plan,
+                comparable.as_ref().and_then(|prior| prior.local_run),
+            )?
+        } else {
+            None
+        };
+        current.local_run = local.as_ref().map(|_| self.run_id);
+        let baseline = baseline || comparable.is_none();
+        let mut appeared = 0;
+        let mut changed = 0;
+        let mut absent = 0;
+        let mut repeated = 0;
+        let mut semantic = 0;
+        let can_claim_absence = stable && current.authoritative && ambiguous == 0;
+
+        if can_claim_absence && let Some(prior) = &comparable {
+            for (key, old) in &prior.rows {
+                if old.is_some() && !current.rows.contains_key(key) {
+                    self.event(key, -1, "absent", None)?;
+                    absent += 1;
+                }
+            }
+        }
+
+        for (key, entry) in &mut current.rows {
+            let Some(row) = entry else { continue };
+            let old = comparable.as_ref().and_then(|prior| prior.rows.get(key));
+            let earlier = old.and_then(Option::as_ref);
+            if let Some(evaluation) = &local {
+                evaluation.assess(
+                    key,
+                    &row.since,
+                    &row.fields,
+                    &mut row.local_evidence,
+                    earlier.map(|old| local::Previous {
+                        fields: &old.fields,
+                        evidence: &old.local_evidence,
+                    }),
+                )?;
+            }
+            let new = comparable
+                .as_ref()
+                .is_some_and(|prior| !prior.ambiguous_absence && old.is_none());
+            if stable && new {
+                self.event(key, -1, "appeared", None)?;
+                appeared += 1;
+            }
+            if stable && let Some(earlier) = earlier {
+                if row.fields == earlier.fields {
+                    row.since.clone_from(&earlier.since);
+                    repeated += 1;
+                } else if row.fields.iter().any(|(field, observed)| {
+                    earlier.fields.get(field).is_some_and(|was| was != observed)
+                }) {
+                    self.event(key, -1, "changed", None)?;
+                    changed += 1;
+                }
+            }
+            for (index, condition) in plan.conditions.iter().enumerate() {
+                match condition {
+                    Condition::Changed { field }
+                        if stable
+                            && earlier
+                                .and_then(|prior| prior.fields.get(field))
+                                .zip(row.fields.get(field))
+                                .is_some_and(|(a, b)| a != b) =>
+                    {
+                        self.event(key, index as i64, "changed", None)?;
+                    }
+                    Condition::ImportantMessage { body_field, .. }
+                        if stable
+                            && current.authoritative
+                            && (new || (baseline && plan.include_existing)) =>
+                    {
+                        semantic += usize::from(self.message(key, index, row, body_field)?);
+                    }
+                    _ => {}
+                }
+            }
+            row.context.clear();
+        }
+
+        if stable
+            && !can_claim_absence
+            && let Some(prior) = comparable
+        {
+            for (key, mut row) in prior.rows {
+                if let Entry::Vacant(entry) = current.rows.entry(key) {
+                    // No se confirma una racha local si la fila quedó fuera de la ventana observada.
+                    if let Some(row) = &mut row {
+                        row.local_evidence = local::Evidence::default();
+                    }
+                    entry.insert(row);
+                }
+            }
+        }
+        Ok((
+            current,
+            json!({"coverage":coverage,"identity":if stable{"stable"}else{"approximate"},
+            "baseline":baseline,"appeared":appeared,"changed":changed,"absent":absent,"unchanged":repeated,
+            "ambiguous":ambiguous,"semantic":semantic}),
+        ))
+    }
+}
+
+pub(crate) fn commit(
+    db: &SqliteConnection,
+    run_id: i64,
+    policy_id: &str,
+    policy: &Policy,
+    at: &str,
+    requested: Option<&str>,
+    batch: Batch,
+) -> Result<(&'static str, Option<Value>)> {
+    let plan = policy
+        .assignment
+        .document
+        .monitoring
+        .as_ref()
+        .ok_or("Falta el contrato de seguimiento")?;
+    if batch.coverage == Coverage::Incomplete || batch.rows.len() > MAX_ROWS {
+        return Ok(("reading_incomplete", None));
+    }
+    let stream = stream(policy)?;
+    let mut progress = load(db, policy_id, &stream)?;
+    if progress.cursor() != requested {
+        return Ok(("reading_stale", None));
+    }
+    let context = Reading {
+        db,
+        policy_id,
+        policy,
+        stream: &stream,
+        run_id,
+    };
+    if let Coverage::Delta { next } = batch.coverage {
+        if batch.identity != Identity::Stable {
+            return Ok(("reading_incomplete", None));
+        }
+        return context.record_delta(plan, at, &mut progress, next, batch.rows);
+    }
+    if progress.event_cursor.is_some() {
+        return Ok(("reading_incomplete", None));
+    }
+    let paginated = matches!(batch.coverage, Coverage::Page { .. });
+    let mut stage = if paginated {
+        let Some(version) = batch.version.filter(|v| valid_token(v, 512)) else {
+            return Ok(("reading_incomplete", None));
+        };
+        match progress.staged.take() {
+            Some(stage) if stage.version == version && stage.identity == batch.identity => stage,
+            Some(_) => {
+                save(db, policy_id, &stream, &progress)?;
+                return Ok(("reading_restarted", None));
+            }
+            None => Staged {
+                version,
+                identity: batch.identity,
+                rows: Rows::new(),
+                anonymous: 0,
+                cursors: vec![],
+            },
+        }
+    } else if requested.is_some() {
+        return Ok(("reading_incomplete", None));
+    } else {
+        Staged {
+            version: String::new(),
+            identity: batch.identity,
+            rows: Rows::new(),
+            anonymous: 0,
+            cursors: vec![],
+        }
+    };
+
+    if stage.rows.len() + stage.anonymous + batch.rows.len() > MAX_ROWS {
+        return Ok(("reading_limit", None));
+    }
+    let authoritative = matches!(batch.coverage, Coverage::Complete | Coverage::Page { .. });
+    let reference = if authoritative {
+        &mut progress.reference
+    } else {
+        &mut progress.window
+    };
+    let comparable = reference.as_ref().filter(|reference| {
+        reference.identity == stage.identity && reference.authoritative == authoritative
+    });
+    let capture = authoritative
+        && stage.identity == Identity::Stable
+        && (comparable.is_some() || plan.include_existing);
+    stage.anonymous += add_rows(&mut stage.rows, batch.rows, plan, at, capture, comparable)?;
+    if let Coverage::Page { next: Some(next) } = batch.coverage {
+        if !valid_token(&next, 2048)
+            || stage.cursors.contains(&next)
+            || stage.cursors.len() + 1 >= MAX_PAGES
+        {
+            save(db, policy_id, &stream, &progress)?;
+            return Ok(("reading_restarted", None));
+        }
+        stage.cursors.push(next);
+        progress.staged = Some(stage);
+        return Ok((
+            if save(db, policy_id, &stream, &progress)? {
+                "page_recorded"
+            } else {
+                "reading_limit"
+            },
+            None,
+        ));
+    }
+
+    let ambiguous_absence = stage.anonymous > 0 || stage.rows.values().any(Option::is_none);
+    let snapshot = Snapshot {
+        identity: stage.identity,
+        authoritative,
+        ambiguous_absence,
+        local_run: None,
+        rows: stage.rows,
+    };
+    // Confirma juntos referencia, novedades, reglas locales y cola. Un límite conserva el punto previo.
+    db.execute_batch("SAVEPOINT observation")?;
+    if snapshot.identity == Identity::Stable {
+        deadlines::refresh(
+            db,
+            policy_id,
+            policy,
+            &stream,
+            run_id,
+            authoritative,
+            snapshot.rows.iter().map(|(key, row)| deadlines::Task {
+                key,
+                evidence: row.as_ref().map(|row| deadlines::Evidence {
+                    fields: &row.local,
+                    // Antes de comparar, la marca de cada fila corresponde a su página observada.
+                    observed_at: &row.since,
+                }),
+            }),
+        )?;
+    }
+    let (snapshot, summary) = context.compare(
+        if stage.identity == Identity::Stable {
+            reference.take()
+        } else {
+            None
+        },
+        snapshot,
+        stage.anonymous,
+        plan,
+    )?;
+    let within_limit = snapshot.rows.len() <= MAX_ROWS;
+    if stage.identity == Identity::Stable {
+        *reference = Some(snapshot);
+    }
+    if !within_limit || !save(db, policy_id, &stream, &progress)? {
+        db.execute_batch("ROLLBACK TO observation; RELEASE observation")?;
+        return Ok(("reading_limit", None));
+    }
+    db.execute_batch("RELEASE observation")?;
+    Ok(("observation_recorded", Some(summary)))
+}

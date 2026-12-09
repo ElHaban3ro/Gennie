@@ -74,6 +74,7 @@ fn real_web_code_gennie_conversation() {
         effort: value["effort"].as_str().unwrap().into(),
         personality: value["personality"].as_str().unwrap_or("").into(),
         instructions: value["instructions"].as_str().unwrap_or("").into(),
+        ..Settings::default()
     };
     let mut registry = gennie_mcp::Registry::default();
     registry.register([

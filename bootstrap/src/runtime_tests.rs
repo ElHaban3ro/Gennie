@@ -17,6 +17,8 @@ mod contextual_notice_probe;
 mod historical_copy;
 #[path = "runtime_tests/plugin_inventory.rs"]
 mod plugin_inventory;
+#[path = "runtime_tests/reminders_probe.rs"]
+mod reminders_probe;
 #[path = "runtime_tests/web_attempts.rs"]
 mod web_attempts;
 
@@ -429,6 +431,88 @@ fn append_conversation(backend: &Backend, thread: &str, text: &str) -> String {
         .active_id
         .unwrap()
         .to_string()
+}
+
+#[test]
+fn choice_decisions_prepare_with_the_matching_secret_in_bootstrap() {
+    use gennie_proactivity::DecisionProvider::{OpenAi, OpenRouter};
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut initial = fixture.open();
+    let mut profile =
+        gennie_employees::load(&initial.state.db, gennie_employees::Role::Guide).unwrap();
+    assert!(!profile.enabled);
+    profile.enabled = true;
+    gennie_employees::save(&initial.state.db, &profile).unwrap();
+    initial
+        .state
+        .db
+        .with_connection(|db| {
+            db.execute("UPDATE modules SET active=1 WHERE name='proactivity'", [])?;
+            Ok(())
+        })
+        .unwrap();
+    initial.close().unwrap();
+
+    let helper = std::env::current_exe().unwrap();
+    for (secrets, available, unavailable, missing) in [
+        (
+            gennie_config::Secrets {
+                openai_api_key: Some("openai-fixture".into()),
+                ..Default::default()
+            },
+            OpenAi,
+            OpenRouter,
+            "GENNIE_OPENROUTER_API_KEY",
+        ),
+        (
+            gennie_config::Secrets {
+                openrouter_api_key: Some("router-fixture".into()),
+                ..Default::default()
+            },
+            OpenRouter,
+            OpenAi,
+            "OPENAI_API_KEY",
+        ),
+    ] {
+        let mut backend = Backend::open_config_with_secrets(
+            fixture.config.clone(),
+            helper.to_str().unwrap(),
+            secrets,
+            false,
+        )
+        .unwrap();
+        fn select(backend: &mut Backend, provider: gennie_proactivity::DecisionProvider) -> i64 {
+            let mut profile =
+                gennie_employees::load(&backend.state.db, gennie_employees::Role::Guide).unwrap();
+            let (provider, model) = match provider {
+                OpenAi => ("openai_decisions", "gpt-6-luna"),
+                OpenRouter => ("openrouter_decisions", "typesafe/jev-1.14"),
+            };
+            profile.provider = provider.into();
+            profile.model = model.into();
+            let request = serde_json::json!({"action":"save","profile":profile,"avatar":null});
+            let saved: serde_json::Value =
+                serde_json::from_str(&backend.employee_request(&request.to_string()).unwrap())
+                    .unwrap();
+            saved["profile"]["revision"].as_i64().unwrap()
+        }
+        let revision = select(&mut backend, available);
+        let prepared = backend.guide.prepare_monitoring_decision().unwrap();
+        assert_eq!(prepared.provider(), available);
+        assert_eq!(prepared.revision(), revision);
+        select(&mut backend, unavailable);
+        assert!(
+            backend
+                .guide
+                .prepare_monitoring_decision()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains(missing)
+        );
+        backend.close().unwrap();
+    }
 }
 
 #[test]
@@ -1697,6 +1781,7 @@ fn execution_outbox_reaches_bot_origin_once_with_plugins_off_and_no_model_or_eff
     };
     let policy = serde_json::json!({"assignment":{"id":assignment.id,"instance_id":assignment.instance_id,"revision":assignment.revision,"document":assignment.document},"trigger":"delivery","calendar":{"kind":"weekly","zone":"America/Bogota","local_time":"08:00","weekdays":[1,2,3,4,5,6,7],"dst":{"repeated":"earlier","missing":"skip"}},"target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{"query":"original"},"route":"http","misfire":"skip_missed","max_lateness_minutes":5,"delivery":destination});
     let notice = gennie_assignments::execution::notices::Notice {
+        template: None,
         event_key: "assignment-execution:1".into(),
         destination,
         assignment_id: assignment.id,
@@ -1713,9 +1798,11 @@ fn execution_outbox_reaches_bot_origin_once_with_plugins_off_and_no_model_or_eff
         guidance: None,
     };
     let update = gennie_llm::notices::Update {
+        template: None,
         event_key: notice.event_key.clone(),
         origin,
         reference: gennie_llm::notices::Reference {
+            novelty: None,
             assignment_id: assignment.id,
             instance_id: assignment.instance_id.clone(),
             policy_id: notice.policy_id.clone(),
@@ -1820,6 +1907,336 @@ fn execution_outbox_reaches_bot_origin_once_with_plugins_off_and_no_model_or_eff
 }
 
 #[test]
+fn execution_template_reuses_the_origin_receipt_after_ack_loss_and_reopen() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    let origin_id = append_conversation(&backend, "template-origin", "Seguimiento autorizado")
+        .parse::<i64>()
+        .unwrap();
+    let origin = gennie_presence::delegation::origin(&backend.state.db, origin_id)
+        .unwrap()
+        .unwrap();
+    let active = append_conversation(&backend, "template-other", "Conversación seleccionada");
+    let document = serde_json::from_value(serde_json::json!({
+        "title":"Revisión ficticia","description":"Revisar los campos de prueba","kind":"goal",
+        "priority":"normal","status":"active","timezone":"America/Bogota",
+        "preparation":{"interval_minutes":1,"rationale":"Revisión de prueba"},
+        "method":{"plugin_id":"fixture","functions":["read"]},
+        "authorization":{"scope":"Lista de prueba","allowed_routes":["http"]},
+        "monitoring":{"version":"v1","source":{"name":"Fuente de prueba","scope":"Lista de prueba",
+            "identity_field":"id","arguments":{}},"conditions":[{"kind":"empty_field","field":"description"}],
+            "options":["record","notify_template"],"destination":"chat","share_with_guide":[],"template_style":"question"}
+    })).unwrap();
+    let assignment = backend
+        .assignments
+        .create("local-question", document)
+        .unwrap();
+    let destination = gennie_assignments::execution::notices::Delivery {
+        conversation_id: origin_id,
+        bot_id: origin.bot_id,
+        epoch: origin.epoch,
+        provider_thread: origin.provider_thread,
+    };
+    let policy = serde_json::json!({
+        "assignment":{"id":assignment.id,"instance_id":assignment.instance_id,"revision":assignment.revision,
+            "document":assignment.document},"trigger":"preparation",
+        "calendar":{"kind":"interval","anchor":1793278800,"seconds":60},
+        "target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{},
+        "route":"http","misfire":"skip_missed","max_lateness_minutes":5,"delivery":destination
+    });
+    let question = "Encargo «Revisión ficticia». El campo «description» está vacío. ¿Quieres completar ese campo?";
+    let notice = gennie_assignments::execution::notices::Notice {
+        event_key: "assignment-local:content:1".into(),
+        destination,
+        assignment_id: assignment.id,
+        instance_id: assignment.instance_id.clone(),
+        policy_id: "template-policy".into(),
+        policy_revision: 1,
+        run_id: 1,
+        title: "Revisión ficticia".into(),
+        scheduled_at: "2026-10-29T13:00:00Z".into(),
+        state: "succeeded".into(),
+        code: "observation_recorded".into(),
+        observation: None,
+        observation_truncated: false,
+        guidance: None,
+        template: Some(gennie_assignments::execution::notices::Template {
+            kind: "content".into(),
+            id: 1,
+            asked: true,
+            text: question.into(),
+        }),
+    };
+    backend.state.db.with_connection(|c| {
+        let tx = c.transaction()?;
+        tx.execute("INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state)
+            VALUES('template-policy',?1,?2,'preparation',1,1,'active')",gennie_db::params![assignment.id,assignment.instance_id])?;
+        tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document)
+            VALUES('template-policy',1,?1)",[policy.to_string()])?;
+        tx.execute("INSERT INTO assignment_execution_runs(id,policy_id,policy_revision,scheduled_at,state,code)
+            VALUES(1,'template-policy',1,'2026-10-29T13:00:00Z','succeeded','observation_recorded')",[])?;
+        tx.execute("INSERT INTO assignment_monitoring_local_facts(id,first_observation_run_id,recorded_run_id,latest_run_id,
+            identity_key,condition_index,kind,fields) VALUES(1,1,1,1,'a',0,'empty_field','[\"description\"]')",[])?;
+        tx.execute("INSERT INTO assignment_monitoring_notices(event_key,run_id,document) VALUES(?1,1,?2)",
+            gennie_db::params![notice.event_key,serde_json::to_string(&notice)?])?;
+        tx.execute_batch("CREATE TRIGGER lose_template_ack BEFORE UPDATE ON assignment_monitoring_notices
+            WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT,'fixture ACK loss'); END;
+            UPDATE modules SET active=1 WHERE name IN ('assignments','llm');")?;
+        tx.commit()?;
+        Ok(())
+    }).unwrap();
+    backend.close().unwrap();
+
+    let wait_for_receipts = |backend: &Backend, outbox_state: &str| {
+        let start = std::time::Instant::now();
+        loop {
+            let ready = backend.state.db.with_connection(|c| Ok(c.query_row(
+                "SELECT (SELECT count(*) FROM assignment_monitoring_notices WHERE event_key=?1 AND state=?2)=1
+                AND (SELECT count(*) FROM llm_execution_notices WHERE event_key=?1 AND state='delivered'
+                    AND render_attempted_at IS NULL AND guide_state='not_requested' AND rendered_text=?3)=1
+                AND (SELECT count(*) FROM presence_execution_messages)=1
+                AND (SELECT count(*) FROM codex_conversation)=0",
+                gennie_db::params![notice.event_key,outbox_state,question], |r| r.get::<_,bool>(0))?)).unwrap();
+            if ready {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "Falta el recibo {outbox_state}"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let mut backend = fixture.open();
+    wait_for_receipts(&backend, "pending");
+    backend.close().unwrap();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| Ok(c.execute_batch("DROP TRIGGER lose_template_ack;")?))
+        .unwrap();
+    db.close().unwrap();
+
+    let mut reopened = fixture.open();
+    wait_for_receipts(&reopened, "delivered");
+    let page = chat_page(&reopened.state.db, None).unwrap();
+    let messages: Vec<_> = page
+        .messages
+        .iter()
+        .filter(|m| m.execution.is_some())
+        .collect();
+    assert_eq!(messages.len(), 1);
+    let message = messages[0];
+    assert_eq!(message.conversation_id, origin_id.to_string());
+    assert_eq!(message.message.text, question);
+    assert_eq!(
+        history::active_conversation(&reopened.state.db)
+            .unwrap()
+            .unwrap()
+            .to_string(),
+        active
+    );
+    let execution = message.execution.as_ref().unwrap();
+    assert_eq!(execution.run_id, "1");
+    let novelty = execution.novelty.as_ref().unwrap();
+    assert_eq!(
+        (&*novelty.kind, novelty.id, novelty.asked),
+        ("content", 1, true)
+    );
+    reopened.close().unwrap();
+}
+
+fn seed_composed_monitoring(
+    fixture: &Fixture,
+    guide_enabled: bool,
+    criteria: &str,
+    body: &str,
+) -> i64 {
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    let conversation = append_conversation(&backend, "monitoring-origin", "Seguimiento autorizado")
+        .parse::<i64>()
+        .unwrap();
+    if guide_enabled {
+        let mut profile =
+            gennie_employees::load(&backend.state.db, gennie_employees::Role::Guide).unwrap();
+        profile.enabled = true;
+        gennie_employees::save(&backend.state.db, &profile).unwrap();
+    }
+    let origin = gennie_presence::delegation::origin(&backend.state.db, conversation)
+        .unwrap()
+        .unwrap();
+    let document = serde_json::from_value(serde_json::json!({
+        "title":"Novedades de prueba","description":"Revisar los mensajes","kind":"goal",
+        "priority":"normal","status":"active","timezone":"America/Bogota","preparation":{"interval_minutes":1,"rationale":"Revisión controlada"},
+        "method":{"plugin_id":"fixture","functions":["read"]},
+        "authorization":{"scope":"Lista ficticia","allowed_routes":["http"]},
+        "monitoring":{"version":"v1","source":{"name":"Fuente ficticia","scope":"Lista ficticia","identity_field":"id","arguments":{}},
+            "conditions":[{"kind":"important_message","body_field":"body","criteria":criteria}],
+            "options":["record","notify_template","escalate"],"destination":"chat","share_with_guide":["body"]}
+    })).unwrap();
+    let assignment = backend
+        .assignments
+        .create("fixture-monitoring", document)
+        .unwrap();
+    let destination = gennie_assignments::execution::notices::Delivery {
+        conversation_id: conversation,
+        bot_id: origin.bot_id,
+        epoch: origin.epoch,
+        provider_thread: origin.provider_thread,
+    };
+    let policy = serde_json::json!({"assignment":{"id":assignment.id,"instance_id":assignment.instance_id,
+        "revision":assignment.revision,"document":assignment.document},"trigger":"preparation",
+        "calendar":{"kind":"interval","anchor":1793278800,"seconds":60},
+        "target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{},
+        "route":"http","misfire":"skip_missed","max_lateness_minutes":5,"delivery":destination});
+    backend.state.db.with_connection(|c| {
+        let tx = c.transaction()?;
+        tx.execute("INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state)
+            VALUES('monitoring-policy',?1,?2,'preparation',1,1,'active')",gennie_db::params![assignment.id,assignment.instance_id])?;
+        tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document) VALUES('monitoring-policy',1,?1)",[policy.to_string()])?;
+        tx.execute("INSERT INTO assignment_execution_runs(id,policy_id,policy_revision,scheduled_at,state,code)
+            VALUES(1,'monitoring-policy',1,'2026-10-29T13:00:00Z','succeeded','observation_recorded')",[])?;
+        tx.execute("INSERT INTO assignment_monitoring_events(id,policy_id,run_id,instance_id,observation_key,condition_index,identity_key,kind)
+            VALUES(1,'monitoring-policy',1,?1,'fixture-observation',0,'fixture-message','semantic')",[&assignment.instance_id])?;
+        tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,context)
+            VALUES(1,'evaluation','pending',?1)",[serde_json::json!({"body":body}).to_string()])?;
+        tx.execute("UPDATE modules SET active=1 WHERE name IN ('assignments','llm','proactivity')",[])?;
+        tx.commit()?;
+        Ok(())
+    }).unwrap();
+    backend.close().unwrap();
+    conversation
+}
+
+#[test]
+fn monitoring_queue_uses_the_composed_guide_and_records_when_it_is_unavailable() {
+    let fixture = Fixture::new();
+    seed_composed_monitoring(
+        &fixture,
+        false,
+        "Revisar mensajes urgentes",
+        "mensaje ficticio",
+    );
+    let mut backend = fixture.open();
+    let control = backend.execution_control.as_ref().unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        let details = control
+            .request(serde_json::json!({"action":"run_details","run_id":1}))
+            .unwrap();
+        let event = &details["monitoring_events"][0];
+        if event["evaluation"] == "done" {
+            assert_eq!(event["evaluation_receipt"], "guide_unavailable");
+            assert!(event["delivery"].is_null());
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "El worker no confirmó la novedad"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    backend
+        .state
+        .db
+        .with_connection(|c| {
+            assert!(c.query_row(
+                "SELECT (SELECT count(*) FROM llm_execution_notices)=0 AND
+            (SELECT count(*) FROM assignment_monitoring_work WHERE context IS NOT NULL)=0",
+                [],
+                |r| r.get::<_, bool>(0)
+            )?);
+            Ok(())
+        })
+        .unwrap();
+    backend.close().unwrap();
+}
+
+#[test]
+#[ignore = "Consume una decisión Jev y hasta un turno aislado de Codex con contenido ficticio y base temporal"]
+fn real_guide_escalation_delivers_via_codex_with_separate_usage() {
+    let fixture = Fixture::new();
+    let origin = seed_composed_monitoring(
+        &fixture,
+        true,
+        "Escala al bot únicamente las incidencias ficticias abiertas que pidan interpretar a quién corresponde una acción.",
+        "El respaldo ficticio del ensayo se detuvo. Hay dos equipos posibles. ¿Puedes interpretar a quién corresponde atenderlo?",
+    );
+    let env = std::env::var("GENNIE_PROBE_DECISIONS_ENV").unwrap();
+    let secrets = gennie_config::Secrets::load(std::path::Path::new(&env)).unwrap();
+    assert!(secrets.openrouter_api_key.is_some());
+    let helper = std::env::current_exe().unwrap();
+    let mut backend = Backend::open_config_with_secrets(
+        fixture.config.clone(),
+        helper.to_str().unwrap(),
+        secrets,
+        true,
+    )
+    .unwrap();
+    let start = std::time::Instant::now();
+    let (activity, notice_state) = loop {
+        let control = backend.execution_control.as_ref().unwrap();
+        let details = control
+            .request(serde_json::json!({"action":"run_details","run_id":1}))
+            .unwrap();
+        let state = backend.state.db.with_connection(|db| {
+            let mut query = db.prepare("SELECT state,failure_code FROM llm_execution_notices WHERE event_key='assignment-escalation:1'")?;
+            Ok(query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?)))?.next().transpose()?)
+        }).unwrap();
+        if let Some((state, failure)) = state
+            && matches!(state.as_str(), "delivered" | "discarded")
+        {
+            break (details, (state, failure));
+        }
+        let event = &details["monitoring_events"][0];
+        assert!(
+            event["evaluation"] != "done" || event["evaluation_receipt"] == "escalate",
+            "El Guía no escaló la novedad ficticia: {}",
+            event["evaluation_receipt"]
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(120),
+            "La sonda superó su plazo"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    println!(
+        "Estado de entrega: {notice_state:?}; uso: {}",
+        activity["monitoring_usage"]
+    );
+    assert_eq!(notice_state, ("delivered".into(), None));
+    assert_eq!(activity["monitoring_usage"]["guide"]["calls"], 1);
+    assert_eq!(activity["monitoring_usage"]["guide"]["decisions"], 1);
+    assert_eq!(activity["monitoring_usage"]["llm"]["calls"], 1);
+    let page = chat_page(&backend.state.db, None).unwrap();
+    let messages = page
+        .messages
+        .iter()
+        .filter(|message| message.execution.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].conversation_id, origin.to_string());
+    assert!(
+        messages[0]
+            .execution
+            .as_ref()
+            .and_then(|execution| execution.novelty.as_ref())
+            .is_some_and(|novelty| novelty.id == 1)
+    );
+    backend.close().unwrap();
+    let mut reopened = fixture.open();
+    let page = chat_page(&reopened.state.db, None).unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .filter(|message| message.execution.is_some())
+            .count(),
+        1
+    );
+    reopened.close().unwrap();
+}
+
+#[test]
 fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_without_models() {
     let fixture = Fixture::new();
     fixture.seed_selection();
@@ -1831,7 +2248,7 @@ fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_with
         .unwrap()
         .unwrap();
     let active = append_conversation(&backend, "contextual-other", "OTHER_PRIVATE_CONTEXT");
-    let document:gennie_assignments::Document=serde_json::from_value(serde_json::json!({"title":"Revisar cambios","description":"Consultar novedades de prueba","kind":"goal","priority":"normal","status":"active","timezone":"America/Bogota","preparation":{"interval_minutes":30,"rationale":"Agrupar novedades"},"follow_up":{"scope":"Fuente de prueba","signals":[],"decision_guidance":"Evitar avisos repetidos"},"method":{"plugin_id":"fixture","functions":["read"]},"authorization":{"scope":"Solo lectura ficticia","allowed_routes":["http"]}})).unwrap();
+    let document:gennie_assignments::Document=serde_json::from_value(serde_json::json!({"title":"Revisar cambios","description":"Consultar novedades de prueba","kind":"goal","priority":"normal","status":"active","timezone":"America/Bogota","preparation":{"interval_minutes":30,"rationale":"Agrupar novedades"},"follow_up":{"scope":"Fuente de prueba","signals":[],"decision_guidance":"Evitar avisos repetidos","recontact_interval_minutes":70},"method":{"plugin_id":"fixture","functions":["read"]},"authorization":{"scope":"Solo lectura ficticia","allowed_routes":["http"]}})).unwrap();
     let assignment = backend
         .assignments
         .create("contextual-fixture", document)
@@ -1844,6 +2261,7 @@ fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_with
     };
     let policy = serde_json::json!({"contextual_notice":true,"assignment":{"id":assignment.id,"instance_id":assignment.instance_id,"revision":assignment.revision,"document":assignment.document},"trigger":"preparation","calendar":{"kind":"interval","anchor":1793278800,"seconds":1800},"target":{"kind":"web","plugin_id":"fixture","function":"read","revision":1},"arguments":{},"route":"http","misfire":"skip_missed","max_lateness_minutes":5,"delivery":destination});
     let notice = gennie_assignments::execution::notices::Notice {
+        template: None,
         event_key: "assignment-execution:1".into(),
         destination,
         assignment_id: assignment.id,
@@ -1863,6 +2281,7 @@ fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_with
             scope: "Fuente de prueba".into(),
             signals: vec![],
             decision_guidance: "Evitar avisos repetidos".into(),
+            recontact_interval_minutes: Some(70),
         }),
     };
     backend.state.db.with_connection(|c|{let tx=c.transaction()?;
@@ -1901,6 +2320,13 @@ fn unavailable_contextual_guide_records_the_result_and_exposes_human_status_with
         .state
         .db
         .with_connection(|c| {
+            let interval: u32 = c.query_row(
+                "SELECT json_extract(document,'$.guidance.recontact_interval_minutes')
+                 FROM llm_execution_notices WHERE event_key='assignment-execution:1'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(interval, 70);
             for table in [
                 "presence_execution_messages",
                 "codex_conversation",

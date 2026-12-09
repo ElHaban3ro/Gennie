@@ -34,6 +34,16 @@ impl std::fmt::Display for Busy {
     }
 }
 impl std::error::Error for Busy {}
+
+#[derive(Debug)]
+pub struct McpPermissionRequired(&'static str);
+impl std::fmt::Display for McpPermissionRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for McpPermissionRequired {}
+
 pub struct Service {
     store: Store,
     attempts: AttemptStore,
@@ -49,6 +59,15 @@ fn validator(schema: &Value) -> Result<jsonschema::Validator> {
     jsonschema::options().offline()
         .with_pattern_options(jsonschema::PatternOptions::fancy_regex().backtrack_limit(10000).size_limit(1024*1024).dfa_size_limit(1024*1024))
         .build(schema).map_err(|_|"El esquema de la herramienta no se puede validar localmente, sin resolver referencias externas".into())
+}
+
+fn declares_feed(definition: &Value) -> bool {
+    definition["annotations"]["readOnlyHint"] == true
+        && definition["inputSchema"]["properties"]["cursor"]["type"] == "string"
+        && definition["inputSchema"]["properties"]["include_existing"]["type"] == "boolean"
+        && definition["outputSchema"]["properties"]["tracking"]["properties"]["coverage"]["enum"]
+            .as_array()
+            .is_some_and(|options| options.iter().any(|item| item == "delta"))
 }
 impl Service {
     pub fn new(db: gennie_db::Database, root: PathBuf, settings: SettingsProvider) -> Self {
@@ -81,12 +100,15 @@ impl Service {
         }
         let settings = (self.settings)()?;
         if !settings.local_actions || !settings.run_commands {
-            return Err("MCP necesita comandos y control de aplicaciones habilitados".into());
+            return Err(McpPermissionRequired(
+                "MCP necesita comandos y control de aplicaciones habilitados",
+            )
+            .into());
         }
         if matches!(spec.connection, Connection::Stdio { .. })
             && (!settings.read_files || !settings.write_files)
         {
-            return Err("El servidor stdio ejecuta un programa propio y requiere los cuatro permisos del asistente".into());
+            return Err(McpPermissionRequired("El servidor stdio ejecuta un programa propio y requiere los cuatro permisos del asistente").into());
         }
         Ok(())
     }
@@ -368,8 +390,17 @@ impl Service {
         }
         let errors=validation.iter_errors(arguments).take(16).map(|e|json!({"path":e.instance_path().to_string(),"schema_path":e.schema_path().to_string()})).collect::<Vec<_>>();
         if !errors.is_empty() {
+            let missing = definition["inputSchema"]["required"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|name| arguments.get(*name).is_none())
+                .take(16)
+                .map(|name| json!({"name":name}))
+                .collect::<Vec<_>>();
             return Ok(Some(
-                json!({"status":"invalid_arguments","executed":false,"errors":errors,"source":metadata()}),
+                json!({"status":"invalid_arguments","executed":false,"errors":errors,"fields":missing,"source":metadata()}),
             ));
         }
         if let Some(attempt) = self.attempts.pending_tool(id, tool)? {
@@ -387,13 +418,28 @@ impl Service {
         arguments: Value,
     ) -> Result<Value> {
         let _operation = self.activity.enter()?;
-        let source = self.store.get(id)?;
+        let source = match self.store.get(id) {
+            Ok(source) => source,
+            Err(_) if !self.store.is_current(id, revision)? => {
+                return Ok(json!({"status":"revision_conflict","executed":false}));
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(rejection) = self.validate_execution(&source, tool, revision, &arguments)? {
             return Ok(rejection);
         }
-        Ok(
-            json!({"status":"ready","executed":false,"source":{"server_id":id,"server_name":source.specification.name,"tool":tool},"revision":revision,"transport":"mcp"}),
-        )
+        let mut ready = json!({"status":"ready","executed":false,"source":{"server_id":id,"server_name":source.specification.name,"tool":tool},"revision":revision,"transport":"mcp"});
+        let definition = &source.tools[tool];
+        if definition["annotations"]["readOnlyHint"] == true
+            && let Some(fields) = definition["outputSchema"]["properties"]["data"]["properties"]["rows"]
+                ["items"]["properties"].as_object()
+            && !fields.is_empty()
+        {
+            ready["observation_only"] = json!(true);
+            ready["monitoring_fields"] = json!(fields.keys().collect::<Vec<_>>());
+            ready["monitoring_incremental"] = json!(declares_feed(definition));
+        }
+        Ok(ready)
     }
     pub fn execute(&self, id: &str, tool: &str, revision: i64, arguments: Value) -> Result<Value> {
         self.execute_with_context(
@@ -411,6 +457,35 @@ impl Service {
         revision: i64,
         arguments: Value,
         context: gennie_mcp::CallContext,
+    ) -> Result<Value> {
+        self.invoke(id, tool, revision, arguments, context, false)
+    }
+
+    pub(crate) fn observe_feed(
+        &self,
+        id: &str,
+        tool: &str,
+        revision: i64,
+        arguments: Value,
+    ) -> Result<Value> {
+        self.invoke(
+            id,
+            tool,
+            revision,
+            arguments,
+            gennie_mcp::CallContext::default(),
+            true,
+        )
+    }
+
+    fn invoke(
+        &self,
+        id: &str,
+        tool: &str,
+        revision: i64,
+        arguments: Value,
+        context: gennie_mcp::CallContext,
+        feed: bool,
     ) -> Result<Value> {
         context.check()?;
         let _operation = self.activity.enter()?;
@@ -443,8 +518,20 @@ impl Service {
                 json!({"status":"permission_required","executed":false,"source":metadata()}),
             );
         }
+        if feed && !declares_feed(&current.tools[tool]) {
+            return Ok(
+                json!({"status":"verification_required","executed":false,"source":metadata()}),
+            );
+        }
         let result = self.with_client_context(&current, &context, |client| {
             context.check()?;
+            if feed {
+                // La lectura se puede repetir con el cursor anterior si se pierde su respuesta.
+                // No crea una reserva de efecto ni confirma el cursor de Encargos.
+                let output = client.call(tool, arguments)?;
+                return Ok(json!({"status":if output["isError"] == true {"read_failed"} else {"ok"},
+                    "executed":true,"result":output,"source":metadata()}));
+            }
             let mut live = self.live_attempts.lock().map_err(|_| "Estado de intentos MCP inválido")?;
             let attempt = match self.attempts.reserve(id, tool, revision)? {
                 Reservation::Rejected(status) => return Ok(json!({"status":status,"executed":false,"source":metadata()})),

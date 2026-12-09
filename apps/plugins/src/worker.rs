@@ -279,7 +279,7 @@ impl IdleTurns {
     }
 }
 fn build(controller: &Controller, job: &Job) -> Result<()> {
-    let control = BuilderControl::default();
+    let control = BuilderControl::with_credentials(controller.0.credentials.clone());
     *controller
         .0
         .active

@@ -218,6 +218,7 @@ fn follow_up_document() -> Document {
         signals: vec!["¿Este cambio afecta lo que el usuario quiere lograr hoy?".into(),
             "¿Hay una respuesta o aplazamiento que debamos respetar?".into()],
         decision_guidance: "Elegir si registrar sin interrumpir, preguntar o proponer ayuda según contexto e historial. Adaptar la anticipación a la tarea, sin umbral universal.".into(),
+        recontact_interval_minutes: Some(90),
         action_scope: None,
     });
     d
@@ -233,6 +234,14 @@ fn flexible_follow_up_survives_edits_and_can_be_removed_without_changing_deliver
         row.id
     );
     assert_eq!(row.document.preparation.interval_minutes, Some(10));
+    assert_eq!(
+        row.document
+            .follow_up
+            .as_ref()
+            .unwrap()
+            .recontact_interval_minutes,
+        Some(90)
+    );
     assert_eq!(
         row.document.recurrence.as_ref().unwrap().local_time,
         "07:30"
@@ -270,6 +279,9 @@ fn invalid_follow_up_never_writes_or_overwrites_a_valid_plan() {
     d.follow_up.as_mut().unwrap().decision_guidance = "".into();
     cases.push(d);
     let mut d = row.document.clone();
+    d.follow_up.as_mut().unwrap().recontact_interval_minutes = Some(0);
+    cases.push(d);
+    let mut d = row.document.clone();
     d.follow_up.as_mut().unwrap().signals = vec!["".into()];
     cases.push(d);
     let mut d = row.document.clone();
@@ -292,6 +304,25 @@ fn invalid_follow_up_never_writes_or_overwrites_a_valid_plan() {
     assert_eq!(store.revision(), revision);
     assert_eq!(store.get(row.id).unwrap().document, row.document);
     assert_eq!(store.list(0, 100).unwrap().len(), 1);
+}
+
+#[test]
+fn old_follow_up_keeps_its_representation_without_a_recontact_interval() {
+    let mut json = serde_json::to_value(follow_up_document()).unwrap();
+    json["follow_up"]
+        .as_object_mut()
+        .unwrap()
+        .remove("recontact_interval_minutes");
+    let document: Document = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(
+        document
+            .follow_up
+            .as_ref()
+            .unwrap()
+            .recontact_interval_minutes,
+        None
+    );
+    assert_eq!(serde_json::to_value(document).unwrap(), json);
 }
 
 #[test]
@@ -361,7 +392,7 @@ fn migrating_legacy_events_preserves_records_keys_revisions_and_checksums() {
         assert_eq!(
             c.query_row("SELECT count(*) FROM _soc_migrations_events", [], |r| r
                 .get::<_, i64>(0))?,
-            10
+            AssignmentsModule.migrations().len() as i64
         );
         Ok(())
     })

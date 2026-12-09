@@ -496,6 +496,61 @@ fn audio_channel_uses_one_tool_turn_without_requesting_a_title() {
 }
 
 #[test]
+fn audio_completion_claim_requires_effect_evidence_before_publishing() {
+    let confirmed = r#"printf '%s\n' '{"method":"item/completed","params":{"threadId":"active","turnId":"turn","item":{"type":"mcpToolCall","id":"call","server":"gennie","tool":"browser_plugin_run","status":"completed","arguments":{"plugin_id":"reminders","function_name":"complete","action":"run"},"result":{"structuredContent":{"status":"ok","plugin_id":"reminders","function_name":"complete","executed":true,"review_required":false,"attempt":{"state":"completed","observation_only":false},"data":{"confirmed":true}}}}}}'"#;
+    let read = confirmed.replace(r#""observation_only":false"#, r#""observation_only":true"#);
+    let click = r#"printf '%s\n' '{"method":"item/completed","params":{"threadId":"active","turnId":"turn","item":{"type":"mcpToolCall","id":"call","server":"gennie","tool":"browser_click","status":"completed","arguments":{},"result":{"structuredContent":{"ok":true}}}}}'"#;
+    const CLAIM: &str = "Sí, quedó marcada como completada.";
+    for (tool, inline_voice, fire_claim) in [
+        ("", false, true),
+        ("", true, false),
+        (&read, true, true),
+        (click, true, true),
+        (confirmed, true, true),
+    ] {
+        let journal = Arc::new(Journal::default());
+        let text = if inline_voice {
+            let written = if fire_claim { CLAIM } else { "Entiendo." };
+            format!("<gennie_voice>\n[calmly] {CLAIM}\n<gennie_text>\n{written}")
+        } else {
+            CLAIM.into()
+        };
+        let reply = json!({"method":"item/completed","params":{"threadId":"active","turnId":"turn","item":{"type":"agentMessage","id":"reply","text":text}}});
+        let tail = format!(
+            "{tool}\nprintf '%s\\n' '{reply}' '{{\"method\":\"turn/completed\",\"params\":{{\"turn\":{{\"id\":\"turn\",\"status\":\"completed\"}}}}}}'"
+        );
+        let mut session = session_with_tail(journal.clone(), &tail);
+        let mut delivered = Vec::new();
+        session
+            .speak_stream_reply_with_media(
+                "Sí, digamos que ya lo hice",
+                None,
+                ReplyOptions {
+                    inline_voice,
+                    final_only: true,
+                },
+                &[],
+                None,
+                |event| {
+                    if let StreamEvent::Completed(text) = event {
+                        delivered.push(text);
+                    }
+                },
+            )
+            .unwrap();
+        let audit = journal.audit.lock().unwrap();
+        if tool == confirmed {
+            assert_eq!(audit.responses[0].1, CLAIM);
+            assert!(delivered[0].contains(CLAIM));
+        } else {
+            let expected = "No pude verificar que el recordatorio quedara completado. ¿Cuál quieres que revise?";
+            assert_eq!(audit.responses[0].1, expected);
+            assert_eq!(delivered, [expected]);
+        }
+    }
+}
+
+#[test]
 fn streamed_intermediate_and_final_messages_both_emit_speech() {
     use gennie_core::{AppModule, AppState};
     use std::time::{Duration, Instant};

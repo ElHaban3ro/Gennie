@@ -240,6 +240,28 @@ impl Receiver {
         let _ = self.0.wake.try_send(());
     }
     pub fn accept_execution_notice(&self, update: &crate::notices::Update) -> Result<()> {
+        if update.is_escalation() {
+            return Err("El escalamiento requiere comprobar el permiso de Encargos".into());
+        }
+        self.accept_notice_when(update, |_| Ok(true)).map(|_| ())
+    }
+
+    pub fn accept_execution_escalation(
+        &self,
+        update: &crate::notices::Update,
+        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
+    ) -> Result<bool> {
+        if !update.is_escalation() {
+            return Err("El recibo no corresponde a un escalamiento de Encargos".into());
+        }
+        self.accept_notice_when(update, permitted)
+    }
+
+    fn accept_notice_when(
+        &self,
+        update: &crate::notices::Update,
+        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
+    ) -> Result<bool> {
         let accepting = self
             .0
             .accepting
@@ -251,9 +273,32 @@ impl Receiver {
         if self.0.journal.is_none() {
             return Err("El bot no tiene diario de conversaciones".into());
         }
-        crate::notices::Store(self.0.store.0.clone()).accept(update)?;
-        self.wake();
-        Ok(())
+        let accepted =
+            crate::notices::Store(self.0.store.0.clone()).accept_when(update, permitted)?;
+        if accepted {
+            self.wake();
+        }
+        Ok(accepted)
+    }
+    pub fn deliver_execution_template(
+        &self,
+        update: &crate::notices::Update,
+        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
+    ) -> Result<bool> {
+        let accepting = self
+            .0
+            .accepting
+            .lock()
+            .map_err(|_| "Entrada del bot inválida")?;
+        if !*accepting {
+            return Err("El bot se está cerrando".into());
+        }
+        let journal = self
+            .0
+            .journal
+            .as_deref()
+            .ok_or("El bot no tiene diario de conversaciones")?;
+        crate::notices::Store(self.0.store.0.clone()).deliver_template(update, journal, permitted)
     }
     pub fn origin(&self, conversation: i64) -> Result<Option<Origin>> {
         let accepting = self
@@ -321,8 +366,10 @@ fn prompt(update: &Update, context: &[ContextMessage]) -> Result<String> {
     validate_context(context)?;
     Ok(serde_json::json!({"origin_context":context,"plugin":update.display_name,"objective":update.objective,"state":update.state,"helper_observation":update.detail,"kind":update.kind}).to_string())
 }
+pub(crate) const MAX_MESSAGE_CHARACTERS: usize = 1_200;
+
 pub(crate) fn validate_rendered(text: &str) -> Result<String> {
-    validate_rendered_with_limit(text, 1200)
+    validate_rendered_with_limit(text, MAX_MESSAGE_CHARACTERS)
 }
 pub(crate) fn validate_rendered_with_limit(text: &str, max_characters: usize) -> Result<String> {
     #[derive(Deserialize)]

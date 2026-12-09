@@ -1,10 +1,13 @@
 //! Ejecución periódica explícita. El calendario no concede permisos ni repite efectos inciertos.
+mod activity;
 pub mod chat;
 pub mod notices;
-mod store;
+pub(crate) mod store;
+pub(crate) mod templates;
 mod tracking;
 use crate::{
     Route, Status, Store,
+    monitoring::{observations, work},
     proposals::{Baseline, Reference},
     schedule::{self, Calendar, DstPolicy, Trigger},
 };
@@ -32,6 +35,12 @@ pub enum Target {
         revision: i64,
     },
 }
+pub(crate) fn target_schema() -> Value {
+    json!({"oneOf":[
+        {"type":"object","properties":{"kind":{"const":"web"},"plugin_id":{"type":"string"},"function":{"type":"string"},"revision":{"type":"integer","minimum":1}},"required":["kind","plugin_id","function","revision"],"additionalProperties":false},
+        {"type":"object","properties":{"kind":{"const":"mcp"},"server_id":{"type":"string"},"tool":{"type":"string"},"revision":{"type":"integer","minimum":1}},"required":["kind","server_id","tool","revision"],"additionalProperties":false}
+    ]})
+}
 impl Target {
     pub fn plugin_id(&self) -> String {
         match self {
@@ -45,7 +54,7 @@ impl Target {
             Self::Mcp { tool, .. } => tool,
         }
     }
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         match self {
             Self::Web {
                 plugin_id,
@@ -134,6 +143,23 @@ impl std::fmt::Display for TargetBusy {
 }
 impl std::error::Error for TargetBusy {}
 
+/// El contrato o la autorización requieren una corrección antes de continuar.
+#[derive(Debug)]
+pub struct TargetBlocked(pub String);
+impl std::fmt::Display for TargetBlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for TargetBlocked {}
+
+pub struct SourceContract {
+    pub route: Route,
+    pub fields: Vec<String>,
+    pub incremental: bool,
+    pub complete_identity: Option<String>,
+}
+
 /// Preparar valida sin efectos; ejecutar usa exactamente el destino/revisión reservados.
 pub trait Runtime: Send + Sync {
     fn guide_available(&self) -> Result<bool> {
@@ -142,16 +168,52 @@ pub trait Runtime: Send + Sync {
     fn notice_details(&self, _run_id: i64) -> Result<Option<Value>> {
         Ok(None)
     }
+    fn contextual_usage_totals(&self) -> Result<crate::monitoring::inference::UsageTotals> {
+        Ok(crate::monitoring::inference::UsageTotals::default())
+    }
     fn execution_available(&self) -> bool {
         true
     }
     fn prepare(&self, target: &Target, arguments: &Value) -> Result<Route>;
+    fn prepare_monitoring(&self, _target: &Target, _arguments: &Value) -> Result<SourceContract> {
+        Err("La fuente no publica un contrato de lectura para seguimiento".into())
+    }
     fn execute(&self, target: &Target, arguments: &Value) -> Result<Value>;
+    /// Solo el adaptador puede acreditar que una nueva observación es repetible.
+    fn recover_observation(
+        &self,
+        _target: &Target,
+        _arguments: &Value,
+        _attempt: Option<i64>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn observe(
+        &self,
+        _target: &Target,
+        _arguments: &Value,
+        _plan: &crate::monitoring::Monitoring,
+        _cursor: Option<&str>,
+        _incremental: bool,
+    ) -> Result<observations::Read> {
+        Ok(observations::Read::Observed(observations::Batch {
+            identity: observations::Identity::Approximate,
+            coverage: observations::Coverage::Incomplete,
+            version: None,
+            rows: vec![],
+        }))
+    }
+    fn monitoring_processor(&self) -> Option<Arc<dyn work::Processor>> {
+        None
+    }
     fn notice_origin(&self, _conversation: Option<i64>) -> Result<notices::Delivery> {
         Err("No hay un bot disponible para recibir resultados".into())
     }
     fn accept_notice(&self, _notice: &notices::Notice) -> Result<()> {
         Err("El bot no está disponible; el aviso sigue guardado".into())
+    }
+    fn deliver_template(&self, _notice: &notices::Notice) -> Result<bool> {
+        Err("El bot no está disponible; la plantilla sigue guardada".into())
     }
 }
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -166,6 +228,7 @@ struct Inner {
     storage_failed: AtomicBool,
     runner_active: bool,
     wake: mpsc::SyncSender<()>,
+    work_wake: Option<mpsc::SyncSender<()>>,
 }
 /// Reserva exclusiva del ejecutor, adquirida antes de iniciar servicios que comparten la base.
 pub struct ExecutionLock {
@@ -203,6 +266,8 @@ impl ExecutionLock {
 pub struct Runner {
     controller: Controller,
     handle: Option<JoinHandle<()>>,
+    execution_finished: mpsc::Receiver<()>,
+    processing: Option<JoinHandle<()>>,
     _lock: ExecutionLock,
 }
 impl Runner {
@@ -219,24 +284,70 @@ impl Runner {
         runtime: Arc<dyn Runtime>,
         lock: ExecutionLock,
     ) -> Result<Self> {
+        Self::start_with_clock(
+            store,
+            runtime,
+            lock,
+            Arc::new(|| jiff::Timestamp::now().as_second()),
+        )
+    }
+
+    fn start_with_clock(
+        store: Store,
+        runtime: Arc<dyn Runtime>,
+        lock: ExecutionLock,
+        clock: Clock,
+    ) -> Result<Self> {
         let (wake, signal) = mpsc::sync_channel(1);
+        let processor = runtime.monitoring_processor();
+        let (work_wake, work_signal) = mpsc::sync_channel(1);
         let execution_available = runtime.execution_available();
         let controller = Controller(Arc::new(Inner {
             store,
             runtime,
-            clock: Arc::new(|| jiff::Timestamp::now().as_second()),
+            clock,
             ingress: Mutex::new(true),
             stopping: AtomicBool::new(false),
             storage_failed: AtomicBool::new(false),
             runner_active: execution_available,
             wake,
+            work_wake: processor.as_ref().map(|_| work_wake),
         }));
         controller.0.store.recover_executions()?;
+        controller.0.store.recover_monitoring_work()?;
+        let processing = if let Some(processor) = processor {
+            let worker = controller.clone();
+            Some(
+                std::thread::Builder::new()
+                    .name("assignment-monitoring-work".into())
+                    .spawn(move || {
+                        while !worker.0.stopping.load(Ordering::Acquire) {
+                            match worker.process_monitoring_work(processor.as_ref()) {
+                                Ok(true) => continue,
+                                Ok(false) => {
+                                    let _ = work_signal.recv_timeout(Duration::from_secs(1));
+                                }
+                                Err(_) => {
+                                    // El resultado pudo salir, pero no se confirmó. Recupera sin reenviar.
+                                    let _ = worker.0.store.recover_monitoring_work();
+                                    let _ = work_signal.recv_timeout(Duration::from_secs(1));
+                                }
+                            }
+                        }
+                    })?,
+            )
+        } else {
+            None
+        };
+        let (execution_exit, execution_finished) = mpsc::channel::<()>();
         let worker = controller.clone();
         let handle = std::thread::Builder::new()
             .name("assignment-executions".into())
             .spawn(move || {
+                // El receptor despierta al salir, incluso si termina por un fallo.
+                let _execution_exit = execution_exit;
                 let mut recovering = false;
+                let mut next_recovery = std::time::Instant::now();
                 while !worker.0.stopping.load(Ordering::Acquire) {
                     if recovering {
                         if worker.0.store.recover_executions().is_err() {
@@ -247,7 +358,13 @@ impl Runner {
                         worker.0.storage_failed.store(false, Ordering::Release);
                         worker.0.store.revision.fetch_add(1, Ordering::Release);
                     }
-                    let notice_pending = worker.flush_notice().unwrap_or(true);
+                    if worker.0.runner_active && std::time::Instant::now() >= next_recovery {
+                        next_recovery = std::time::Instant::now() + Duration::from_secs(60);
+                        if worker.recover_observations().is_err() {
+                            eprintln!("event=observation_recovery_failed module=assignments");
+                        }
+                    }
+                    let notice = worker.flush_notice();
                     match worker.step() {
                         Ok(true) => continue,
                         Err(_) => {
@@ -259,6 +376,10 @@ impl Runner {
                         }
                         Ok(false) => {}
                     }
+                    if matches!(notice, Ok(true)) {
+                        continue;
+                    }
+                    let notice_pending = notice.is_err();
                     if !worker.0.runner_active {
                         if notice_pending {
                             let _ = signal.recv_timeout(Duration::from_secs(30));
@@ -268,7 +389,7 @@ impl Runner {
                         continue;
                     }
                     let now = (worker.0.clock)();
-                    match worker.0.store.next_execution() {
+                    match worker.0.store.next_execution(now) {
                         Ok(Some(at)) => {
                             let wait = at.saturating_sub(now).clamp(1, 60) as u64;
                             let _ = signal.recv_timeout(Duration::from_secs(wait));
@@ -277,28 +398,29 @@ impl Runner {
                             let _ = signal.recv_timeout(Duration::from_secs(30));
                         }
                         Ok(None) => {
-                            if signal.recv().is_err() {
-                                break;
-                            }
+                            let _ = signal.recv_timeout(Duration::from_secs(60));
                         }
                         Err(_) => {
                             let _ = signal.recv_timeout(Duration::from_secs(1));
                         }
                     }
                 }
-            })?;
-        Ok(Self {
+            });
+        let mut runner = Self {
             controller,
-            handle: Some(handle),
+            handle: None,
+            execution_finished,
+            processing,
             _lock: lock,
-        })
+        };
+        runner.handle = Some(handle?);
+        Ok(runner)
     }
     pub fn controller(&self) -> Controller {
         self.controller.clone()
     }
     pub fn request_stop(&self) {
-        self.controller.0.stopping.store(true, Ordering::Release);
-        let _ = self.controller.0.wake.try_send(());
+        self.controller.request_stop();
     }
     pub fn close_ingress(&self) -> Result<()> {
         self.request_stop();
@@ -311,14 +433,22 @@ impl Runner {
         *accepting = false;
         Ok(())
     }
-    /// Cerrar/cancelar primero transportes propios en composición; después unir antes de DB.
+    /// Da tiempo para confirmar el intento en curso con sus transportes todavía abiertos.
+    pub fn wait_for_running_execution(&self, grace: Duration) -> bool {
+        self.request_stop();
+        !matches!(
+            self.execution_finished.recv_timeout(grace),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        )
+    }
+
+    /// Después de cerrar los transportes, unir los workers antes de cerrar SQLite.
     pub fn join(&mut self) -> Result<()> {
         let ingress = self.close_ingress();
-        if let Some(handle) = self.handle.take() {
-            handle
-                .join()
-                .map_err(|_| "El ejecutor terminó inesperadamente")?;
-        }
+        let executions = self.handle.take().map(JoinHandle::join).transpose();
+        let processing = self.processing.take().map(JoinHandle::join).transpose();
+        executions.map_err(|_| "El ejecutor terminó inesperadamente")?;
+        processing.map_err(|_| "La cola de seguimiento terminó inesperadamente")?;
         ingress
     }
 }
@@ -339,11 +469,15 @@ impl Controller {
             storage_failed: AtomicBool::new(false),
             runner_active: false,
             wake,
+            work_wake: None,
         }))
     }
     pub fn request_stop(&self) {
         self.0.stopping.store(true, Ordering::Release);
         let _ = self.0.wake.try_send(());
+        if let Some(wake) = &self.0.work_wake {
+            let _ = wake.try_send(());
+        }
     }
     pub fn close_ingress(&self) -> Result<()> {
         self.request_stop();
@@ -354,7 +488,7 @@ impl Controller {
             .map_err(|_| "Entrada de ejecuciones inválida")? = false;
         Ok(())
     }
-    pub fn request(&self, value: Value) -> Result<Value> {
+    fn accepting(&self) -> Result<std::sync::MutexGuard<'_, bool>> {
         if self.0.stopping.load(Ordering::Acquire) {
             return Err("El ejecutor se está cerrando".into());
         }
@@ -366,10 +500,15 @@ impl Controller {
         if !*accepting || self.0.stopping.load(Ordering::Acquire) {
             return Err("El ejecutor se está cerrando".into());
         }
+        Ok(accepting)
+    }
+    pub fn request(&self, value: Value) -> Result<Value> {
+        let _accepting = self.accepting()?;
         #[derive(Deserialize)]
         #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
         enum Request {
             NoticeOrigin,
+            ProactivityActivity,
             List {
                 assignment_id: i64,
             },
@@ -397,20 +536,19 @@ impl Controller {
             },
         }
         let result = match serde_json::from_value(value)? {
+            Request::ProactivityActivity => return self.proactivity_activity(),
             Request::NoticeOrigin => {
                 serde_json::to_value(self.0.runtime.notice_origin(None)?).map_err(Into::into)
             }
-            Request::List { assignment_id } => {
-                self.0
-                    .store
-                    .execution_policies(assignment_id)
-                    .map(|mut value| {
-                        value["runner_active"] = json!(self.0.runner_active);
-                        value["storage_failed"] =
-                            json!(self.0.storage_failed.load(Ordering::Acquire));
-                        value
-                    })
-            }
+            Request::List { assignment_id } => self
+                .0
+                .store
+                .execution_policies_at(assignment_id, (self.0.clock)())
+                .map(|mut value| {
+                    value["runner_active"] = json!(self.0.runner_active);
+                    value["storage_failed"] = json!(self.0.storage_failed.load(Ordering::Acquire));
+                    value
+                }),
             Request::Configure { configuration } => self.configure(configuration),
             Request::Pause {
                 policy_id,
@@ -419,10 +557,7 @@ impl Controller {
             Request::RevokeGuide {
                 policy_id,
                 expected_revision,
-            } => self
-                .0
-                .store
-                .revoke_contextual_notice(&policy_id, expected_revision),
+            } => self.0.store.revoke_guide(&policy_id, expected_revision),
             Request::Runs { policy_id, before } => self.0.store.execution_runs(&policy_id, before),
             Request::RunDetails { run_id } => {
                 let mut details = self.0.store.execution_run_details(run_id)?;
@@ -441,13 +576,19 @@ impl Controller {
         self.configure_policy(request, false)
     }
     fn configure_from_chat(&self, request: Configure) -> Result<Value> {
+        let _accepting = self.accepting()?;
         let result = self.configure_policy(request, true)?;
         let _ = self.0.wake.try_send(());
         Ok(result)
     }
-    fn configure_policy(&self, request: Configure, from_chat: bool) -> Result<Value> {
+    fn configure_policy(&self, mut request: Configure, from_chat: bool) -> Result<Value> {
         if request.enabled && !self.0.runner_active {
             return Err("Activa Plugins para habilitar el ejecutor periódico".into());
+        }
+        if request.enabled && self.0.storage_failed.load(Ordering::Acquire) {
+            return Err(
+                "El diario del ejecutor no está disponible para programar revisiones".into(),
+            );
         }
         request.target.validate()?;
         if !request.arguments.is_object()
@@ -467,6 +608,30 @@ impl Controller {
             return Err("El vencimiento debe ser futuro".into());
         }
         let record = self.0.store.execution_assignment(&request.assignment)?;
+        let monitoring = record.document.monitoring.as_ref();
+        if let Some(plan) = monitoring {
+            plan.validate(&record.document)?;
+            if request.trigger != Trigger::Preparation || request.contextual_notice {
+                return Err(
+                    "El seguimiento v1 usa la cadencia de preparación y su propio permiso del Guía"
+                        .into(),
+                );
+            }
+            if request.arguments != plan.source.arguments {
+                return Err(
+                    "Los argumentos de la función no coinciden con el ámbito guardado".into(),
+                );
+            }
+            let chat_destination = plan.destination == crate::monitoring::Destination::Chat;
+            if from_chat && !chat_destination {
+                request.delivery = None;
+            }
+            if request.delivery.is_some() != chat_destination {
+                return Err(
+                    "La entrega debe coincidir con el destino guardado del seguimiento".into(),
+                );
+            }
+        }
         if request.contextual_notice {
             if request.trigger != Trigger::Preparation
                 || request.delivery.is_none()
@@ -494,15 +659,12 @@ impl Controller {
         {
             return Err("La función no pertenece al método acordado".into());
         }
-        let route = self
-            .0
-            .runtime
-            .prepare(&request.target, &request.arguments)?;
         let authorization = record
             .document
             .authorization
             .as_ref()
             .ok_or("Falta el alcance autorizado del encargo")?;
+        let (route, _) = self.prepare_source(monitoring, &request.target, &request.arguments)?;
         if !authorization.allowed_routes.contains(&route) {
             return Err("La vía no está autorizada en el encargo".into());
         }
@@ -522,18 +684,14 @@ impl Controller {
         }
         if let Some(destination) = &request.delivery {
             destination.validate()?;
-            if self
-                .0
-                .runtime
-                .notice_origin(Some(destination.conversation_id))?
-                != *destination
-            {
+            if !self.destination_is_current(destination)? {
                 return Err("El chat de destino cambió; vuelve a abrir la configuración".into());
             }
         }
         let policy = Policy {
             contextual_notice: request.contextual_notice,
-            chat_follow_up: from_chat
+            chat_follow_up: monitoring.is_none()
+                && from_chat
                 && request.trigger == Trigger::Preparation
                 && request.delivery.is_some()
                 && record.document.follow_up.is_some(),
@@ -561,7 +719,102 @@ impl Controller {
             next,
         )
     }
+    fn destination_is_current(&self, destination: &notices::Delivery) -> Result<bool> {
+        Ok(self
+            .0
+            .runtime
+            .notice_origin(Some(destination.conversation_id))?
+            == *destination)
+    }
+    fn recover_observations(&self) -> Result<()> {
+        let now = (self.0.clock)();
+        for recovery in self.0.store.observations_to_recover(now)? {
+            if self.0.stopping.load(Ordering::Acquire) {
+                break;
+            }
+            let policy = &recovery.policy;
+            if policy.delivery.as_ref().is_some_and(|destination| {
+                !matches!(self.destination_is_current(destination), Ok(true))
+            }) {
+                continue;
+            }
+            if matches!(
+                self.0.runtime.recover_observation(
+                    &policy.target,
+                    &policy.arguments,
+                    recovery.web_attempt,
+                ),
+                Ok(true)
+            ) && !self.0.stopping.load(Ordering::Acquire)
+            {
+                self.0
+                    .store
+                    .resume_observation(&recovery, (self.0.clock)())?;
+            }
+        }
+        Ok(())
+    }
+    fn prepare_source(
+        &self,
+        plan: Option<&crate::monitoring::Monitoring>,
+        target: &Target,
+        arguments: &Value,
+    ) -> Result<(Route, bool)> {
+        let Some(plan) = plan else {
+            return self
+                .0
+                .runtime
+                .prepare(target, arguments)
+                .map(|route| (route, false));
+        };
+        let contract = self.0.runtime.prepare_monitoring(target, arguments)?;
+        let missing = plan
+            .required_fields()
+            .into_iter()
+            .filter(|field| !contract.fields.iter().any(|available| available == field))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(TargetBlocked(format!(
+                "Campos requeridos que la fuente no ofrece: {}",
+                missing.join(", ")
+            ))
+            .into());
+        }
+        if matches!(contract.route, Route::Web | Route::Http)
+            && contract.complete_identity.as_deref() != Some(plan.source.identity_field.as_str())
+            && plan.conditions.iter().any(|condition| {
+                matches!(
+                    condition,
+                    crate::monitoring::Condition::ImportantMessage { .. }
+                )
+            })
+        {
+            return Err(TargetBlocked(format!(
+                "Para confirmar mensajes nuevos la función web debe acreditar cobertura completa del ámbito acordado e identidad estable por {}",
+                plan.source.identity_field
+            )).into());
+        }
+        if contract.incremental {
+            if arguments.get("cursor").is_some() || arguments.get("include_existing").is_some() {
+                return Err(TargetBlocked("El ejecutor administra el cursor y el histórico se acuerda en monitoring.include_existing".into()).into());
+            }
+            if plan.conditions.iter().any(|condition| {
+                !matches!(
+                    condition,
+                    crate::monitoring::Condition::ImportantMessage { .. }
+                )
+            }) {
+                return Err(TargetBlocked("Esta fuente incremental acredita mensajes nuevos. Las reglas locales requieren lecturas comparables".into()).into());
+            }
+        }
+        Ok((contract.route, contract.incremental))
+    }
     fn flush_notice(&self) -> Result<bool> {
+        if let Some(notice) = self.0.store.next_template_notice()? {
+            let delivered = self.0.runtime.deliver_template(&notice)?;
+            self.0.store.confirm_template(&notice, delivered)?;
+            return Ok(true);
+        }
         let Some(notice) = self.0.store.next_execution_notice()? else {
             return Ok(false);
         };
@@ -570,21 +823,33 @@ impl Controller {
         Ok(true)
     }
     fn step(&self) -> Result<bool> {
-        if !self.0.runner_active {
+        if !self.0.runner_active || self.0.stopping.load(Ordering::Acquire) {
             return Ok(false);
         }
         let now = (self.0.clock)();
         let (run_id, policy) = match self.0.store.reserve_execution(now)? {
-            store::Due::Idle => return Ok(false),
+            // Al coincidir con una revisión, permite que la fuente renueve o retire la fecha.
+            store::Due::Idle => return self.0.store.detect_deadlines(now),
             store::Due::Advanced => return Ok(true),
             store::Due::Run(id, policy) => (id, policy),
         };
-        match self.0.runtime.prepare(&policy.target, &policy.arguments) {
-            Ok(route) if route == policy.route => {}
+        let monitoring = policy.assignment.document.monitoring.as_ref();
+        let incremental = match self.prepare_source(monitoring, &policy.target, &policy.arguments) {
+            Ok((route, incremental)) if route == policy.route => incremental,
             Err(error) if error.is::<TargetBusy>() => {
                 self.0
                     .store
                     .finish_execution(run_id, "skipped", "target_busy", None, false)?;
+                return Ok(true);
+            }
+            Err(error) if !error.is::<TargetBlocked>() => {
+                self.0.store.finish_execution(
+                    run_id,
+                    "skipped",
+                    "preflight_unavailable",
+                    None,
+                    false,
+                )?;
                 return Ok(true);
             }
             _ => {
@@ -597,7 +862,7 @@ impl Controller {
                 )?;
                 return Ok(true);
             }
-        }
+        };
         {
             let accepting = self
                 .0
@@ -618,11 +883,44 @@ impl Controller {
                 return Ok(true);
             }
         }
-        let result = self.0.runtime.execute(&policy.target, &policy.arguments);
-        let (state, code, output, pause) = match result {
-            Ok(value) if value["status"] == "ok" && value["review_required"] != true => {
-                ("succeeded", "reported_success", Some(value), false)
+        let result = if let Some(plan) = monitoring {
+            let cursor = self.0.store.monitoring_cursor(run_id, &policy)?;
+            match self.0.runtime.observe(
+                &policy.target,
+                &policy.arguments,
+                plan,
+                cursor.as_deref(),
+                incremental,
+            ) {
+                Ok(observations::Read::Observed(batch)) => {
+                    self.0
+                        .store
+                        .finish_observation(run_id, &policy, cursor.as_deref(), batch)?;
+                    if let Some(wake) = &self.0.work_wake {
+                        let _ = wake.try_send(());
+                    }
+                    return Ok(true);
+                }
+                Ok(observations::Read::Execution(value)) => Ok(value),
+                Err(error) => Err(error),
             }
+        } else {
+            self.0.runtime.execute(&policy.target, &policy.arguments)
+        };
+        let (state, code, output, pause) = match result {
+            Ok(value)
+                if monitoring.is_some()
+                    && value["status"] == "ok"
+                    && value["review_required"] != true =>
+            {
+                ("rejected", "reading_contract_unavailable", None, false)
+            }
+            Ok(value) if value["status"] == "ok" && value["review_required"] != true => (
+                "succeeded",
+                "reported_success",
+                monitoring.is_none().then_some(value),
+                false,
+            ),
             Ok(value)
                 if matches!(policy.target, Target::Web { .. })
                     && value["executed"] == true
@@ -635,6 +933,16 @@ impl Controller {
                     }) =>
             {
                 ("rejected", "controlled_read_failed", None, false)
+            }
+            Ok(value)
+                if value["executed"] == false
+                    && value["review_required"] != true
+                    && matches!(
+                        value["status"].as_str(),
+                        Some("browser_unavailable" | "timeout")
+                    ) =>
+            {
+                ("skipped", "preflight_unavailable", None, false)
             }
             Ok(value)
                 if value["executed"] == false
@@ -666,11 +974,30 @@ impl Controller {
                 ("uncertain", "effect_unconfirmed", reference, true)
             }
             Err(error) if error.is::<TargetBusy>() => ("skipped", "target_busy", None, false),
+            Err(error) if error.is::<TargetBlocked>() => {
+                ("rejected", "rejected_before_effect", None, true)
+            }
             Err(_) => ("uncertain", "effect_unconfirmed", None, true),
         };
         self.0
             .store
             .finish_execution(run_id, state, code, output, pause)?;
+        Ok(true)
+    }
+    fn process_monitoring_work(&self, processor: &dyn work::Processor) -> Result<bool> {
+        let Some(job) = self.0.store.claim_monitoring_work()? else {
+            return Ok(false);
+        };
+        if self.0.stopping.load(Ordering::Acquire) {
+            self.0.store.release_monitoring_work(job.id)?;
+            return Ok(false);
+        }
+        let valid_destination = job
+            .destination()
+            .is_none_or(|destination| matches!(self.destination_is_current(destination), Ok(true)));
+        let result = valid_destination.then(|| processor.process(&job, &self.0.stopping));
+        self.0.store.finish_monitoring_work(&job, result)?;
+        let _ = self.0.wake.try_send(());
         Ok(true)
     }
 }

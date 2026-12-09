@@ -7,6 +7,7 @@ pub mod delegation;
 mod employee_tests;
 pub mod notices;
 pub mod openai;
+mod providers;
 mod reply;
 mod settings;
 mod spoken;
@@ -14,6 +15,7 @@ mod title;
 mod tool_use;
 mod turn;
 pub use channels::ChannelReply;
+pub use providers::ModelCredentials;
 pub use tool_use::{ToolOutcome, ToolUse};
 pub use turn::Progress as TurnProgress;
 
@@ -282,6 +284,7 @@ type TestConnector = Arc<dyn Fn(codex::ProcessHandle) -> Result<codex::Session> 
 pub type InvocationFinished = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 pub struct LlmModule {
     mode: gennie_configs::ChatMode,
+    model_credentials: ModelCredentials,
     invocation_gate: Arc<Mutex<()>>,
     channel_db: Mutex<Option<gennie_db::Database>>,
     invocation: Arc<Mutex<Option<String>>>,
@@ -396,6 +399,7 @@ impl Default for LlmModule {
     fn default() -> Self {
         Self {
             mode: gennie_configs::ChatMode::Codex,
+            model_credentials: ModelCredentials::default(),
             invocation_gate: Arc::default(),
             channel_db: Mutex::new(None),
             invocation: Arc::default(),
@@ -411,6 +415,11 @@ impl Default for LlmModule {
     }
 }
 impl LlmModule {
+    pub fn with_model_credentials(mut self, credentials: ModelCredentials) -> Self {
+        self.model_credentials = credentials;
+        self
+    }
+
     /// Composición previa al arranque; la guía se consulta solo para políticas consentidas.
     pub fn configure_notice_guide(&self, guide: notices::guidance::GuideFactory) -> Result<()> {
         if self
@@ -555,6 +564,14 @@ impl AppModule for LlmModule {
                 sql: include_str!("../migrations/0016_background_delegation.sql"),
             },
             employees::CATALOG_MIGRATION,
+            Migration {
+                version: 18,
+                sql: include_str!("../migrations/0018_notice_render_usage.sql"),
+            },
+            Migration {
+                version: 19,
+                sql: include_str!("../migrations/0019_notice_follow_up.sql"),
+            },
         ]
     }
     fn start(&self, state: &AppState) -> Result<()> {
@@ -588,7 +605,7 @@ impl LlmModule {
             .lock()
             .map_err(|_| "Fixture de sesión inválido")?
             .take();
-        let process = codex::ProcessHandle::default();
+        let process = codex::ProcessHandle::with_credentials(self.model_credentials.clone());
         let turns = turn::Control::new(process.clone());
         let worker_turns = turns.clone();
         let db = state.db.clone();
@@ -630,6 +647,7 @@ impl LlmModule {
                 .map_err(|_| "Continuación inválida")?
                 .clone(),
             tools.as_ref().map(|t| t.helper.clone()),
+            self.model_credentials.clone(),
         )?;
         let handle = std::thread::Builder::new()
             .name("llm-conversation".into())

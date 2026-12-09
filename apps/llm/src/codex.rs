@@ -1,6 +1,9 @@
 use crate::{ConversationJournal, Settings};
 #[path = "live.rs"]
 mod live;
+#[cfg(test)]
+#[path = "provider_routing_tests.rs"]
+mod provider_routing_tests;
 use gennie_core::Result;
 use gennie_db::Database;
 use serde_json::{Value, json};
@@ -26,6 +29,15 @@ impl std::fmt::Display for RetryableProviderError {
     }
 }
 impl std::error::Error for RetryableProviderError {}
+
+#[derive(Debug)]
+struct ThreadProviderChanged;
+impl std::fmt::Display for ThreadProviderChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("La conversación anterior pertenece a otro proveedor")
+    }
+}
+impl std::error::Error for ThreadProviderChanged {}
 
 fn retryable_provider_info(info: &Value) -> bool {
     if matches!(
@@ -146,6 +158,14 @@ pub(crate) enum StreamEvent {
         reason: crate::ReplyInterruption,
     },
     PersistenceWarning(String),
+}
+
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct ReportedTokens {
+    #[serde(rename = "input_tokens")]
+    pub input: Option<u64>,
+    #[serde(rename = "output_tokens")]
+    pub output: Option<u64>,
 }
 
 #[derive(Default)]
@@ -299,8 +319,16 @@ fn save_assistant_thread(
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct ProcessHandle(Arc<Mutex<Option<Child>>>, Arc<AtomicBool>);
+pub(crate) struct ProcessHandle(
+    Arc<Mutex<Option<Child>>>,
+    Arc<AtomicBool>,
+    crate::ModelCredentials,
+);
 impl ProcessHandle {
+    pub(crate) fn with_credentials(credentials: crate::ModelCredentials) -> Self {
+        Self(Arc::default(), Arc::default(), credentials)
+    }
+
     pub fn cancel(&self) {
         self.1.store(true, Ordering::Release);
         self.kill();
@@ -480,9 +508,8 @@ impl Session {
             context.check()?;
         }
         settings.validate()?;
+        let provider = settings.provider()?;
         let cwd = base.join("workspace");
-        std::fs::create_dir_all(&cwd)?;
-        let codex_home = prepare_codex_home(&base, share_account)?;
         let binary = codex_binary()
             .canonicalize()
             .unwrap_or_else(|_| codex_binary());
@@ -516,6 +543,7 @@ impl Session {
         if let Some(tools) = &tools {
             command.args(["-c", &tools.config()?]);
         }
+        process.2.configure(&mut command, provider)?;
         for config in extra_config {
             command.args(["-c", config]);
         }
@@ -531,6 +559,11 @@ impl Session {
                 &format!("features.{feature}={}", settings.local_actions),
             ]);
         }
+        std::fs::create_dir_all(&cwd)?;
+        let codex_home = prepare_codex_home(
+            &base,
+            share_account && provider == gennie_configs::conversation::Provider::Codex,
+        )?;
         let mut child = command
             .current_dir(&cwd)
             .env("CODEX_HOME", codex_home)
@@ -594,6 +627,11 @@ impl Session {
         Ok(session)
     }
     fn authenticate_model(&mut self, settings: &Settings) -> Result<()> {
+        if settings.provider()? != gennie_configs::conversation::Provider::Codex {
+            // El catálogo integrado de Codex no certifica modelos de una API externa.
+            self.model = settings.model.clone();
+            return Ok(());
+        }
         self.send(
             json!({"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}),
         )?;
@@ -703,7 +741,9 @@ impl Session {
             None,
         )?;
         let thread = session.thread_id.clone();
-        session.render_scoped_turn_with_timeout(&thread, prompt, ScopedOutput::Message, 120, true)
+        session
+            .render_scoped_turn_with_timeout(&thread, prompt, ScopedOutput::Message, 120, true)
+            .map(|(text, _)| text)
     }
     pub(crate) fn render_scoped_message_with_context(
         process: ProcessHandle,
@@ -713,6 +753,25 @@ impl Session {
         output: ScopedOutput,
         cancellation: Option<gennie_mcp::CallContext>,
     ) -> Result<String> {
+        Self::render_scoped_message_measured(
+            process,
+            settings,
+            instructions,
+            prompt,
+            output,
+            cancellation,
+        )
+        .map(|(text, _)| text)
+    }
+
+    pub(crate) fn render_scoped_message_measured(
+        process: ProcessHandle,
+        settings: &Settings,
+        instructions: &str,
+        prompt: &str,
+        output: ScopedOutput,
+        cancellation: Option<gennie_mcp::CallContext>,
+    ) -> Result<(String, ReportedTokens)> {
         let base = std::env::temp_dir().join(format!(
             "gennie-bot-{}-{}",
             std::process::id(),
@@ -749,29 +808,24 @@ impl Session {
         session.authenticate_model(&restricted)?;
         let mut start = crate::title::start_request(&session.cwd, &session.model, session.has_mcp);
         let instructions = settings.role_instructions(instructions);
+        let provider = crate::providers::codex_id(settings.provider()?);
+        start["params"]["modelProvider"] = json!(provider);
         start["params"]["baseInstructions"] = json!(instructions);
         start["params"]["developerInstructions"] = start["params"]["baseInstructions"].clone();
         session.send(start)?;
         let response = session
             .response(8, HANDSHAKE_TIMEOUT)
             .map_err(|e| format!("No se pudo crear la sesión de mediación: {e}"))?;
+        session.check_thread_provider(&response, provider)?;
         let thread = response
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .ok_or("Codex no creó la sesión de mediación")?
             .to_owned();
-        session.render_scoped_turn(&thread, prompt, output)
-    }
-    fn render_scoped_turn(
-        &mut self,
-        thread: &str,
-        prompt: &str,
-        format: ScopedOutput,
-    ) -> Result<String> {
-        self.render_scoped_turn_with_timeout(
-            thread,
+        session.render_scoped_turn_with_timeout(
+            &thread,
             prompt,
-            format,
+            output,
             crate::delegation::TURN_TIMEOUT_SECONDS,
             false,
         )
@@ -783,22 +837,28 @@ impl Session {
         format: ScopedOutput,
         seconds: u64,
         capture_last: bool,
-    ) -> Result<String> {
+    ) -> Result<(String, ReportedTokens)> {
         let mut turn =
             crate::title::turn_request(thread, &self.cwd, &self.model, &self.effort, "", "");
         turn["params"]["input"][0]["text"] = json!(prompt);
         turn["params"]["outputSchema"] = format.schema();
         let mut output = String::new();
-        self.run_turn(turn, Some(Duration::from_secs(seconds)), &mut |event| {
-            if let StreamEvent::Completed(text) = event {
-                if !output.is_empty() && !capture_last {
-                    return Err("La mediación devolvió varias respuestas".into());
+        let usage = self.run_turn_with_policy(
+            turn,
+            Some(Duration::from_secs(seconds)),
+            (false, ReplyOptions::default()),
+            &mut |event| {
+                if let StreamEvent::Completed(text) = event {
+                    if !output.is_empty() && !capture_last {
+                        return Err("La mediación devolvió varias respuestas".into());
+                    }
+                    output = text;
                 }
-                output = text;
-            }
-            Ok(())
-        })?;
-        Ok(output)
+                Ok(())
+            },
+            None,
+        )?;
+        Ok((output, usage))
     }
     fn connect_scoped(
         process: ProcessHandle,
@@ -867,19 +927,13 @@ impl Session {
             ConnectionMode::Builder { instructions, .. }
             | ConnectionMode::Completion { instructions } => instructions.clone(),
         };
-        let thread = session.open_thread(saved.as_deref(), &instructions)?;
+        let (thread, resumed) = session.open_selected_thread(saved.as_deref(), &instructions)?;
         let thread_id = thread
             .pointer("/thread/id")
             .and_then(Value::as_str)
             .ok_or("El proveedor no devolvió identificador de conversación")?;
-        if saved
-            .as_deref()
-            .is_some_and(|saved_id| saved_id != thread_id)
-        {
-            return Err("El proveedor reanudó una conversación distinta".into());
-        }
         if let ConnectionMode::Conversation { db, assistant, .. } = &mode {
-            if saved.is_none() {
+            if !resumed {
                 session.persist_new_thread(thread_id)?;
             }
             session.observe(|| {
@@ -895,7 +949,7 @@ impl Session {
             })?;
         }
         if let ConnectionMode::Channel { db, key, assistant } = &mode {
-            if saved.is_none() {
+            if !resumed {
                 session.persist_new_thread(thread_id)?;
             }
             session.observe(|| {
@@ -924,20 +978,59 @@ impl Session {
         Ok(session)
     }
 
+    fn open_selected_thread(
+        &mut self,
+        saved: Option<&str>,
+        instructions: &str,
+    ) -> Result<(Value, bool)> {
+        match self.open_thread(saved, instructions) {
+            Ok(thread) => {
+                if saved.is_some_and(|id| {
+                    thread.pointer("/thread/id").and_then(Value::as_str) != Some(id)
+                }) {
+                    return Err("El proveedor reanudó una conversación distinta".into());
+                }
+                Ok((thread, saved.is_some()))
+            }
+            // El hilo anterior se conserva localmente y nunca se envía al nuevo proveedor.
+            Err(error) if saved.is_some() && error.is::<ThreadProviderChanged>() => {
+                Ok((self.open_thread(None, instructions)?, false))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn open_thread(&mut self, saved: Option<&str>, instructions: &str) -> Result<Value> {
+        let provider = crate::providers::codex_id(self.settings.provider()?);
         let (method, params) = match saved {
             Some(thread_id) => (
                 "thread/resume",
                 // El contexto sigue en Codex; Gennie solo consume metadatos del hilo.
-                json!({"threadId":thread_id,"cwd":self.cwd,"approvalPolicy":"never","permissions":VOICE_PROFILE,"model":self.model,"developerInstructions":instructions,"excludeTurns":true}),
+                json!({"threadId":thread_id,"cwd":self.cwd,"approvalPolicy":"never","permissions":VOICE_PROFILE,"model":self.model,"modelProvider":provider,"developerInstructions":instructions,"excludeTurns":true}),
             ),
             None => (
                 "thread/start",
-                json!({"cwd":self.cwd,"approvalPolicy":"never","permissions":VOICE_PROFILE,"model":self.model,"developerInstructions":instructions}),
+                json!({"cwd":self.cwd,"approvalPolicy":"never","permissions":VOICE_PROFILE,"model":self.model,"modelProvider":provider,"developerInstructions":instructions}),
             ),
         };
         self.send(json!({"jsonrpc":"2.0","id":3,"method":method,"params":params}))?;
-        self.response(3, HANDSHAKE_TIMEOUT)
+        let result = self.response(3, HANDSHAKE_TIMEOUT)?;
+        self.check_thread_provider(&result, provider)?;
+        Ok(result)
+    }
+
+    fn check_thread_provider(&self, result: &Value, expected: &str) -> Result<()> {
+        let reported = result
+            .pointer("/thread/modelProvider")
+            .and_then(Value::as_str);
+        if reported.is_some_and(|value| value != expected)
+            || (reported.is_none() && expected != "openai")
+        {
+            return Err(
+                "El motor no confirmó el proveedor seleccionado para esta conversación".into(),
+            );
+        }
+        Ok(())
     }
 
     fn persist_new_thread(&mut self, thread_id: &str) -> Result<()> {
@@ -1014,6 +1107,7 @@ impl Session {
             &mut |_| Ok(()),
             Some(feedback),
         )
+        .map(|_| ())
     }
     fn discover_tools(&mut self, tools: &gennie_mcp::Launch) -> Result<()> {
         self.send(
@@ -1030,16 +1124,19 @@ impl Session {
     }
 
     pub fn new_chat_for(&mut self, db: &Database, assistant: &str) -> Result<()> {
+        let provider = crate::providers::codex_id(self.settings.provider()?);
         self.send(
             json!({"jsonrpc":"2.0","id":6,"method":"thread/start","params":{
                 "cwd":self.cwd,
                 "approvalPolicy":"never",
                 "permissions":VOICE_PROFILE,
                 "model":self.model,
+                "modelProvider":provider,
                 "developerInstructions":instructions(&self.settings, &self.tool_names)
             }}),
         )?;
         let thread = self.response(6, HANDSHAKE_TIMEOUT)?;
+        self.check_thread_provider(&thread, provider)?;
         let thread_id = thread
             .pointer("/thread/id")
             .and_then(Value::as_str)
@@ -1191,7 +1288,7 @@ impl Session {
         };
         let prompt = if options.final_only {
             format!(
-                "{prompt}\n\n[Responde a esta nota de voz con un único mensaje al terminar. Reúne el resultado en ese mensaje y aprovecha los datos que ya obtuviste durante el turno.]"
+                "{prompt}\n\n[Responde a esta nota de voz con un único mensaje al terminar. Reúne el resultado en ese mensaje y aprovecha los datos que ya obtuviste durante el turno. Si la transcripción o el recordatorio al que se refiere no están claros, pide una aclaración concreta. Confirma un cambio en la fuente únicamente con evidencia del efecto, tanto en el texto como en el audio.]"
             )
         } else {
             prompt
@@ -1378,6 +1475,7 @@ impl Session {
             on_message,
             None,
         )
+        .map(|_| ())
     }
 
     fn run_turn(
@@ -1393,6 +1491,7 @@ impl Session {
             on_message,
             None,
         )
+        .map(|_| ())
     }
 
     fn run_turn_with_policy(
@@ -1402,7 +1501,7 @@ impl Session {
         policy: (bool, ReplyOptions),
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
         feedback: Option<&mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>>,
-    ) -> Result<()> {
+    ) -> Result<ReportedTokens> {
         let id = request["id"]
             .as_i64()
             .ok_or("Falta identificador de petición")?;
@@ -1442,7 +1541,7 @@ impl Session {
         ): (bool, ReplyOptions),
         on_message: &mut impl FnMut(StreamEvent) -> Result<()>,
         mut feedback: Option<&mut dyn FnMut(builder::FeedbackEvent) -> Result<Option<String>>>,
-    ) -> Result<()> {
+    ) -> Result<ReportedTokens> {
         let mut deadline = timeout.map(|duration| Instant::now() + duration);
         let mut active_tools = std::collections::HashMap::<String, Instant>::new();
         let mut messages = MessageCollector::default();
@@ -1452,7 +1551,18 @@ impl Session {
         if let Some(journal) = &journal {
             self.observe(|| journal.begin_turn("codex", thread_id, turn_id))?;
         }
-        let mut deliver = |message: StreamEvent, item: Option<&str>| -> Result<()> {
+        let confirmed_change = std::cell::Cell::new(false);
+        let mut deliver = |mut message: StreamEvent, item: Option<&str>| -> Result<()> {
+            if final_only
+                && !confirmed_change.get()
+                && let StreamEvent::Completed(text) = &mut message
+                && (crate::spoken::claims_reminder_completion(crate::spoken::visible(text))
+                    || crate::spoken::voice(text)
+                        .as_deref()
+                        .is_some_and(crate::spoken::claims_reminder_completion))
+            {
+                *text = "No pude verificar que el recordatorio quedara completado. ¿Cuál quieres que revise?".into();
+            }
             if let StreamEvent::Completed(text) = &message
                 && let Some(journal) = &journal
             {
@@ -1488,6 +1598,7 @@ impl Session {
             on_message(message)
         };
         let mut steering = false;
+        let mut usage = ReportedTokens::default();
         let result: Result<()> = (|| -> Result<()> {
             loop {
                 if !steering
@@ -1545,6 +1656,16 @@ impl Session {
                     continue;
                 }
                 let method = event.get("method").and_then(Value::as_str);
+                if method == Some("thread/tokenUsage/updated")
+                    && event.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id)
+                    && event.pointer("/params/turnId").and_then(Value::as_str) == Some(turn_id)
+                {
+                    let last = &event["params"]["tokenUsage"]["last"];
+                    usage = ReportedTokens {
+                        input: last["inputTokens"].as_u64(),
+                        output: last["outputTokens"].as_u64(),
+                    };
+                }
                 if idle_timeout
                     && event.pointer("/params/threadId").and_then(Value::as_str) == Some(thread_id)
                     && event.pointer("/params/turnId").and_then(Value::as_str) == Some(turn_id)
@@ -1594,6 +1715,9 @@ impl Session {
                         && let Some(usage) =
                             crate::tool_use::from_notification(&event, thread_id, turn_id)?
                     {
+                        if final_only && usage.confirms_web_change(&event) {
+                            confirmed_change.set(true);
+                        }
                         journal.record_tool("codex", thread_id, turn_id, &usage)?;
                     }
                     if let Some(message) = messages.accept(&event, turn_id)? {
@@ -1676,7 +1800,7 @@ impl Session {
                 "No se pudo guardar el estado final de las herramientas".into(),
             ))?;
         }
-        result.and(finished)
+        result.and(finished).map(|()| usage)
     }
 
     fn send(&mut self, message: Value) -> Result<()> {
@@ -1758,13 +1882,16 @@ fn response_result(value: &Value) -> Result<Value> {
             .get("code")
             .and_then(Value::as_i64)
             .unwrap_or_default();
-        // Clasificar solo el fallo conocido; no mostrar ni persistir detalles libres del proveedor.
+        let message = error["message"].as_str().unwrap_or_default();
         if code == -32600
-            && error
-                .get("message")
-                .and_then(Value::as_str)
-                .is_some_and(|message| message.starts_with("no rollout found for thread id "))
+            && message.starts_with(
+                "failed to load configuration: Cannot change this thread's model provider from ",
+            )
         {
+            return Err(Box::new(ThreadProviderChanged));
+        }
+        // Clasificar solo el fallo conocido; no mostrar ni persistir detalles libres del proveedor.
+        if code == -32600 && message.starts_with("no rollout found for thread id ") {
             return Err("Codex no encuentra el historial de esta conversación y no puede reanudarla. Pulsa «Nuevo chat» para continuar. El historial local de Gennie se conserva.".into());
         }
         return Err(format!("El proveedor rechazó la operación (código {code})").into());
@@ -1847,6 +1974,11 @@ fn session_capabilities(settings: &Settings, tool_names: &[String]) -> Value {
     })
 }
 const TELEGRAM_ATTACHMENT_INSTRUCTIONS: &str = "Cuando el usuario te pida pasarle, mostrarle o mandarle una captura o un archivo en este chat de Telegram, entrega el archivo real. Para una captura web usa browser_screenshot. Para una captura del escritorio usa screen_capture si está disponible. Pasa el artifact.path real a chat_attach_file; deja que detecte el formato según el archivo. Si ya tienes el archivo solicitado, adjúntalo con su ruta real. Una ruta local o un enlace Markdown no entrega el archivo. Consulta chat_attachment_delivery por el id del adjunto; solo confirma la entrega tras recibir sent y message_id. Si sigue pendiente, falló o es incierta, di cuál es el estado. Envía únicamente los adjuntos expresamente solicitados.";
+const ASSIGNMENT_REPLY_INSTRUCTIONS: &str = "Cuando el usuario conteste una pregunta proactiva de Encargos, vincula la respuesta al recordatorio exacto del mismo chat o de su cita explícita. Si necesitas comprobar un aviso de la sesión actual, usa assignments_execution_get con su run_id. Si el aviso citado viene de otro hilo, usa su texto para identificar la tarea y comprueba la lista en la fuente autorizada. Ante una respuesta sin antecedente claro o varios candidatos, haz una pregunta concreta para identificar la tarea.
+«Sí, ya lo hice» confirma lo que el usuario hizo. Para cerrar también el recordatorio en la fuente, consulta el alcance vigente. Si hay una acción aprobada para ese elemento y condición, usa la función acordada con sus argumentos y revisión. Si falta ese permiso y tienes una vía de escritura, ofrece el cambio puntual con una pregunta concreta como «¿Te lo marco como hecho en Recordatorios?». Si falta una vía de escritura, explica qué falta.
+Si el usuario pide «márcalo como hecho» o acepta una oferta inequívoca de marcar ese elemento, realiza el cambio puntual por una herramienta autorizada, sin pedir otra confirmación ni convertirlo en un permiso permanente. Usa la función comprobada del plugin o la interfaz oficial de la misma fuente cuando esté disponible. Una revisión programada omitida se refiere solo a esa revisión. Continúa con la orden manual y comunica su propio resultado. Verifica el estado de completado en la fuente o en un recibo que acredite el efecto antes de decir que lo marcaste. Un clic exitoso por sí solo no acredita el estado. Si queda incierto o falla, informa del resultado con claridad y respeta el bloqueo del intento.
+Conversa con naturalidad cuando el usuario dé pie. Si dice que ya hizo el almuerzo y el estado del recordatorio está resuelto, puedes decir «¡Qué bien! ¿Qué hiciste de almuerzo?». Si queda por decidir el cierre, haz primero esa pregunta. Confirma que anotaste o cambiaste algo únicamente si realmente se guardó.";
+
 const ORCA_SKILLS_CONFIG: &str = concat!(
     "skills.config=[",
     r#"{name="computer-use",enabled=false},"#,
@@ -1868,6 +2000,17 @@ fn instructions(settings: &Settings, tool_names: &[String]) -> String {
     text.push_str("\n\nCapacidades de esta sesión, derivadas de las herramientas registradas y los permisos vigentes; no son una autorización general para actuar:\n");
     text.push_str(&session_capabilities(settings, tool_names).to_string());
     text.push_str("\nPara una captura del escritorio pedida por el usuario, usa screen_capture si aparece como disponible en las capacidades actuales. Si falta o falla, informa de la causa conocida. No uses comandos ni herramientas de conversaciones anteriores como sustituto. Si es una captura de una página de Gennie Web, usa browser_screenshot.");
+    if tool_names
+        .iter()
+        .any(|name| name == "assignments_execution_get")
+    {
+        text.push_str("\n\n");
+        text.push_str(ASSIGNMENT_REPLY_INSTRUCTIONS);
+    }
+    if tool_names.iter().any(|name| name == "assignments_create") {
+        text.push_str("\nPara avisos disparados por condiciones locales o novedades semánticas, traduce el compromiso aceptado a monitoring v1 según el esquema de assignments_create. Vencimientos o cambios son condiciones locales; para mensajes importantes registra los criterios del usuario y solo los campos que haya permitido compartir con el Guía. Conserva el alcance y los argumentos de la fuente, la cadencia de preparación, las opciones y el destino acordados. Vincula el método verificado del plan base antes de abrir con assignments_review_start una revisión solicitada de posibles ampliaciones; guarda estas con assignments_propose y deja su resolución al usuario. Si el usuario pidió activar el plan base y proponer una ampliación, completa primero la programación acordada y luego prepara el borrador. Una ampliación pendiente no impide programar lo ya aceptado. Ante una orden de activar, usa el recibo de assignments_execution_activate para confirmar el estado y la próxima revisión, o indica qué falta según el error. Si el recibo indica processing=observing, se programaron las lecturas y el registro de novedades. Los avisos locales usan notify_template con el destino acordado. Usa template_style=question solo si el usuario acordó una pregunta simple. El proveedor y el modelo se eligen en el perfil Guía de Empleados. En el plan guarda share_with_guide solo con los campos autorizados y conserva guide_provider si ya figura como permiso anterior. Deja share_with_guide vacío si no autoriza la valoración. Guarda escalate solo cuando el usuario autorice que el bot reciba los campos permitidos de la novedad y el contexto del chat de origen.");
+        text.push_str("\nAl crear un seguimiento conversacional que pueda retomar asuntos pendientes, guarda en follow_up.recontact_interval_minutes el plazo que elijas para ese encargo. Usa un entero positivo en minutos, según la urgencia, los vencimientos y el ritmo que le resulte útil al usuario. Respeta un plazo pedido expresamente. El plazo cuenta desde el último aviso sobre ese asunto y la cadencia preparation.interval_minutes indica cuándo leer la fuente. Conserva el plazo al editar otros aspectos. Si el usuario solo pidió avisos por una condición concreta, prepara monitoring según lo acordado.");
+    }
     if settings.local_actions && tool_names.iter().any(|name| name == "assignments_prepare") {
         text.push_str("\n\n");
         text.push_str(include_str!("continuous-web-instructions.md"));
@@ -2080,6 +2223,48 @@ mod tests {
         assert!(!text.contains("Personalización de esta instancia"));
         assert!(text.contains("Conciso"));
         assert!(text.contains("Usa ejemplos"));
+    }
+
+    #[test]
+    fn assignment_creation_prompt_asks_for_a_task_specific_recontact_interval() {
+        let settings = Settings {
+            instructions: "Usa mi forma de conversar".into(),
+            ..Default::default()
+        };
+        let tools = vec!["assignments_create".into()];
+        let text = super::instructions(&settings, &tools);
+        assert!(text.contains(&settings.instructions));
+        assert!(text.contains(
+            "guarda en follow_up.recontact_interval_minutes el plazo que elijas para ese encargo"
+        ));
+        assert!(text.contains("Respeta un plazo pedido expresamente"));
+        assert!(text.contains("preparation.interval_minutes indica cuándo leer la fuente"));
+    }
+
+    #[test]
+    fn assignment_reply_guardrails_reach_customized_chat_and_telegram() {
+        let settings = Settings {
+            instructions: "Usa mi forma de conversar".into(),
+            ..Default::default()
+        };
+        let tools = vec![
+            "assignments_execution_get".into(),
+            "chat_attach_file".into(),
+        ];
+        for text in [
+            super::instructions(&settings, &tools),
+            super::telegram_instructions(&settings, &tools),
+        ] {
+            assert!(text.contains(&settings.instructions));
+            assert!(text.contains("vincula la respuesta al recordatorio exacto del mismo chat"));
+            assert!(text.contains("Si falta ese permiso"));
+            assert!(text.contains("acepta una oferta inequívoca"));
+            assert!(text.contains("Verifica el estado de completado"));
+            assert!(text.contains("¿Qué hiciste de almuerzo?"));
+        }
+        assert!(
+            !super::instructions(&settings, &[]).contains(super::ASSIGNMENT_REPLY_INSTRUCTIONS)
+        );
     }
 
     #[test]

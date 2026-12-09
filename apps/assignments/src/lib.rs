@@ -2,6 +2,7 @@
 pub mod execution;
 mod follow_up;
 mod method;
+pub mod monitoring;
 pub mod proposals;
 pub mod schedule;
 pub use method::{Authorization, Method, Route, resolve as resolve_method};
@@ -109,6 +110,8 @@ pub struct Document {
     pub method: Option<Method>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub authorization: Option<Authorization>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitoring: Option<monitoring::Monitoring>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Record {
@@ -171,6 +174,34 @@ impl AppModule for AssignmentsModule {
             Migration {
                 version: 10,
                 sql: include_str!("../migrations/0010_chat_review_requests.sql"),
+            },
+            Migration {
+                version: 11,
+                sql: include_str!("../migrations/0011_monitoring.sql"),
+            },
+            Migration {
+                version: 12,
+                sql: include_str!("../migrations/0012_monitoring_deadlines.sql"),
+            },
+            Migration {
+                version: 13,
+                sql: include_str!("../migrations/0013_monitoring_local_facts.sql"),
+            },
+            Migration {
+                version: 14,
+                sql: include_str!("../migrations/0014_monitoring_notices.sql"),
+            },
+            Migration {
+                version: 15,
+                sql: include_str!("../migrations/0015_monitoring_decision_activity.sql"),
+            },
+            Migration {
+                version: 16,
+                sql: include_str!("../migrations/0016_monitoring_inference.sql"),
+            },
+            Migration {
+                version: 17,
+                sql: include_str!("../migrations/0017_monitoring_actions.sql"),
             },
         ]
     }
@@ -249,6 +280,9 @@ impl Store {
     ) -> Result<Record> {
         text(request_key, 120, "Identificador de petición")?;
         self.validate(&mut document)?;
+        if origin.is_some() {
+            monitoring::actions::require_user_approval(&document, None)?;
+        }
         let encoded = serde_json::to_string(&document)?;
         let record = self.db.with_connection(|c| {
             let tx = c.transaction()?;
@@ -286,8 +320,16 @@ impl Store {
         let record = self.db.with_connection(|c| {
             let tx = c.transaction()?;
             if let Some(origin)=origin {proposals::guard_mutation(&tx,origin)?;}
+            let previous = read(&tx, id)?;
+            if origin.is_some() {
+                monitoring::actions::require_user_approval(&document,Some(&previous.document))?;
+                if let Some(plan)=&document.monitoring { plan.validate_provider_change(previous.document.monitoring.as_ref())?; }
+            }
             let changed = tx.execute("UPDATE assignments SET document=?1,revision=revision+1,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?2 AND revision=?3",params![serde_json::to_string(&document)?,id,revision])?;
             if changed != 1 { return Err("El encargo cambió o no existe. Vuelve a consultarlo antes de guardar".into()); }
+            if previous.document.monitoring.is_some() {
+                monitoring::work::cancel_pending(&tx, &previous.instance_id, true)?;
+            }
             let record = read(&tx, id)?;
             tx.commit()?;
             Ok(record)
@@ -298,6 +340,7 @@ impl Store {
     pub fn delete(&self, id: i64, revision: u32) -> Result<()> {
         self.db.with_connection(|c| {
             let tx = c.transaction()?;
+            let previous = read(&tx, id)?;
             let changed = tx.execute(
                 "DELETE FROM assignments WHERE id=?1 AND revision=?2",
                 params![id, revision],
@@ -307,6 +350,9 @@ impl Store {
                     "El encargo cambió o no existe. Vuelve a consultarlo antes de eliminarlo"
                         .into(),
                 );
+            }
+            if previous.document.monitoring.is_some() {
+                monitoring::work::cancel_pending(&tx, &previous.instance_id, true)?;
             }
             tx.commit()?;
             Ok(())
@@ -440,6 +486,9 @@ impl Store {
         }
         if let Some(policy) = &d.follow_up {
             policy.validate(d.preparation.interval_minutes)?;
+        }
+        if let Some(plan) = &d.monitoring {
+            plan.validate(d)?;
         }
         if d.preparation.steps.len() > 30 || d.applications.len() > 20 {
             return Err("Demasiados pasos o aplicaciones".into());

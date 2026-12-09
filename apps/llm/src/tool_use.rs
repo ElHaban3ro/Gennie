@@ -43,6 +43,32 @@ pub struct ToolUse {
     pub detail: Option<String>,
 }
 
+impl ToolUse {
+    pub(crate) fn confirms_web_change(&self, event: &Value) -> bool {
+        if self.outcome != ToolOutcome::Completed
+            || self.server != "gennie"
+            || self.tool != "browser_plugin_run"
+            || self.operation.as_deref() != Some("run")
+        {
+            return false;
+        }
+        let result = &event["params"]["item"]["result"]["structuredContent"];
+        self.plugin_id
+            .as_deref()
+            .is_some_and(|id| result["plugin_id"].as_str() == Some(id))
+            && self
+                .function_name
+                .as_deref()
+                .is_some_and(|name| result["function_name"].as_str() == Some(name))
+            && result["status"] == "ok"
+            && result["executed"] == true
+            && result["review_required"] == false
+            && result["attempt"]["state"] == "completed"
+            && result["attempt"]["observation_only"] == false
+            && result["data"]["confirmed"] == true
+    }
+}
+
 fn text(value: Option<&Value>, max: usize) -> Option<String> {
     value
         .and_then(Value::as_str)

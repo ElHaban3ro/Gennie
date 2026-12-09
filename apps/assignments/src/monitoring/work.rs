@@ -1,0 +1,432 @@
+//! Cola durable de valoración y entrega. El proveedor se inyecta fuera del sondeo.
+use crate::{
+    Store,
+    execution::{Policy, notices::Delivery, store, templates},
+    monitoring::{Outcome, actions::Action},
+};
+use gennie_core::Result;
+use gennie_db::{SqliteConnection, params};
+use serde_json::{Value, json};
+use std::sync::atomic::AtomicBool;
+
+const MAX_PENDING: i64 = 512;
+const MAX_CONTEXT: usize = 8192;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Evaluation,
+    Delivery,
+}
+
+pub struct Job {
+    pub id: i64,
+    pub event_id: i64,
+    pub stage: Stage,
+    pub condition_index: usize,
+    pub policy: Policy,
+    pub policy_id: String,
+    pub policy_revision: u32,
+    pub run_id: i64,
+    pub scheduled_at: String,
+    pub context: Option<Value>,
+    pub action_id: Option<String>,
+}
+
+impl Job {
+    pub fn destination(&self) -> Option<&Delivery> {
+        self.policy.delivery.as_ref()
+    }
+
+    pub fn allows(&self, outcome: Outcome) -> bool {
+        self.policy
+            .assignment
+            .document
+            .monitoring
+            .as_ref()
+            .is_some_and(|plan| {
+                plan.options.contains(&outcome)
+                    && (outcome == Outcome::Record || self.destination().is_some())
+            })
+    }
+
+    pub fn action(&self, id: &str) -> Option<&Action> {
+        self.destination()?;
+        let document = &self.policy.assignment.document;
+        let plan = document.monitoring.as_ref()?;
+        if !plan.guide_authorized() {
+            return None;
+        }
+        let action = plan.approved_actions.iter().find(|entry| entry.id == id)?;
+        action.validate(document.authorization.as_ref()?).ok()?;
+        Some(action)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Completion {
+    Record,
+    NotifyTemplate,
+    Escalate,
+    NoChoice,
+    GuideUnavailable,
+    BudgetExhausted,
+    PermissionWithdrawn,
+    EscalationQueued,
+    ActionSelected(String),
+    ActionReview,
+    ActionFinished(ActionResult),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionResult {
+    pub status: ActionStatus,
+    pub web_attempt: Option<i64>,
+    pub mcp_attempt: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionStatus {
+    Succeeded,
+    Rejected,
+    Unconfirmed,
+}
+
+pub struct Processing {
+    pub result: Result<Completion>,
+    /// Recibo del adaptador con proveedor, modelo, estado y uso. No contiene la observación.
+    pub decision_activity: Option<Value>,
+}
+
+/// Implementaciones acotadas deben respetar la señal de cierre. Un error tras reservar
+/// conserva la incertidumbre y nunca se reenvía automáticamente.
+pub trait Processor: Send + Sync {
+    fn process(&self, job: &Job, stopping: &AtomicBool) -> Processing;
+}
+
+fn capacity(c: &SqliteConnection) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT count(*) FROM assignment_monitoring_work WHERE state IN ('pending','running')",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? < MAX_PENDING)
+}
+
+pub(super) fn enqueue_evaluation(
+    c: &SqliteConnection,
+    event: i64,
+    context: Option<Value>,
+    consent: bool,
+) -> Result<()> {
+    let context = context
+        .map(|context| serde_json::to_string(&context))
+        .transpose()?;
+    let omission = if !consent {
+        Some("without_guide")
+    } else if context
+        .as_ref()
+        .is_none_or(|encoded| encoded.len() > MAX_CONTEXT)
+    {
+        Some("context_unavailable")
+    } else if !capacity(c)? {
+        Some("queue_full")
+    } else {
+        c.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,context) VALUES(?1,'evaluation','pending',?2)", params![event, context])?;
+        None
+    };
+    if let Some(omission) = omission {
+        c.execute(
+            "UPDATE assignment_monitoring_events SET evaluation=?2 WHERE id=?1",
+            params![event, omission],
+        )?;
+    }
+    Ok(())
+}
+
+pub(crate) fn activity(db: &SqliteConnection, run: i64) -> Result<Vec<Value>> {
+    let mut query = db.prepare("SELECT e.id,e.kind,e.condition_index,coalesce(v.state,e.evaluation),v.receipt,
+        coalesce(n.state,d.state),coalesce(n.event_key,d.receipt),v.decision_activity,
+        d.action_id,coalesce(d.action_receipt,v.action_receipt)
+        FROM assignment_monitoring_events e
+        LEFT JOIN assignment_monitoring_work v ON v.event_id=e.id AND v.stage='evaluation'
+        LEFT JOIN assignment_monitoring_work d ON d.event_id=e.id AND d.stage='delivery'
+        LEFT JOIN assignment_monitoring_notices n ON n.event_key='assignment-local:semantic:' || e.id
+        WHERE e.run_id=?1 ORDER BY CASE WHEN e.evaluation='queue_full' THEN 0 WHEN e.kind='semantic' THEN 1 ELSE 2 END,e.id LIMIT 50")?;
+    let rows = query.query_map([run], |r| Ok((r.get::<_,Option<String>>(7)?, r.get::<_,Option<String>>(9)?, json!({"id":r.get::<_,i64>(0)?,"kind":r.get::<_,String>(1)?,
+        "condition":r.get::<_,i64>(2)?,"evaluation":r.get::<_,Option<String>>(3)?,"evaluation_receipt":r.get::<_,Option<String>>(4)?,
+        "delivery":r.get::<_,Option<String>>(5)?,"delivery_receipt":r.get::<_,Option<String>>(6)?,"action_id":r.get::<_,Option<String>>(8)?}))))?;
+    rows.map(|row| {
+        let (report, receipt, mut event) = row?;
+        if let Some(report) = report {
+            event["decision_activity"] = serde_json::from_str(&report)?;
+        }
+        if let Some(receipt) = receipt {
+            event["action_receipt"] = serde_json::from_str(&receipt)?;
+        }
+        Ok(event)
+    })
+    .collect()
+}
+
+pub(crate) fn cancel_pending(
+    db: &SqliteConnection,
+    instance: &str,
+    reset_progress: bool,
+) -> Result<()> {
+    db.execute("UPDATE assignment_monitoring_work SET state='cancelled',context=NULL,receipt='policy_changed'
+        WHERE state='pending' AND event_id IN (SELECT id FROM assignment_monitoring_events WHERE instance_id=?1)", [instance])?;
+    db.execute("UPDATE assignment_monitoring_work SET context=NULL
+        WHERE state='running' AND event_id IN (SELECT id FROM assignment_monitoring_events WHERE instance_id=?1)", [instance])?;
+    if reset_progress {
+        db.execute("DELETE FROM assignment_monitoring_progress WHERE policy_id IN (SELECT id FROM assignment_execution_policies WHERE instance_id=?1)", [instance])?;
+    }
+    Ok(())
+}
+
+fn configuration(c: &SqliteConnection, event: i64) -> Result<Option<(Policy, usize)>> {
+    let (id, revision, index, valid): (String, u32, u32, bool) = c.query_row(
+        "SELECT r.policy_id,r.policy_revision,e.condition_index,
+         p.revision=r.policy_revision AND p.state IN ('active','completed')
+         FROM assignment_monitoring_events e JOIN assignment_execution_runs r ON r.id=e.run_id
+         JOIN assignment_execution_policies p ON p.id=r.policy_id WHERE e.id=?1",
+        [event],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    if !valid {
+        return Ok(None);
+    }
+    let policy = store::version(c, &id, revision)?;
+    Ok(store::current(c, &policy)?.then_some((policy, index as usize)))
+}
+
+/// Se comprueba con la conexión del receptor antes de consultar al bot y al guardar su mensaje.
+pub fn escalation_permitted(
+    db: &SqliteConnection,
+    event: i64,
+    run: i64,
+    revision: u32,
+    destination: &Delivery,
+) -> Result<bool> {
+    let queued: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assignment_monitoring_events e
+        JOIN assignment_execution_runs r ON r.id=e.run_id
+        JOIN assignment_monitoring_work v ON v.event_id=e.id AND v.stage='evaluation'
+        JOIN assignment_monitoring_work d ON d.event_id=e.id AND d.stage='delivery'
+        WHERE e.id=?1 AND e.kind='semantic' AND r.id=?2 AND r.policy_revision=?3
+          AND v.state='done' AND v.receipt='escalate'
+          AND ((d.state IN ('pending','running') AND d.receipt='escalation_pending') OR
+               (d.state='done' AND d.receipt='escalation_queued')))",
+        params![event, run, revision],
+        |r| r.get(0),
+    )?;
+    if !queued {
+        return Ok(false);
+    }
+    Ok(configuration(db, event)?.is_some_and(|(policy, _)| {
+        policy.delivery.as_ref() == Some(destination)
+            && policy
+                .assignment
+                .document
+                .monitoring
+                .as_ref()
+                .is_some_and(|plan| {
+                    plan.guide_authorized() && plan.options.contains(&Outcome::Escalate)
+                })
+    }))
+}
+
+/// Se usa después de validar el destino, en la misma transacción que la reserva del bot.
+pub fn reserve_llm(db: &SqliteConnection, event: i64) -> Result<bool> {
+    let Some((policy, _)) = configuration(db, event)? else {
+        return Ok(false);
+    };
+    let Some(plan) = policy.assignment.document.monitoring else {
+        return Ok(false);
+    };
+    super::inference::reserve(
+        db,
+        event,
+        super::inference::Kind::Llm,
+        plan.inference_budget,
+    )
+}
+
+pub fn evaluation_permitted(db: &SqliteConnection, job: &Job) -> Result<bool> {
+    let reserved = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assignment_monitoring_work
+        WHERE id=?1 AND event_id=?2 AND stage='evaluation' AND state='running')",
+        params![job.id, job.event_id],
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(reserved
+        && configuration(db, job.event_id)?.is_some_and(|(policy, _)| {
+            policy
+                .assignment
+                .document
+                .monitoring
+                .as_ref()
+                .is_some_and(|plan| plan.guide_authorized())
+        }))
+}
+
+/// La reserva y el inicio visible de la consulta comparten la transacción del llamante.
+pub fn reserve_guide(
+    db: &SqliteConnection,
+    job: &Job,
+    budget: Option<super::inference::Budget>,
+    provider: &str,
+    model: &str,
+) -> Result<bool> {
+    use super::inference::{self, Kind};
+    if !inference::reserve(db, job.event_id, Kind::Guide, budget)? {
+        return Ok(false);
+    }
+    let report = json!({"provider":provider,"model":model,"status":"consulting","usage":{}});
+    if db.execute(
+        "UPDATE assignment_monitoring_work SET decision_activity=?2
+         WHERE id=?1 AND event_id=?3 AND stage='evaluation' AND state='running'",
+        params![job.id, report.to_string(), job.event_id],
+    )? != 1
+    {
+        return Err("La valoración ya no está en curso".into());
+    }
+    Ok(true)
+}
+
+pub fn action_permitted(db: &SqliteConnection, job: &Job, action: &Action) -> Result<bool> {
+    if job.stage != Stage::Delivery
+        || job.action_id.as_deref() != Some(&action.id)
+        || job.action(&action.id) != Some(action)
+    {
+        return Ok(false);
+    }
+    let reserved = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM assignment_monitoring_work
+         WHERE id=?1 AND event_id=?2 AND stage='delivery' AND state='running' AND action_id=?3)",
+        params![job.id, job.event_id, action.id],
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(reserved
+        && configuration(db, job.event_id)?.is_some_and(|(policy, index)| {
+            policy.assignment == job.policy.assignment
+                && policy.delivery == job.policy.delivery
+                && index == job.condition_index
+        }))
+}
+
+impl Store {
+    pub(crate) fn release_monitoring_work(&self, id: i64) -> Result<()> {
+        self.db.with_connection(|db| {
+            db.execute("UPDATE assignment_monitoring_work SET state='pending' WHERE id=?1 AND state='running'", [id])?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn recover_monitoring_work(&self) -> Result<()> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            // Reenviar al buzón local es idempotente. Una valoración remota reservada no se repite.
+            tx.execute("UPDATE assignment_monitoring_work SET state='pending' WHERE stage='delivery' AND state='running' AND receipt='escalation_pending'", [])?;
+            tx.execute("UPDATE assignment_monitoring_work SET state='uncertain',context=NULL,receipt='interrupted_after_reservation',
+                decision_activity=json_set(decision_activity,'$.status','unconfirmed') WHERE state='running'", [])?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn claim_monitoring_work(&self) -> Result<Option<Job>> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let mut job = None;
+            loop {
+                let pending = tx.prepare("SELECT w.id,w.event_id,w.stage,w.context,r.policy_id,r.policy_revision,r.id,r.scheduled_at,w.action_id
+                    FROM assignment_monitoring_work w JOIN assignment_monitoring_events e ON e.id=w.event_id
+                    JOIN assignment_execution_runs r ON r.id=e.run_id WHERE w.state='pending' ORDER BY w.id LIMIT 1")?
+                    .query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?)))?
+                    .next().transpose()?;
+                let Some((id,event_id,stage,context,policy_id,policy_revision,run_id,scheduled_at,action_id)) = pending else { break; };
+                let Some((policy, condition_index)) = configuration(&tx,event_id)? else {
+                    tx.execute("UPDATE assignment_monitoring_work SET state='cancelled',context=NULL,receipt='policy_changed' WHERE id=?1",[id])?;
+                    continue;
+                };
+                tx.execute("UPDATE assignment_monitoring_work SET state='running' WHERE id=?1",[id])?;
+                job = Some(Job { id, event_id, condition_index, policy, policy_id, policy_revision, run_id, scheduled_at, action_id,
+                    stage: if stage == "evaluation" {Stage::Evaluation} else {Stage::Delivery},
+                    context: context.map(|value| serde_json::from_str(&value)).transpose()?,
+                });
+                break;
+            }
+            tx.commit()?;
+            Ok(job)
+        })
+    }
+
+    pub(crate) fn finish_monitoring_work(
+        &self,
+        job: &Job,
+        processing: Option<Processing>,
+    ) -> Result<()> {
+        let report = processing
+            .as_ref()
+            .and_then(|processing| processing.decision_activity.as_ref())
+            .map(serde_json::to_string)
+            .transpose()?;
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let mut action_receipt = None;
+            let (state, receipt) = match processing.map(|processing| processing.result) {
+                None => ("cancelled","destination_unavailable"),
+                Some(Ok(Completion::PermissionWithdrawn)) => ("cancelled","authorization_changed"),
+                Some(Err(_)) => ("uncertain","result_unconfirmed"),
+                Some(Ok(Completion::ActionFinished(result))) if job.stage == Stage::Delivery && job.action_id.is_some() => {
+                    action_receipt=Some(json!({"web_attempt_id":result.web_attempt,"mcp_attempt_id":result.mcp_attempt}).to_string());
+                    match result.status {
+                        ActionStatus::Succeeded => ("done","action_succeeded"),
+                        ActionStatus::Rejected => ("done","action_rejected"),
+                        ActionStatus::Unconfirmed => ("uncertain","action_unconfirmed"),
+                    }
+                }
+                Some(Ok(_)) if configuration(&tx,job.event_id)?.is_none() => ("cancelled","policy_changed"),
+                Some(Ok(Completion::Record)) if job.stage == Stage::Evaluation => ("done","record"),
+                Some(Ok(Completion::NoChoice)) if job.stage == Stage::Evaluation => ("done","no_choice"),
+                Some(Ok(Completion::GuideUnavailable)) if job.stage == Stage::Evaluation => ("done","guide_unavailable"),
+                Some(Ok(Completion::BudgetExhausted)) if job.stage == Stage::Evaluation => ("done","budget_exhausted"),
+                Some(Ok(Completion::NotifyTemplate)) if job.stage == Stage::Evaluation
+                    && job.allows(Outcome::NotifyTemplate) => {
+                    templates::queue_semantic(&tx,job.run_id,job.event_id)?;
+                    ("done","notify_template")
+                }
+                Some(Ok(Completion::Escalate)) if job.stage == Stage::Evaluation && job.allows(Outcome::Escalate)
+                    && job.context.is_some() => {
+                    tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,context,receipt)
+                        SELECT event_id,'delivery','pending',context,'escalation_pending' FROM assignment_monitoring_work WHERE id=?1", [job.id])?;
+                    ("done","escalate")
+                }
+                Some(Ok(Completion::EscalationQueued)) if job.stage == Stage::Delivery => ("done","escalation_queued"),
+                Some(Ok(Completion::ActionSelected(id))) if job.stage == Stage::Evaluation && job.action(&id).is_some() => {
+                    tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,receipt,action_id)
+                        VALUES(?1,'delivery','pending','action_pending',?2)", params![job.event_id,id])?;
+                    ("done","action_selected")
+                }
+                Some(Ok(Completion::ActionReview)) if job.stage == Stage::Evaluation && job.allows(Outcome::ProposeAction) => {
+                    let destination = job.destination().ok_or("Falta el chat de la propuesta")?;
+                    let id = crate::proposals::queue_action_review(&tx, job.event_id, &job.policy.assignment, destination)?;
+                    action_receipt=Some(json!({"proposal_id":id}).to_string());
+                    ("done","action_scope_proposed")
+                }
+                Some(Ok(_)) => ("done","unsupported_choice"),
+            };
+            if tx.execute("UPDATE assignment_monitoring_work SET state=?2,receipt=?3,context=NULL,
+                decision_activity=coalesce(?4,json_set(decision_activity,'$.status',CASE WHEN ?2='uncertain' THEN 'unconfirmed' ELSE 'cancelled' END)),
+                action_receipt=?5 WHERE id=?1 AND state='running'",
+                params![job.id,state,receipt,report,action_receipt])? != 1
+            {
+                return Err("El trabajo de seguimiento ya se resolvió".into());
+            }
+            tx.commit()?;
+            Ok(())
+        })?;
+        self.revision
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+}

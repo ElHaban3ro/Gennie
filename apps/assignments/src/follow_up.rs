@@ -13,6 +13,9 @@ pub struct FollowUpPolicy {
     pub signals: Vec<String>,
     /// Cómo ponderar contexto, cambios e historial para elegir una intervención.
     pub decision_guidance: String,
+    /// Plazo acordado antes de volver a preguntar por el mismo asunto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recontact_interval_minutes: Option<u32>,
     /// Alcance delegado expresamente; nunca reemplaza los permisos del ejecutor.
     pub action_scope: Option<String>,
 }
@@ -21,6 +24,11 @@ impl FollowUpPolicy {
     pub(crate) fn validate(&self, interval_minutes: Option<u32>) -> Result<()> {
         if interval_minutes.is_none() {
             return Err("El seguimiento necesita una cadencia de revisión interna".into());
+        }
+        if self.recontact_interval_minutes == Some(0) {
+            return Err(
+                "El intervalo para volver a preguntar debe ser de al menos un minuto".into(),
+            );
         }
         text(&self.scope, 2000, "Qué observar")?;
         text(&self.decision_guidance, 4000, "Criterio de intervención")?;
