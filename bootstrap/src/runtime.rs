@@ -805,15 +805,21 @@ impl Backend {
                     } else {
                         gennie_llm::ChannelReply::Text
                     };
-                    telegram_llm.reply_in_channel_with_voice_for(
-                        (
-                            &request.channel_key,
-                            request
-                                .profile_id
-                                .as_deref()
-                                .unwrap_or(assistants::DEFAULT_ASSISTANT_ID),
-                        ),
-                        &request.text,
+                    let assistant = request
+                        .profile_id
+                        .as_deref()
+                        .unwrap_or(assistants::DEFAULT_ASSISTANT_ID);
+                    let reply_to = match request.reply_to {
+                        Some(source) => gennie_presence::channels::reply_source(
+                            &telegram_db,
+                            assistant,
+                            source,
+                        )?,
+                        None => None,
+                    };
+                    telegram_llm.reply_to_in_channel_with_voice_for(
+                        (&request.channel_key, assistant),
+                        (&request.text, reply_to),
                         &request.images,
                         request.attachment_context.as_deref(),
                         (&settings, reply),

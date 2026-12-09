@@ -87,8 +87,10 @@ impl Store {
                 let text = text.filter(|text| (audio.is_some() || media.is_some() || !text.trim().is_empty()) && text.len() <= 16_384);
                 let text = text.filter(|_| approved);
                 let state = if text.is_some() { "queued" } else { "ignored" };
-                tx.execute("INSERT OR IGNORE INTO telegram_updates (bot_id,update_id,user_id,chat_id,topic_id,message_id,input,state) VALUES (?,?,?,?,?,?,?,?)",
-                    params![bot,id,user.id,message.chat.id,message.message_thread_id.unwrap_or(0),message.message_id,text,state])?;
+                let reply_to = text.and_then(|_| message.extra.get("reply_to_message"))
+                    .and_then(|parent| parent["message_id"].as_i64()).filter(|id| *id > 0);
+                tx.execute("INSERT OR IGNORE INTO telegram_updates (bot_id,update_id,user_id,chat_id,topic_id,message_id,input,state,reply_to_message_id) VALUES (?,?,?,?,?,?,?,?,?)",
+                    params![bot,id,user.id,message.chat.id,message.message_thread_id.unwrap_or(0),message.message_id,text,state,reply_to])?;
                 if let Some(media)=media {
                     tx.execute("UPDATE telegram_updates SET media_input=?1 WHERE bot_id=?2 AND update_id=?3",params![media,bot,id])?;
                     if let Some(group)=message.extra.get("media_group_id").and_then(|v|v.as_str()) {

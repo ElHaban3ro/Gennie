@@ -8,6 +8,59 @@ const ALICE: i64 = 90000000001;
 const BOB: i64 = 90000000002;
 
 #[test]
+fn reply_to_a_reminder_retains_the_exact_message() {
+    let db = Database::memory().unwrap();
+    let store = setup(db.clone());
+    store
+        .ingest(BOT, &[update(1, ALICE, None, "/start")])
+        .unwrap();
+    store.access(BOT, ALICE, Access::Approved).unwrap();
+    db.with_connection(|c| {
+        c.execute("INSERT INTO telegram_updates(bot_id,update_id,user_id,chat_id,topic_id,output_message_id,source_message_id,state)
+                VALUES(?1,-1,?2,?2,9,1000,62,'sent'),(?1,-2,?2,?2,9,1001,63,'uncertain')",
+            gennie_db::params![BOT, ALICE])?;
+        Ok(())
+    }).unwrap();
+    store
+        .ingest(BOT, &[update(2, ALICE, Some(9), "/new")])
+        .unwrap();
+    let reset = store.claim(BOT, false).unwrap().unwrap();
+    store
+        .ready(reset.id, "Nueva conversación", false, true)
+        .unwrap();
+    let sent = store.claim(BOT, true).unwrap().unwrap();
+    store.sent(sent.id, 1020).unwrap();
+    for (id, topic, parent, expected) in [
+        (3, 9, 1000, Some(62)),
+        (4, 10, 1000, None),
+        (5, 9, 1001, None),
+    ] {
+        let reply = serde_json::from_value(json!({
+            "update_id": id,
+            "message": {
+                "message_id": 1100 + id, "message_thread_id": topic,
+                "chat": {"id": ALICE, "type": "private"},
+                "from": {"id": ALICE, "is_bot": false, "first_name": "Alice"},
+                "text": "Sí, ya lo hice",
+                "reply_to_message": {"message_id": parent}
+            }
+        }))
+        .unwrap();
+        store.ingest(BOT, &[reply]).unwrap();
+        let job = store.claim(BOT, false).unwrap().unwrap();
+        let request = store.channel_request(BOT, &job).unwrap();
+        assert_eq!(request.text, "Sí, ya lo hice");
+        assert_eq!(request.reply_to, expected);
+        if expected.is_some() {
+            assert!(request.channel_key.ends_with(&format!(":9:{}", reset.id)));
+        }
+        store.ready(job.id, "Recibido", false, false).unwrap();
+        let sent = store.claim(BOT, true).unwrap().unwrap();
+        store.sent(sent.id, 1200 + id).unwrap();
+    }
+}
+
+#[test]
 fn concise_upgrade_revalidates_backlog_without_sending_progress_or_replaying_uncertainty() {
     let db = Database::memory().unwrap();
     let module = Telegram::new(None, |_, _, _, _| unreachable!());

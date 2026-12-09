@@ -92,6 +92,25 @@ impl LlmModule {
         (settings, reply): (&Settings, ChannelReply),
         stopping: Arc<AtomicBool>,
     ) -> Result<String> {
+        self.reply_to_in_channel_with_voice_for(
+            scope,
+            (text, None),
+            images,
+            attachment_context,
+            (settings, reply),
+            stopping,
+        )
+    }
+
+    pub fn reply_to_in_channel_with_voice_for(
+        &self,
+        scope: (&str, &str),
+        (text, reply_to): (&str, Option<i64>),
+        images: &[String],
+        attachment_context: Option<&str>,
+        (settings, reply): (&Settings, ChannelReply),
+        stopping: Arc<AtomicBool>,
+    ) -> Result<String> {
         if attachment_context.is_some_and(|s| s.len() > 65536) {
             return Err("Metadatos de adjuntos demasiado grandes".into());
         }
@@ -113,7 +132,7 @@ impl LlmModule {
             let mut messages = Vec::new();
             session.speak_stream_reply_with_media(
                 text,
-                None,
+                reply_to,
                 options,
                 images,
                 attachment_context,

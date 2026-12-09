@@ -15,6 +15,8 @@ pub struct Request {
     pub channel_key: String,
     pub profile_id: Option<String>,
     pub text: String,
+    /// ID local del mensaje enviado por Gennie al que se responde.
+    pub reply_to: Option<i64>,
     pub images: Vec<String>,
     pub attachment_context: Option<String>,
     pub voice_reply: bool,
@@ -247,7 +249,7 @@ impl Store {
             // 0 indica que el aviso del chat no responde a un mensaje de Telegram.
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?3,0,0) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=0", params![channel_key,bot,user])?;
             tx.commit()?;
-            Ok(Request { channel_key, profile_id, text: String::new(), images: Vec::new(), attachment_context: None, voice_reply: false })
+            Ok(Request { channel_key, profile_id, text: String::new(), reply_to: None, images: Vec::new(), attachment_context: None, voice_reply: false })
         })
     }
 
@@ -267,9 +269,22 @@ impl Store {
             if !allowed {return Err("El acceso de Telegram fue retirado".into());}
             let generation:i64=tx.query_row("SELECT coalesce(max(id),0) FROM telegram_updates WHERE bot_id=?1 AND user_id=?2 AND chat_id=?3 AND topic_id=?4 AND reset=1 AND id<?5",params![bot,job.user_id,job.chat_id,job.topic_id,job.id],|r|r.get(0))?;
             let key=profile_route(format!("telegram:{bot}:{}:{}:{}:{generation}",job.user_id,job.chat_id,job.topic_id),job.profile_id.as_deref());
+            let parent: Option<i64> = tx.query_row(
+                "SELECT reply_to_message_id FROM telegram_updates WHERE id=?1",
+                [job.id], |r| r.get(0),
+            )?;
+            let reply_to = if let Some(parent) = parent {
+                let mut sent = tx.prepare("SELECT source_message_id FROM telegram_updates
+                    WHERE bot_id=?1 AND user_id=?2 AND chat_id=?3 AND topic_id=?4
+                    AND output_message_id=?5 AND state='sent' AND source_message_id IS NOT NULL")?;
+                sent.query_map(params![bot, job.user_id, job.chat_id, job.topic_id, parent], |r| r.get(0))?
+                    .next().transpose()?
+            } else {
+                None
+            };
             tx.execute("INSERT INTO telegram_channel_routes(channel_key,bot_id,user_id,chat_id,topic_id,reply_to_message_id) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(channel_key) DO UPDATE SET reply_to_message_id=excluded.reply_to_message_id",params![key,bot,job.user_id,job.chat_id,job.topic_id,job.message_id])?;
             tx.commit()?;
-            Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),images:vec![],attachment_context:None,voice_reply:false})
+            Ok(Request{channel_key:key,profile_id:job.profile_id.clone(),text:job.text.clone(),reply_to,images:vec![],attachment_context:None,voice_reply:false})
         })
     }
     pub(crate) fn forward_notices(&self, bot: i64, integration: &Integration) -> Result<()> {

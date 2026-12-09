@@ -3,6 +3,60 @@ use gennie_core::AppModule;
 use gennie_llm::delegation::{Kind, State, Update};
 
 #[test]
+fn channel_reply_cites_an_earlier_generation_without_reactivating_it() {
+    let db = Database::memory().unwrap();
+    let module = crate::PresenceModule::default();
+    db.migrate("presence", module.migrations()).unwrap();
+    let journal = module.conversation_journal(db.clone());
+    db.with_connection(|c| {
+        journal.activate_channel(c, "telegram:old", "old")?;
+        journal.activate_channel(c, "telegram:new", "new")?;
+        Ok(())
+    })
+    .unwrap();
+    let old = crate::history::conversation_for_thread(&db, "old").unwrap();
+    let update = gennie_llm::notices::Update {
+        template: None,
+        event_key: "assignment-execution:12".into(),
+        origin: journal.delegation_origin(old).unwrap().unwrap(),
+        reference: gennie_llm::notices::Reference {
+            novelty: None,
+            assignment_id: 7,
+            instance_id: "a".repeat(32),
+            policy_id: "fixture".into(),
+            policy_revision: 1,
+            run_id: 12,
+            state: "succeeded".into(),
+        },
+        title: "Informes pendientes".into(),
+        scheduled_at: "2026-12-09T13:00:00Z".into(),
+        state: "succeeded".into(),
+        code: "reported_success".into(),
+        observation: None,
+        observation_truncated: false,
+        guidance: None,
+    };
+    assert!(
+        db.with_connection(|c| journal.deliver_execution_notice(
+            c,
+            &update,
+            "¿Terminaste el informe?"
+        ))
+        .unwrap()
+    );
+    let source = notices(&db, "telegram:old", 0).unwrap()[0].id;
+    assert_eq!(reply_source(&db, "otro_asistente", source).unwrap(), None);
+    let source = reply_source(&db, "gennie", source).unwrap();
+    let prepared = journal
+        .prepare_user("codex", "new", "Sí, ya lo hice", source)
+        .unwrap();
+    assert_eq!(prepared.quote.unwrap().text, "¿Terminaste el informe?");
+    assert!(prepared.context.is_none());
+    assert_eq!(thread(&db, "telegram:old").unwrap().as_deref(), Some("old"));
+    assert_eq!(thread(&db, "telegram:new").unwrap().as_deref(), Some("new"));
+}
+
+#[test]
 fn conversational_replies_are_selected_without_streaming_background_progress() {
     let db = Database::memory().unwrap();
     let module = crate::PresenceModule::default();
