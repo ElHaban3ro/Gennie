@@ -2,7 +2,7 @@
 use crate::{
     Store,
     execution::{Policy, notices::Delivery, store, templates},
-    monitoring::{Outcome, actions::Action},
+    monitoring::{Condition, Outcome, actions::Action},
 };
 use gennie_core::Result;
 use gennie_db::{SqliteConnection, params};
@@ -313,6 +313,73 @@ pub fn action_permitted(db: &SqliteConnection, job: &Job, action: &Action) -> Re
         }))
 }
 
+fn group_opportunities(db: &SqliteConnection, job: &mut Job) -> Result<()> {
+    if job.stage != Stage::Delivery || job.action_id.is_some() {
+        return Ok(());
+    }
+    let Some(Condition::RelevantItem { subject_field, .. }) = job
+        .policy
+        .assignment
+        .document
+        .monitoring
+        .as_ref()
+        .and_then(|plan| plan.conditions.get(job.condition_index))
+    else {
+        return Ok(());
+    };
+    let Some(lead) = job
+        .context
+        .as_ref()
+        .filter(|context| context.get("items").is_none())
+    else {
+        return Ok(());
+    };
+
+    // Las valoraciones de esta lectura se insertaron antes que sus trabajos de entrega.
+    // Congela un solo mensaje por revisión y conserva los recibos individuales en Actividad.
+    const SIBLINGS: &str = "FROM assignment_monitoring_work w
+        JOIN assignment_monitoring_events e ON e.id=w.event_id
+        WHERE e.run_id=?1 AND e.condition_index=?2 AND w.id<>?3 AND w.stage='delivery'
+        AND w.state='pending' AND w.receipt='escalation_pending' AND w.context IS NOT NULL";
+    let condition = i64::try_from(job.condition_index)?;
+    let keys = params![job.run_id, condition, job.id];
+    let mut query = db.prepare(&format!(
+        "SELECT w.context {SIBLINGS} ORDER BY w.id LIMIT 9"
+    ))?;
+    let siblings = query
+        .query_map(keys, |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if siblings.is_empty() {
+        return Ok(());
+    }
+
+    let mut items = vec![lead.clone()];
+    let mut other_subjects = Vec::new();
+    for context in siblings {
+        let item: Value = serde_json::from_str(&context)?;
+        if items.len() < 3 {
+            items.push(item);
+        } else if let Some(subject) = item["fields"][subject_field].as_str() {
+            other_subjects.push(subject.chars().take(56).collect::<String>());
+        }
+    }
+    let grouped = db.execute(
+        &format!(
+            "UPDATE assignment_monitoring_work
+        SET state='done',receipt='escalation_grouped',context=NULL
+        WHERE id IN (SELECT w.id {SIBLINGS})"
+        ),
+        keys,
+    )?;
+    let summary = json!({"total": grouped + 1, "items": items, "other_subjects": other_subjects});
+    db.execute(
+        "UPDATE assignment_monitoring_work SET context=?2 WHERE id=?1",
+        params![job.id, summary.to_string()],
+    )?;
+    job.context = Some(summary);
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn release_monitoring_work(&self, id: i64) -> Result<()> {
         self.db.with_connection(|db| {
@@ -349,10 +416,12 @@ impl Store {
                     continue;
                 };
                 tx.execute("UPDATE assignment_monitoring_work SET state='running' WHERE id=?1",[id])?;
-                job = Some(Job { id, event_id, condition_index, policy, policy_id, policy_revision, run_id, scheduled_at, action_id,
+                let mut claimed = Job { id, event_id, condition_index, policy, policy_id, policy_revision, run_id, scheduled_at, action_id,
                     stage: if stage == "evaluation" {Stage::Evaluation} else {Stage::Delivery},
                     context: context.map(|value| serde_json::from_str(&value)).transpose()?,
-                });
+                };
+                group_opportunities(&tx, &mut claimed)?;
+                job = Some(claimed);
                 break;
             }
             tx.commit()?;
@@ -392,7 +461,7 @@ impl Store {
                 Some(Ok(Completion::BudgetExhausted)) if job.stage == Stage::Evaluation => ("done","budget_exhausted"),
                 Some(Ok(Completion::NotifyTemplate)) if job.stage == Stage::Evaluation
                     && job.allows(Outcome::NotifyTemplate) => {
-                    templates::queue_semantic(&tx,job.run_id,job.event_id)?;
+                    templates::queue_semantic(&tx,job.run_id,job.event_id,job.context.clone())?;
                     ("done","notify_template")
                 }
                 Some(Ok(Completion::Escalate)) if job.stage == Stage::Evaluation && job.allows(Outcome::Escalate)

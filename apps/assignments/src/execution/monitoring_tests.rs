@@ -1005,6 +1005,81 @@ fn daily_budgets_preserve_deadlines_and_explain_omissions_in_activity() {
 }
 
 #[test]
+fn approved_opportunities_draft_once_even_after_thirty_previous_drafts() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields.lock().unwrap().push("title".into());
+    let mut document = monitoring_document(
+        &c,
+        &reference,
+        json!({
+            "kind":"relevant_item","subject_field":"title","watch_fields":["title"],
+            "criteria":"Ofrecer un siguiente paso útil"
+        }),
+    );
+    document["monitoring"]["options"] = json!(["record", "escalate"]);
+    document["monitoring"]["include_existing"] = json!(true);
+    let receipt = activate_document(&c, &reference, document, &["title"]);
+    let policy = receipt["id"].as_str().unwrap();
+    let store = &c.0.store;
+    for day_item in 1..=31 {
+        feed(
+            &fake,
+            None,
+            Coverage::Complete,
+            Identity::Stable,
+            (1..=day_item)
+                .map(|index| {
+                    record(
+                        &index.to_string(),
+                        json!({"title":format!("Buscar opciones {index}")}),
+                    )
+                })
+                .collect(),
+        );
+        let run = tick(&c, &clock, policy);
+        let evaluation = store.claim_monitoring_work().unwrap().unwrap();
+        assert_eq!(evaluation.stage, work::Stage::Evaluation);
+        store
+            .finish_monitoring_work(
+                &evaluation,
+                Some(work::Processing {
+                    result: Ok(work::Completion::Escalate),
+                    decision_activity: None,
+                }),
+            )
+            .unwrap();
+        let delivery = store.claim_monitoring_work().unwrap().unwrap();
+        assert_eq!(delivery.stage, work::Stage::Delivery);
+        store
+            .db
+            .with_connection(|db| {
+                assert!(
+                    work::reserve_llm(db, delivery.event_id)?,
+                    "intervención {day_item}"
+                );
+                assert!(!work::reserve_llm(db, delivery.event_id)?);
+                crate::monitoring::inference::finish_llm(db, delivery.event_id, true, None, None)
+            })
+            .unwrap();
+        store
+            .finish_monitoring_work(
+                &delivery,
+                Some(work::Processing {
+                    result: Ok(work::Completion::EscalationQueued),
+                    decision_activity: None,
+                }),
+            )
+            .unwrap();
+        if day_item == 31 {
+            assert_eq!(
+                run["monitoring_usage"]["budget_per_utc_day"],
+                json!({"guide_per_day":30,"llm_per_day":null})
+            );
+        }
+    }
+}
+
+#[test]
 fn guide_revocation_invalidates_remote_work_and_preserves_the_local_deadline_and_schedule() {
     let (c, clock, fake, reference) = setup();
     fake.source_fields.lock().unwrap().push("body".into());
@@ -1380,6 +1455,244 @@ fn run_deadlines(c: &Controller, run: &Value) -> Value {
         .clone()
 }
 
+#[test]
+fn all_day_deadline_recovers_after_the_local_day_and_enqueues_one_question() {
+    let (c, clock, fake, reference) = setup();
+    let mut document = monitoring_document(&c, &reference, deadline());
+    document["monitoring"]["options"] = json!(["record", "notify_template"]);
+    document["monitoring"]["template_style"] = json!("question");
+    let receipt = activate_document(&c, &reference, document, &[]);
+    let policy = receipt["id"].as_str().unwrap();
+    let reading = || {
+        feed(
+            &fake,
+            None,
+            Coverage::Complete,
+            Identity::Stable,
+            vec![
+                record(
+                    "today",
+                    json!({"due_at":{"date":"2026-10-29"},"status":"pending"}),
+                ),
+                record(
+                    "yesterday",
+                    json!({"due_at":{"date":"2026-10-28"},"status":"pending","title":"Llamar al taller"}),
+                ),
+                record(
+                    "done",
+                    json!({"due_at":{"date":"2026-10-28"},"status":"done"}),
+                ),
+            ],
+        );
+        tick(&c, &clock, policy)
+    };
+    let first = reading();
+    assert!(c.step().unwrap());
+    let alert = c.0.store.next_template_notice().unwrap().unwrap();
+    let template = alert.template.as_ref().unwrap();
+    assert!(template.text.is_empty() && template.asked);
+    let draft = template.draft.as_ref().unwrap();
+    assert_eq!(draft.subject.as_deref(), Some("Llamar al taller"));
+    assert_eq!(draft.date.as_deref(), Some("28/10/2026"));
+    assert_eq!(run_deadlines(&c, &first)[0]["due_on"], "2026-10-28");
+    assert_eq!(
+        observed_deadline(&c, reference.id)["due_at"],
+        "2026-10-30T05:00:00Z"
+    );
+    c.0.store.confirm_template(&alert, true).unwrap();
+    reading();
+    assert!(!c.step().unwrap());
+    assert!(c.0.store.next_template_notice().unwrap().is_none());
+}
+
+#[test]
+fn relevant_items_reopen_and_offer_new_opportunities_without_rechecking_unchanged_rows() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields
+        .lock()
+        .unwrap()
+        .extend(["title".into(), "notes".into()]);
+    let mut document = monitoring_document(
+        &c,
+        &reference,
+        json!({
+            "kind":"relevant_item","subject_field":"title","watch_fields":["title","notes","status","due_at"],
+            "criteria":"Ofrecer ayuda concreta y preguntar cuando falten datos. Respetar aplazamientos.","unchanged_after_minutes":2,
+            "active_when":{"field":"status","value":"pending"}
+        }),
+    );
+    document["monitoring"]["options"] = json!(["record", "escalate"]);
+    document["monitoring"]["include_existing"] = json!(true);
+    let receipt = activate_document(
+        &c,
+        &reference,
+        document,
+        &["title", "notes", "status", "due_at"],
+    );
+    let id = receipt["id"].as_str().unwrap();
+    let task = |status: &str, due: Value| {
+        record(
+            "stable-1",
+            json!({
+                "title":"Averiguar requisitos técnicos","notes":"","status":status,"due_at":due,"private":"Sin autorización"
+            }),
+        )
+    };
+    let review = |mut rows: Vec<Observation>| {
+        rows.push(record(
+            "old-completed",
+            json!({"title":"Comprar jabón","notes":"","status":"completed","due_at":null}),
+        ));
+        feed(&fake, None, Coverage::Complete, Identity::Stable, rows);
+        tick(&c, &clock, id)["output"]["semantic"].as_u64().unwrap()
+    };
+    let decision = || {
+        let job = c.0.store.claim_monitoring_work().unwrap().unwrap();
+        let context = job.context.as_ref().unwrap();
+        assert_eq!(context["fields"]["notes"], "");
+        assert!(context["fields"].get("private").is_none());
+        c.0.store
+            .finish_monitoring_work(
+                &job,
+                Some(work::Processing {
+                    result: Ok(work::Completion::Record),
+                    decision_activity: None,
+                }),
+            )
+            .unwrap();
+        context["trigger"].as_str().unwrap().to_owned()
+    };
+    let pending = || task("pending", Value::Null);
+    assert_eq!(review(vec![pending()]), 1);
+    assert_eq!(decision(), "existing");
+    assert_eq!(review(vec![pending()]), 0);
+    assert_eq!(review(vec![pending()]), 1);
+    assert_eq!(decision(), "unchanged");
+    assert_eq!(review(vec![pending()]), 0);
+    let due = json!({"date":"2026-10-30"});
+    assert_eq!(review(vec![task("pending", due.clone())]), 1);
+    assert_eq!(decision(), "changed");
+    assert_eq!(review(vec![task("completed", due.clone())]), 1);
+    assert_eq!(decision(), "changed");
+    assert_eq!(review(vec![task("completed", due.clone())]), 0);
+    assert_eq!(review(vec![task("completed", due.clone())]), 0);
+    assert_eq!(
+        review(vec![
+            task("pending", due),
+            record(
+                "stable-2",
+                json!({"title":"Buscar un servicio","notes":"","status":"pending","due_at":null})
+            )
+        ]),
+        2
+    );
+    let mut triggers = [decision(), decision()];
+    triggers.sort();
+    assert_eq!(triggers, ["appeared", "changed"]);
+    assert!(c.0.store.claim_monitoring_work().unwrap().is_none());
+}
+
+#[test]
+fn opportunities_from_one_read_share_a_recoverable_delivery_and_keep_their_receipts() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields.lock().unwrap().push("title".into());
+    let mut document = monitoring_document(&c, &reference, deadline());
+    document["monitoring"]["conditions"] = json!([deadline(), {
+       "kind":"relevant_item","subject_field":"title","watch_fields":["title","status"],
+       "criteria":"Ofrecer un siguiente paso cuando haga falta"
+    }]);
+    document["monitoring"]["options"] = json!(["record", "notify_template", "escalate"]);
+    document["monitoring"]["include_existing"] = json!(true);
+    let receipt = activate_document(&c, &reference, document, &["title"]);
+    let id = receipt["id"].as_str().unwrap();
+    let rows = (0..11)
+        .map(|index| {
+            record(
+                &index.to_string(),
+                json!({
+                    "title":format!("Pendiente {index}"), "status":"pending",
+                    "due_at":(index == 0).then_some("2026-10-28T12:00:00Z"),
+                }),
+            )
+        })
+        .collect();
+    feed(&fake, None, Coverage::Complete, Identity::Stable, rows);
+    let run = tick(&c, &clock, id);
+    assert!(c.step().unwrap());
+    let deadline_notice = c.0.store.next_template_notice().unwrap().unwrap();
+    assert_eq!(deadline_notice.template.as_ref().unwrap().kind, "deadline");
+    c.0.store.confirm_template(&deadline_notice, true).unwrap();
+
+    for index in 0..11 {
+        let item = c.0.store.claim_monitoring_work().unwrap().unwrap();
+        assert_eq!(item.stage, work::Stage::Evaluation);
+        c.0.store
+            .finish_monitoring_work(
+                &item,
+                Some(work::Processing {
+                    result: Ok(if index == 0 {
+                        work::Completion::Record
+                    } else {
+                        work::Completion::Escalate
+                    }),
+                    decision_activity: None,
+                }),
+            )
+            .unwrap();
+    }
+    let summary = c.0.store.claim_monitoring_work().unwrap().unwrap();
+    assert_eq!(summary.context.as_ref().unwrap()["total"], 10);
+    assert_eq!(
+        summary.context.as_ref().unwrap()["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+
+    assert_eq!(
+        summary.context.as_ref().unwrap()["other_subjects"]
+            .as_array()
+            .unwrap()
+            .len(),
+        7
+    );
+    let fixture = CopyFixture::from(&c, "grouped-opportunities");
+    let reopened = fixture.open();
+    reopened.recover_monitoring_work().unwrap();
+    let retried = reopened.claim_monitoring_work().unwrap().unwrap();
+    assert_eq!(retried.event_id, summary.event_id);
+    assert_eq!(retried.context, summary.context);
+    reopened
+        .finish_monitoring_work(
+            &retried,
+            Some(work::Processing {
+                result: Ok(work::Completion::EscalationQueued),
+                decision_activity: None,
+            }),
+        )
+        .unwrap();
+    assert!(reopened.claim_monitoring_work().unwrap().is_none());
+    let details = reopened
+        .execution_run_details(run["id"].as_i64().unwrap())
+        .unwrap();
+    let events = details["monitoring_events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|item| item["delivery_receipt"] == "escalation_grouped")
+            .count(),
+        9
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|item| item["delivery_receipt"] == "escalation_queued")
+            .count(),
+        1
+    );
+}
+
 fn assert_no_inference_or_delivery(c: &Controller, fake: &Fake) {
     assert!(c.0.store.claim_monitoring_work().unwrap().is_none());
     assert!(c.0.store.next_execution_notice().unwrap().is_none());
@@ -1426,7 +1739,11 @@ fn templates_reuse_the_same_fact_after_rereading_and_reopening() {
     let pending = c.0.store.next_template_notice().unwrap().unwrap();
     let question = pending.template.as_ref().unwrap();
     assert!(question.asked);
-    assert!(question.text.contains("¿Quieres completar ese campo?"));
+    assert!(question.text.is_empty());
+    assert_eq!(
+        question.draft.as_ref().unwrap().facts.as_ref().unwrap()["event"],
+        "empty_field"
+    );
     assert_eq!(first["monitoring_notices"][0]["id"], question.id);
     assert_eq!(first["monitoring_notices"][0]["asked"], false);
 
@@ -1503,14 +1820,10 @@ fn a_pending_reminder_warns_before_its_due_time_and_again_only_when_it_expires()
     clock.fetch_add(1, Ordering::SeqCst);
     assert!(c.step().unwrap());
     let advance = c.0.store.next_template_notice().unwrap().unwrap();
-    assert!(
-        advance
-            .template
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("«Renovar el permiso» vence el 29/10/2026 07:02:20")
-    );
+    let facts = advance.template.as_ref().unwrap().draft.as_ref().unwrap();
+    assert_eq!(facts.date.as_deref(), Some("29/10/2026 07:02:20"));
+    assert_eq!(facts.subject.as_deref(), Some("Renovar el permiso"));
+    assert!(facts.advance);
     c.0.store.confirm_template(&advance, true).unwrap();
     assert!(!c.step().unwrap());
 
@@ -1520,19 +1833,107 @@ fn a_pending_reminder_warns_before_its_due_time_and_again_only_when_it_expires()
     clock.fetch_add(20, Ordering::SeqCst);
     assert!(c.step().unwrap());
     let overdue = c.0.store.next_template_notice().unwrap().unwrap();
-    assert!(
-        overdue
-            .template
-            .as_ref()
-            .unwrap()
-            .text
-            .contains("«Renovar el permiso» venció el 29/10/2026 07:02:20")
-    );
+    let facts = overdue.template.as_ref().unwrap().draft.as_ref().unwrap();
+    assert_eq!(facts.date.as_deref(), Some("29/10/2026 07:02:20"));
+    assert_eq!(facts.subject.as_deref(), Some("Renovar el permiso"));
+    assert!(!facts.advance);
     assert_ne!(overdue.event_key, advance.event_key);
     c.0.store.confirm_template(&overdue, true).unwrap();
     assert!(!c.step().unwrap());
     assert_eq!(runs(&c, policy_id)["runs"].as_array().unwrap().len(), 2);
     assert_no_inference_or_delivery(&c, &fake);
+}
+
+#[test]
+fn contextual_deadline_uses_only_authorized_fields_and_preserves_its_receipt() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields.lock().unwrap().push("title".into());
+    let mut document = monitoring_document(&c, &reference, deadline());
+    document["monitoring"]["source"]["name"] = json!("Recordatorios de prueba");
+    document["monitoring"]["conditions"] = json!([deadline(), {
+        "kind":"relevant_item","subject_field":"title","watch_fields":["title"],"criteria":"Detectar pendientes ficticios"
+    }]);
+    document["monitoring"]["options"] = json!(["record", "notify_template", "escalate"]);
+    document["monitoring"]["template_style"] = json!("question");
+    document["monitoring"]["inference_budget"] = json!({"guide_per_day":30,"llm_per_day":1});
+    let receipt = activate_document(&c, &reference, document, &["title", "due_at"]);
+    let id = receipt["id"].as_str().unwrap();
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![
+            record(
+                "shared",
+                json!({"due_at":"2026-10-29T12:01:20Z","status":"pending","title":"Renovar el permiso"}),
+            ),
+            record(
+                "unshared",
+                json!({"due_at":"2026-10-29T12:01:20Z","status":"pending","titulo":"Título privado"}),
+            ),
+        ],
+    );
+    tick(&c, &clock, id);
+    clock.fetch_add(20, Ordering::SeqCst);
+    assert!(c.step().unwrap());
+    let handed_off = || {
+        let notice = c.0.store.next_template_notice().unwrap().unwrap();
+        let draft = notice.template.as_ref().unwrap().draft.as_ref().unwrap();
+        assert_eq!(draft.source, "Recordatorios de prueba");
+        assert_eq!(draft.date.as_deref(), Some("29/10/2026 07:01:20"));
+        assert!(!draft.advance);
+        c.0.store
+            .db
+            .with_connection(|db| {
+                assert!(templates::draft_handoff(db, &notice)?);
+                assert_eq!(
+                    templates::draft_notice(db, &notice.event_key)?,
+                    Some(notice.clone())
+                );
+                Ok(())
+            })
+            .unwrap();
+        notice
+    };
+    let notices = [handed_off(), handed_off()];
+    let mut subjects = notices.each_ref().map(|notice| {
+        notice
+            .template
+            .as_ref()
+            .unwrap()
+            .draft
+            .as_ref()
+            .unwrap()
+            .subject
+            .as_deref()
+    });
+    subjects.sort();
+    assert_eq!(subjects, [None, Some("Renovar el permiso")]);
+    assert!(c.0.store.next_template_notice().unwrap().is_none());
+    c.0.store
+        .db
+        .with_connection(|db| {
+            assert!(templates::reserve_local_draft(db, &notices[0])?);
+            assert!(!templates::reserve_local_draft(db, &notices[1])?);
+            Ok(())
+        })
+        .unwrap();
+    c.request(
+        json!({"action":"revoke_guide","policy_id":id,"expected_revision":receipt["revision"]}),
+    )
+    .unwrap();
+    c.0.store
+        .db
+        .with_connection(|db| {
+            for notice in notices {
+                assert!(!templates::permitted(db, &notice)?);
+                templates::finish_local_draft(db, &notice.event_key, false)?;
+                assert!(templates::draft_notice(db, &notice.event_key)?.is_none());
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -1559,7 +1960,10 @@ fn templates_discard_resolved_deadlines_and_record_operational_notices_without_i
     let template = deadline.template.as_ref().unwrap();
     assert_eq!(template.kind, "deadline");
     assert!(!template.asked);
-    assert!(template.text.contains("29/10/2026 07:01:20"));
+    assert_eq!(
+        template.draft.as_ref().unwrap().date.as_deref(),
+        Some("29/10/2026 07:01:20")
+    );
     let eligible = |notice| {
         c.0.store
             .db
@@ -1580,13 +1984,18 @@ fn templates_discard_resolved_deadlines_and_record_operational_notices_without_i
     assert_eq!(failed["monitoring_notices"][0]["asked"], false);
     let operation = c.0.store.next_template_notice().unwrap().unwrap();
     assert!(eligible(&operation));
-    assert!(
+    assert_eq!(
         operation
             .template
             .as_ref()
             .unwrap()
-            .text
-            .contains("quedó pausada")
+            .draft
+            .as_ref()
+            .unwrap()
+            .facts
+            .as_ref()
+            .unwrap()["paused"],
+        true
     );
     c.0.store.confirm_template(&operation, true).unwrap();
     assert_no_inference_or_delivery(&c, &fake);

@@ -207,6 +207,14 @@ impl AppModule for AssignmentsModule {
                 version: 18,
                 sql: include_str!("../migrations/0018_monitoring_deadline_notice.sql"),
             },
+            Migration {
+                version: 19,
+                sql: include_str!("../migrations/0019_monitoring_all_day_due.sql"),
+            },
+            Migration {
+                version: 20,
+                sql: include_str!("../migrations/0020_monitoring_deadline_drafts.sql"),
+            },
         ]
     }
     fn start(&self, state: &AppState) -> Result<()> {

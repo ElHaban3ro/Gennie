@@ -74,6 +74,24 @@ pub enum Condition {
         body_field: String,
         criteria: String,
     },
+    RelevantItem {
+        subject_field: String,
+        watch_fields: Vec<String>,
+        criteria: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_when: Option<ItemStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unchanged_after_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        use_chat_context: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ItemStatus {
+    pub field: String,
+    pub value: String,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -111,10 +129,24 @@ impl Monitoring {
         !self.share_with_guide.is_empty()
     }
 
+    pub(crate) fn reviews_items(&self) -> bool {
+        self.conditions
+            .iter()
+            .any(|condition| matches!(condition, Condition::RelevantItem { .. }))
+    }
+
     pub(crate) fn revoke_guide(&mut self) {
         self.share_with_guide.clear();
         self.guide_provider = None;
         self.include_existing = false;
+        for condition in &mut self.conditions {
+            if let Condition::RelevantItem {
+                use_chat_context, ..
+            } = condition
+            {
+                *use_chat_context = false;
+            }
+        }
     }
 
     pub(crate) fn validate_provider_change(&self, previous: Option<&Self>) -> Result<()> {
@@ -150,6 +182,14 @@ impl Monitoring {
                 Condition::ImportantMessage { body_field, .. } => {
                     fields.insert(body_field);
                 }
+                Condition::RelevantItem {
+                    subject_field,
+                    watch_fields,
+                    ..
+                } => {
+                    fields.insert(subject_field);
+                    fields.extend(watch_fields.iter().map(String::as_str));
+                }
             }
         }
         fields
@@ -184,6 +224,7 @@ impl Monitoring {
             return Err("Los campos de la fuente deben usar identificadores en minúsculas".into());
         }
         let mut semantic = false;
+        let mut item_review = false;
         for (index, condition) in self.conditions.iter().enumerate() {
             if self.conditions[..index].contains(condition) {
                 return Err("Las condiciones de seguimiento deben ser distintas".into());
@@ -216,6 +257,45 @@ impl Monitoring {
                     {
                         return Err("El permiso del Guía debe incluir el campo de contenido que debe valorar".into());
                     }
+                    semantic = true;
+                }
+                Condition::RelevantItem {
+                    subject_field,
+                    watch_fields,
+                    criteria,
+                    active_when,
+                    unchanged_after_minutes,
+                    use_chat_context,
+                } => {
+                    text(criteria, 2000, "Criterios para el Guía")?;
+                    if item_review
+                        || watch_fields.is_empty()
+                        || watch_fields.len() > 20
+                        || watch_fields.iter().collect::<BTreeSet<_>>().len() != watch_fields.len()
+                        || !watch_fields.contains(subject_field)
+                    {
+                        return Err("Define una sola condición de revisión de elementos, con el asunto entre los campos observados".into());
+                    }
+                    if unchanged_after_minutes
+                        .is_some_and(|minutes| !(1..=525600).contains(&minutes))
+                    {
+                        return Err("El plazo de revisión por inactividad debe estar entre un minuto y un año".into());
+                    }
+                    if let Some(status) = active_when {
+                        if !watch_fields.contains(&status.field) {
+                            return Err("Incluye el campo que identifica los elementos activos entre los campos observados".into());
+                        }
+                        text(&status.value, 100, "Estado activo del elemento")?;
+                    }
+                    if self.guide_authorized() && !self.share_with_guide.contains(subject_field) {
+                        return Err("El permiso del Guía debe incluir el asunto de los elementos que revisa".into());
+                    }
+                    if *use_chat_context
+                        && (self.destination != Destination::Chat || !self.guide_authorized())
+                    {
+                        return Err("Usar el contexto reciente requiere un chat de origen y permiso del Guía".into());
+                    }
+                    item_review = true;
                     semantic = true;
                 }
                 Condition::Inactivity {
@@ -288,7 +368,7 @@ pub(crate) fn schema() -> Value {
     let field = json!({"type":"string","pattern":"^[a-z][a-z0-9_]{0,63}$"});
     let mut due_field = field.clone();
     due_field["description"] = json!(
-        "Campo de fecha y hora ISO 8601. El valor puede indicar el desplazamiento UTC o una hora inequívoca en la zona del encargo."
+        "Campo con fecha y hora ISO 8601 o un objeto {date: AAAA-MM-DD} para el día completo en la zona del encargo."
     );
     let condition = |kind, properties: Value, fields: &[&str]| {
         let mut schema = properties;
@@ -316,12 +396,19 @@ pub(crate) fn schema() -> Value {
                 condition("empty_field",json!({"field":field}), &["field"]),
                 condition("inactivity",json!({"fields":{"type":"array","minItems":1,"maxItems":20,"uniqueItems":true,"items":field},
                     "after_minutes":{"type":["integer","null"],"minimum":1,"maximum":525600,"description":"Plazo acordado. Si se omite, se registra al confirmar la primera repetición comparable."}}), &["fields"]),
-                condition("important_message",json!({"body_field":field,"criteria":{"type":"string","minLength":1,"maxLength":2000}}), &["body_field","criteria"])
+                condition("important_message",json!({"body_field":field,"criteria":{"type":"string","minLength":1,"maxLength":2000}}), &["body_field","criteria"]),
+                condition("relevant_item",json!({"subject_field":field,
+                    "watch_fields":{"type":"array","minItems":1,"maxItems":20,"uniqueItems":true,"items":field},
+                    "criteria":{"type":"string","minLength":1,"maxLength":2000},
+                    "active_when":{"type":"object","required":["field","value"],"additionalProperties":false,"properties":{"field":field,"value":{"type":"string","minLength":1,"maxLength":100}},"description":"Selecciona los elementos activos para la primera revisión y la inactividad. También se valora su cierre o reapertura."},
+                    "unchanged_after_minutes":{"type":"integer","minimum":1,"maximum":525600},
+                    "use_chat_context":{"type":"boolean","default":false,"description":"Comparte con el Guía el contexto reciente de este chat para respetar respuestas y aplazamientos, solo cuando se acuerde expresamente."}}),
+                    &["subject_field","watch_fields","criteria"])
             ]}},
-            "options":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action"]},"description":"record guarda en Actividad. notify_template permite un aviso fijo al chat autorizado. escalate comunica una novedad elegida por Decisions y permite redactar el aviso dentro del presupuesto. propose_action crea una propuesta para revisar el alcance con el usuario."},
+            "options":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action"]},"description":"record guarda en Actividad. notify_template autoriza un aviso contextual en el chat acordado. escalate permite que el Asistente elabore una intervención escogida por Decisions. propose_action crea una propuesta para revisar el alcance con el usuario."},
             "destination":{"enum":["activity","chat"]},
             "template_style":{"enum":["notice","question",null],"description":"Con notify_template, el valor predeterminado es notice. Usa question si el usuario acordó recibir una pregunta breve sobre cada novedad local."},
-            "include_existing":{"type":"boolean","default":false,"description":"Permite valorar mensajes de la primera lectura solo si el usuario lo pidió expresamente."},
+            "include_existing":{"type":"boolean","default":false,"description":"Permite valorar mensajes o elementos de la primera lectura solo si el usuario lo pidió expresamente."},
             "share_with_guide":{"type":"array","maxItems":20,"uniqueItems":true,"items":field,"description":"Campos que el usuario permite compartir con el Guía configurado en Empleados. Una lista vacía desactiva la valoración remota. Si se escala, el bot recibe esos campos y el contexto de la sesión autorizada."},
             "guide_provider":{"enum":["jev","openai_decisions",null],"deprecated":true,"description":"Permiso anterior. Omítelo al crear un plan y conserva su valor cuando edites un plan anterior. El proveedor se elige en Empleados."},
             "inference_budget":inference::schema(),

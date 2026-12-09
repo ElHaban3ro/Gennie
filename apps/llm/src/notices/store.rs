@@ -21,7 +21,7 @@ impl Store {
     ) -> Result<bool> {
         update.validate()?;
         if update.template.is_some() {
-            return Err("La plantilla de Encargos debe usar la entrega local".into());
+            return Err("El texto fijo anterior solo admite consultar su recibo".into());
         }
         if update.is_escalation() && update.observation.is_none() {
             return Err("Faltan los datos del escalamiento".into());
@@ -35,6 +35,7 @@ impl Store {
             let existing={let mut q=tx.prepare("SELECT document FROM llm_execution_notices WHERE event_key=?1")?;q.query_map([&update.event_key],|r|r.get::<_,String>(0))?.next().transpose()?};
             if let Some(existing)=existing {
                 if existing == document || (update.is_escalation() && existing == escalation_reference(update)?) {
+                    tx.commit()?;
                     return Ok(true);
                 }
                 return Err("El aviso ya pertenece a otro resultado u origen".into());
@@ -45,39 +46,17 @@ impl Store {
             tx.commit()?;Ok(true)
         })
     }
-    pub(crate) fn deliver_template(
-        &self,
-        update: &Update,
-        journal: &dyn ConversationJournal,
-        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
-    ) -> Result<bool> {
+    pub(crate) fn legacy_template_receipt(&self, update: &Update) -> Result<bool> {
         update.validate()?;
-        let text = update
-            .template
-            .as_deref()
-            .ok_or("Falta la plantilla de Encargos")?;
-        let document = serde_json::to_string(update)?;
-        let (delivered, inserted) = self.0.with_connection(|c| {
-            let tx = c.transaction()?;
-            let existing = tx.prepare("SELECT document,state FROM llm_execution_notices WHERE event_key=?1")?
-                .query_map([&update.event_key], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?.next().transpose()?;
-            if let Some((saved,state)) = existing {
-                if saved != document || !matches!(state.as_str(),"delivered"|"discarded") {
-                    return Err("El recibo corresponde a otra plantilla de Encargos".into());
-                }
-                return Ok((state=="delivered",false));
-            }
-            let delivered = permitted(&tx)? && journal.deliver_execution_notice(&tx,update,text)?;
-            tx.execute("INSERT INTO llm_execution_notices(event_key,bot_id,document,state,rendered_text,notice_action)
-                VALUES(?1,?2,?3,?4,?5,?6)",params![update.event_key,employees::Role::Bot.id(),document,
-                    if delivered {"delivered"} else {"discarded"},delivered.then_some(text), if delivered {"notify"} else {"record"}])?;
-            tx.commit()?;
-            Ok((delivered,true))
-        })?;
-        if delivered && inserted {
-            journal.committed();
-        }
-        Ok(delivered)
+        let expected = serde_json::to_string(update)?;
+        self.0.with_connection(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM llm_execution_notices WHERE event_key=?1
+                    AND document=?2 AND state='delivered')",
+                params![update.event_key, expected],
+                |r| r.get(0),
+            )?)
+        })
     }
     pub(crate) fn recover(&self) -> Result<()> {
         self.0.with_connection(|c| {
@@ -85,6 +64,8 @@ impl Store {
             tx.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',failure_code='interrupted',rendered_text=NULL,
                 updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='rendering' AND json_extract(document,'$.code')='monitoring_escalated'",[])?;
             tx.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',notice_reason='La valoración se interrumpió. Se conserva el resultado sin repetir la consulta o enviar un aviso contextual.',guide_state=CASE WHEN guide_state='reserved' THEN 'interrupted' ELSE guide_state END,rendered_text=NULL,failure_code='interrupted',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='rendering' AND json_extract(document,'$.guidance') IS NOT NULL AND json_extract(document,'$.state')='succeeded'",[])?;
+            tx.execute("UPDATE llm_execution_notices SET state='pending',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE state='rendering' AND json_extract(document,'$.code') IN ('monitoring_deadline_draft','monitoring_local_draft') AND render_attempted_at IS NULL",[])?;
             tx.execute("UPDATE llm_execution_notices SET state='ready',rendered_text=NULL,failure_code='interrupted',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE state='rendering'",[])?;
             tx.commit()?;Ok(())
         })
@@ -115,7 +96,7 @@ impl Store {
         bot: &employees::Profile,
         permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
     ) -> Result<bool> {
-        let config=json!({"provider":bot.provider,"model":bot.model,"effort":bot.effort,"capabilities":[],"turn_timeout_seconds":delegation::TURN_TIMEOUT_SECONDS}).to_string();
+        let config=json!({"provider":bot.provider,"model":bot.model,"effort":bot.effort,"capabilities":[],"turn_timeout_seconds":delegation::TURN_TIMEOUT_SECONDS,"contextual_output":true}).to_string();
         self.0.with_connection(|c| {
             let tx = c.transaction()?;
             let accepted = permitted(&tx)?;
@@ -133,11 +114,30 @@ impl Store {
         duration: Option<i64>,
         usage: &crate::codex::ReportedTokens,
     ) -> Result<()> {
+        self.record_draft(update, Some(text), Some(revision), failure, duration, usage)
+    }
+    pub(super) fn record_draft(
+        &self,
+        update: &Update,
+        text: Option<&str>,
+        revision: Option<i64>,
+        failure: Option<&str>,
+        duration: Option<i64>,
+        usage: &crate::codex::ReportedTokens,
+    ) -> Result<()> {
         let usage = (usage.input.is_some() || usage.output.is_some())
             .then(|| serde_json::to_string(usage))
             .transpose()?;
         self.0.with_connection(|c| {
-            if c.execute("UPDATE llm_execution_notices SET state='ready',notice_action='notify',guide_state=CASE WHEN json_extract(document,'$.guidance') IS NOT NULL THEN 'bypassed' ELSE guide_state END,rendered_text=?2,bot_revision=?3,failure_code=?4,render_duration_ms=?5,render_usage=?6,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering'",params![update.event_key,text,revision,failure,duration,usage])?!=1 {return Err("El aviso ya no está en preparación".into());}Ok(())
+            if c.execute("UPDATE llm_execution_notices SET state='ready',notice_action=CASE WHEN ?2 IS NOT NULL THEN 'notify' ELSE 'record' END,
+                guide_state=CASE WHEN json_extract(document,'$.guidance') IS NOT NULL THEN 'bypassed' ELSE guide_state END,
+                rendered_text=?2,bot_revision=?3,failure_code=?4,render_duration_ms=?5,render_usage=?6,
+                notice_reason=CASE WHEN ?7 AND ?4='render_failed' THEN 'El hallazgo quedó en Actividad porque falló la redacción.' ELSE notice_reason END,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering'",
+                params![update.event_key,text,revision,failure,duration,usage,update.is_local_draft()])?!=1 {
+                return Err("El aviso ya no está en preparación".into());
+            }
+            Ok(())
         })
     }
     pub(crate) fn deliver(&self, update: &Update, journal: &dyn ConversationJournal) -> Result<()> {
@@ -150,18 +150,38 @@ impl Store {
         journal: &dyn ConversationJournal,
         permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
     ) -> Result<()> {
+        self.deliver_with_receipt(update, journal, permitted, |_, _| Ok(()))
+    }
+
+    pub(super) fn deliver_with_receipt(
+        &self,
+        update: &Update,
+        journal: &dyn ConversationJournal,
+        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
+        receipt: impl FnOnce(&gennie_db::SqliteConnection, bool) -> Result<()>,
+    ) -> Result<()> {
         let changed=self.0.with_connection(|c| {
             let tx=c.transaction()?;
-            let (state,text):(String,Option<String>)=tx.query_row("SELECT state,rendered_text FROM llm_execution_notices WHERE event_key=?1",[&update.event_key],|r|Ok((r.get(0)?,r.get(1)?)))?;
+            let (state,text,failed,contextual):(String,Option<String>,bool,bool)=tx.query_row(
+                "SELECT state,rendered_text,failure_code IS NOT NULL,coalesce(json_extract(render_config,'$.contextual_output')=1,0)
+                    FROM llm_execution_notices WHERE event_key=?1", [&update.event_key], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
             if state!="ready" {return Ok(false);}
-            if !permitted(&tx)? {
+            let allowed = text.is_some()
+                && !failed
+                && (!(update.is_escalation() || update.guidance.is_some()) || contextual)
+                && permitted(&tx)?;
+            let delivered = if allowed {
+                journal.deliver_execution_notice(&tx,update,text.as_deref().ok_or("Falta el aviso redactado")?)?
+            } else {
+                false
+            };
+            if !allowed {
                 tx.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',rendered_text=NULL,
                     updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",[&update.event_key])?;
-                tx.commit()?;
-                return Ok(false);
+            } else {
+                tx.execute("UPDATE llm_execution_notices SET state=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",params![update.event_key,if delivered{"delivered"}else{"discarded"}])?;
             }
-            let delivered=journal.deliver_execution_notice(&tx,update,text.as_deref().unwrap_or(&update.fallback()))?;
-            tx.execute("UPDATE llm_execution_notices SET state=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1",params![update.event_key,if delivered{"delivered"}else{"discarded"}])?;
+            receipt(&tx, delivered)?;
             tx.commit()?;Ok(delivered)
         })?;
         if changed {
@@ -194,6 +214,24 @@ impl Store {
     }
     pub(crate) fn discard(&self, update: &Update) -> Result<()> {
         self.0.with_connection(|c| {c.execute("UPDATE llm_execution_notices SET state='discarded',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state IN ('rendering','ready')",[&update.event_key])?;Ok(())})
+    }
+
+    pub(super) fn record_undrafted_opportunity(
+        &self,
+        update: &Update,
+        failure: Option<&str>,
+    ) -> Result<()> {
+        self.0.with_connection(|c| {
+            if c.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',
+                notice_reason=CASE WHEN ?2 IS NULL
+                    THEN 'Se conservó la oportunidad porque el turno de redacción no estuvo disponible.'
+                    ELSE 'Se conservó la oportunidad porque no se confirmó un mensaje de ayuda.' END,
+                failure_code=?2,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                WHERE event_key=?1 AND state='rendering'", params![update.event_key,failure])? != 1 {
+                return Err("La oportunidad ya no está en preparación".into());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -344,11 +382,45 @@ impl Store {
         })
     }
 
+    pub(super) fn recent_notice_wording(&self, update: &Update) -> Result<Vec<String>> {
+        self.0.with_connection(|c| {
+            let mut query = c.prepare(
+                "SELECT rendered_text FROM llm_execution_notices
+                 WHERE event_key<>?1 AND state='delivered'
+                   AND json_extract(document,'$.code') IN ('monitoring_deadline_draft','monitoring_local_draft')
+                   AND json_extract(document,'$.reference.policy_id')=?2
+                   AND json_extract(document,'$.reference.policy_revision')=?3
+                   AND json_extract(document,'$.reference.instance_id')=?4
+                   AND json_extract(document,'$.origin.conversation_id')=?5
+                   AND json_extract(document,'$.origin.epoch')=?6
+                   AND json_extract(document,'$.origin.provider_thread') IS ?7
+                   AND json_extract(document,'$.origin.bot_id')=?8
+                   AND failure_code IS NULL AND rendered_text IS NOT NULL
+                 ORDER BY updated_at DESC,event_key DESC LIMIT 3",
+            )?;
+            let rows = query.query_map(
+                params![
+                    update.event_key,
+                    update.reference.policy_id,
+                    update.reference.policy_revision,
+                    update.reference.instance_id,
+                    update.origin.conversation_id,
+                    update.origin.epoch,
+                    update.origin.provider_thread,
+                    update.origin.bot_id,
+                ],
+                |row| row.get::<_, String>(0),
+            )?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub(super) fn contextual_usage_totals(&self) -> Result<Value> {
         self.0.with_connection(|c| Ok(c.query_row(
             "WITH contextual AS (
                 SELECT guide_attempted_at,guide_advice,render_attempted_at,render_usage
                 FROM llm_execution_notices WHERE json_type(document,'$.guidance')='object'
+                    OR json_extract(document,'$.code') IN ('monitoring_deadline_draft','monitoring_local_draft')
              ), calls AS (
                  SELECT json_extract(guide_advice,'$.input_tokens') AS input,
                         json_extract(guide_advice,'$.output_tokens') AS output,

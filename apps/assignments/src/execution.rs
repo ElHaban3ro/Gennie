@@ -229,8 +229,11 @@ pub trait Runtime: Send + Sync {
     fn accept_notice(&self, _notice: &notices::Notice) -> Result<()> {
         Err("El bot no está disponible; el aviso sigue guardado".into())
     }
-    fn deliver_template(&self, _notice: &notices::Notice) -> Result<bool> {
-        Err("El bot no está disponible; la plantilla sigue guardada".into())
+    fn legacy_template_receipt(&self, _notice: &notices::Notice) -> Result<bool> {
+        Ok(false)
+    }
+    fn accept_notice_draft(&self, _notice: &notices::Notice) -> Result<bool> {
+        Err("El bot no está disponible; el hallazgo sigue guardado".into())
     }
 }
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
@@ -803,11 +806,12 @@ impl Controller {
                 matches!(
                     condition,
                     crate::monitoring::Condition::ImportantMessage { .. }
+                        | crate::monitoring::Condition::RelevantItem { .. }
                 )
             })
         {
             return Err(TargetBlocked(format!(
-                "Para confirmar mensajes nuevos la función web debe acreditar cobertura completa del ámbito acordado e identidad estable por {}",
+                "Para confirmar mensajes nuevos o revisar elementos, la función web debe acreditar cobertura completa del ámbito acordado e identidad estable por {}",
                 plan.source.identity_field
             )).into());
         }
@@ -828,8 +832,14 @@ impl Controller {
     }
     fn flush_notice(&self) -> Result<bool> {
         if let Some(notice) = self.0.store.next_template_notice()? {
-            let delivered = self.0.runtime.deliver_template(&notice)?;
-            self.0.store.confirm_template(&notice, delivered)?;
+            if notice.template.as_ref().is_some_and(|t| t.draft.is_some()) {
+                if !self.0.runtime.accept_notice_draft(&notice)? {
+                    self.0.store.confirm_template(&notice, false)?;
+                }
+            } else {
+                let delivered = self.0.runtime.legacy_template_receipt(&notice)?;
+                self.0.store.confirm_template(&notice, delivered)?;
+            }
             return Ok(true);
         }
         let Some(notice) = self.0.store.next_execution_notice()? else {

@@ -119,6 +119,209 @@ pub(super) fn report_permission() -> guidance::GuideFactory {
     Arc::new(ReportPermission)
 }
 
+struct DeadlinePermission(Arc<std::sync::atomic::AtomicBool>);
+
+impl guidance::Guide for DeadlinePermission {
+    fn prepare(&self, _: &Update) -> Result<guidance::GuideInvocation> {
+        panic!("Un vencimiento confirmado no se vuelve a clasificar")
+    }
+    fn permitted(&self, _: &Update) -> Result<bool> {
+        panic!("El vencimiento tiene su propia autorización")
+    }
+    fn local_draft_permitted(&self, _: &SqliteConnection, _: &Update) -> Result<bool> {
+        Ok(self.0.load(Ordering::SeqCst))
+    }
+    fn finish_local_draft(&self, c: &SqliteConnection, _: &Update, delivered: bool) -> Result<()> {
+        c.execute(
+            "INSERT INTO test_deadline_receipt(delivered) VALUES(?1)",
+            [delivered],
+        )?;
+        Ok(())
+    }
+}
+
+#[test]
+fn local_notifications_deliver_only_the_complete_contextual_message() {
+    for (kind, facts, line) in [
+        (
+            "content",
+            json!({"event":"empty_field","field":"fecha de envío"}),
+            "En el tablero de pedidos falta la fecha de envío.",
+        ),
+        (
+            "content",
+            json!({"event":"inactivity","fields":["estado"],"since":"29/10/2026 07:01:00"}),
+            "El estado del pedido lleva sin cambios desde el 29 de octubre en el tablero de pedidos.",
+        ),
+        (
+            "change",
+            json!({"event":"changed_field","field":"destino"}),
+            "Cambió el destino del pedido en el tablero de pedidos.",
+        ),
+        (
+            "semantic",
+            json!({"event":"relevant_observation","observation":{"body":"Quedó cerrado el acceso a la zona de carga"}}),
+            "En el tablero de pedidos avisan que cerraron el acceso a la zona de carga.",
+        ),
+        (
+            "operation",
+            json!({"event":"effect_unconfirmed","paused":true}),
+            "La revisión del tablero de pedidos quedó pausada hasta que podamos comprobar el efecto.",
+        ),
+    ] {
+        for succeeds in [true, false] {
+            let (db, journal, mut update) = fixture();
+            if kind != "operation" {
+                update.state = "succeeded".into();
+                update.reference.state = update.state.clone();
+            }
+            update.event_key = format!("assignment-local:{kind}:7");
+            update.code = "monitoring_local_draft".into();
+            update.reference.novelty = Some(Novelty {
+                kind: kind.into(),
+                id: 7,
+                asked: false,
+            });
+            update.observation = Some(
+                json!({"source":"Tablero de pedidos","subject":null,"advance":false,"facts":facts})
+                    .to_string(),
+            );
+            db.with_connection(|c| {
+                c.execute_batch("CREATE TABLE test_deadline_receipt(delivered INTEGER)")?;
+                Ok(())
+            })
+            .unwrap();
+            Store(db.clone()).accept(&update).unwrap();
+            let permission: guidance::GuideFactory = Arc::new(DeadlinePermission(Arc::new(
+                std::sync::atomic::AtomicBool::new(true),
+            )));
+            let render =
+                |_: &Settings, instructions: &str, input: &str, output| -> Result<String> {
+                    assert_eq!(instructions, LOCAL_NOTICE_INSTRUCTIONS);
+                    assert_eq!(output, crate::codex::ScopedOutput::Message);
+                    assert_eq!(
+                        serde_json::from_str::<serde_json::Value>(input)?["local_observation"],
+                        facts
+                    );
+                    Ok(if succeeds {
+                        json!({"message":line}).to_string()
+                    } else {
+                        "respuesta inválida".into()
+                    })
+                };
+            assert!(
+                step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission))
+                    .unwrap()
+            );
+            assert_eq!(
+                messages(&db),
+                succeeds.then_some(line).into_iter().collect::<Vec<_>>()
+            );
+        }
+    }
+}
+
+#[test]
+fn deadline_drafts_from_the_source_and_checks_permission_again_before_delivery() {
+    let message = "¿Todavía tienes que renovar el permiso? En tus Recordatorios de iCloud figura con vencimiento el 29 de octubre.";
+    let previous = "En Recordatorios de iCloud, «Preparar la mochila» sigue pendiente con fecha del 28 de octubre. ¿Pudiste hacerlo?";
+    let repeated = "En Recordatorios de iCloud, «Renovar el permiso» sigue pendiente con fecha del 29 de octubre. ¿Pudiste hacerlo?";
+    for (response, revoked) in [
+        (Some(message), false),
+        (Some(message), true),
+        (None, false),
+        (Some("¿Sigue pendiente esta tarea?"), false),
+    ] {
+        let (db, journal, mut update) = fixture();
+        update.event_key = "assignment-local:deadline:7".into();
+        update.code = "monitoring_deadline_draft".into();
+        update.state = "succeeded".into();
+        update.reference.state = update.state.clone();
+        update.reference.novelty = Some(Novelty {
+            kind: "deadline".into(),
+            id: 7,
+            asked: true,
+        });
+        update.observation = Some(json!({"source":"Recordatorios de iCloud","subject":"Renovar el permiso","date":"29/10/2026","advance":false}).to_string());
+        db.with_connection(|c| {
+            c.execute_batch("CREATE TABLE test_deadline_receipt(delivered INTEGER)")?;
+            let mut notice = update.clone();
+            for (id, state, text) in [
+                (1, "delivered", previous),
+                (2, "ready", "Aviso aún sin entregar"),
+                (3, "delivered", "Aviso de una revisión anterior"),
+                (4, "delivered", "Aviso de otro chat"),
+                (5, "delivered", "Aviso de una época anterior del chat"),
+            ] {
+                notice.event_key = format!("assignment-local:deadline:{id}");
+                notice.reference.novelty.as_mut().unwrap().id = id;
+                notice.reference.policy_revision = if id == 3 { 1 } else { update.reference.policy_revision };
+                notice.origin.conversation_id = if id == 4 { 99 } else { update.origin.conversation_id };
+                notice.origin.epoch = if id == 5 { 99 } else { update.origin.epoch };
+                c.execute(
+                    "INSERT INTO llm_execution_notices(event_key,bot_id,document,state,rendered_text)
+                     VALUES(?1,'gennie',?2,?3,?4)",
+                    params![notice.event_key, serde_json::to_string(&notice)?, state, text],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let store = Store(db.clone());
+        assert_eq!(store.recent_notice_wording(&update).unwrap(), [previous]);
+        db.with_connection(|c| {
+            c.execute("DELETE FROM llm_execution_notices WHERE state='ready'", [])?;
+            Ok(())
+        })
+        .unwrap();
+        store.accept(&update).unwrap();
+        let permitted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let owner: guidance::GuideFactory = Arc::new(DeadlinePermission(permitted.clone()));
+        let render = |_: &Settings, instructions: &str, input: &str, output| -> Result<String> {
+            assert_eq!(instructions, DEADLINE_INSTRUCTIONS);
+            assert_eq!(output, crate::codex::ScopedOutput::MessageAlternatives);
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(input)?,
+                json!({"task":"follow_up","facts":{"source":"Recordatorios de iCloud","subject":"Renovar el permiso",
+                    "deadline_local":"29/10/2026","advance":false},"recent_notice_wording":[previous]})
+            );
+            if revoked {
+                permitted.store(false, Ordering::SeqCst);
+            }
+            let response = response.ok_or("No se pudo iniciar el turno")?;
+            let primary = if response == message {
+                repeated
+            } else {
+                response
+            };
+            Ok(json!({"message":primary,"alternative": response}).to_string())
+        };
+        assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&owner)).unwrap());
+        assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&owner)).unwrap());
+        let sent = response == Some(message) && !revoked;
+        assert_eq!(
+            messages(&db),
+            sent.then_some(message).into_iter().collect::<Vec<_>>()
+        );
+        db.with_connection(|c| {
+            let delivered: bool =
+                c.query_row("SELECT delivered FROM test_deadline_receipt", [], |r| {
+                    r.get(0)
+                })?;
+            let (attempted, state): (bool, String) = c.query_row(
+                "SELECT render_attempted_at IS NOT NULL,state FROM llm_execution_notices WHERE event_key=?1",
+                [&update.event_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            assert!(attempted);
+            assert_eq!(delivered, sent);
+            assert_eq!(state, if sent { "delivered" } else { "discarded" });
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
 struct EscalationPermission(bool, bool);
 
 impl guidance::Guide for EscalationPermission {
@@ -152,13 +355,13 @@ fn escalation_fixture() -> (Database, Arc<Journal>, Update) {
 }
 
 #[test]
-fn escalation_delivers_a_local_notice_without_reserving_a_model() {
+fn escalation_stays_in_activity_without_a_draft() {
     let (db, journal, update) = escalation_fixture();
     let store = Store(db.clone());
     store.accept(&update).unwrap();
     store.accept(&update).unwrap();
     let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
-        panic!("El escalamiento se compone localmente")
+        panic!("Sin una reserva no se abre otro turno")
     };
     let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true, false));
     assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
@@ -167,16 +370,13 @@ fn escalation_delivers_a_local_notice_without_reserving_a_model() {
     assert!(
         !step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
     );
-    let delivered = messages(&db);
-    assert_eq!(delivered.len(), 1);
-    assert!(delivered[0].starts_with("Vi una novedad"));
-    assert!(!delivered[0].contains("HILO_DEL_CUARTO"));
+    assert!(messages(&db).is_empty());
     db.with_connection(|c| {
         let (state, payload, reserved): (String, Option<String>, bool) = c.query_row(
             "SELECT state,json_extract(document,'$.observation'),render_attempted_at IS NOT NULL FROM llm_execution_notices", [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        assert_eq!(state, "delivered");
+        assert_eq!(state, "discarded");
         assert_eq!(payload, None);
         assert!(!reserved);
         Ok(())
@@ -232,6 +432,112 @@ fn a_selected_escalation_with_budget_drafts_once_after_decisions() {
 }
 
 #[test]
+fn an_opportunity_summary_only_sends_the_complete_draft() {
+    for llm_budget in [false, true] {
+        let (db, journal, mut update) = escalation_fixture();
+        update.observation = Some(
+            json!({"fuente":"Recordatorios de iCloud","resumen":{"total":10,"oportunidades":[
+                {"asunto":"Cambiar el bombillo","novedad":{"notes":"Detalle de prueba"}},
+                {"asunto":"Planear las comidas"},
+                {"asunto":"Comparar presupuestos"}
+            ],"otros_asuntos":["Revisar el calendario","Preparar la instalación"]}})
+            .to_string(),
+        );
+        let store = Store(db.clone());
+        store.accept(&update).unwrap();
+        let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true, llm_budget));
+        let calls = AtomicUsize::new(0);
+        let message = "En Recordatorios de iCloud vi que tienes pendiente planear las comidas y comparar presupuestos. ¿Cuánto quieres destinar a las compras de la semana?";
+        let render = |_: &Settings, instructions: &str, input: &str, output| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            assert!(instructions.contains("único mensaje breve"));
+            assert!(input.contains("Cambiar el bombillo") && input.contains("Planear las comidas"));
+            assert_eq!(output, crate::codex::ScopedOutput::Message);
+            Ok(json!({"message":message}).to_string())
+        };
+        assert!(
+            step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
+        );
+        store.recover().unwrap();
+        store.accept(&update).unwrap();
+        assert!(
+            !step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), usize::from(llm_budget));
+        let expected = if llm_budget { vec![message] } else { vec![] };
+        assert_eq!(messages(&db), expected);
+    }
+}
+
+#[test]
+fn an_individual_opportunity_sends_contextual_help_or_stays_in_activity() {
+    for (budget, draft, expected) in [
+        (false, None, Some((None, "no estuvo disponible"))),
+        (
+            true,
+            Some("malformed"),
+            Some((Some("render_failed"), "no se confirmó")),
+        ),
+        (
+            true,
+            Some(
+                r#"{"message":"Puedo ayudarte a encontrar un servidor de estudio. ¿Qué materia te gustaría estudiar en grupo?"}"#,
+            ),
+            Some((Some("render_failed"), "no se confirmó")),
+        ),
+        (
+            true,
+            Some(
+                r#"{"message":"Vi en tus recordatorios de iCloud que buscas un servidor de estudio. ¿Qué materia te gustaría estudiar en grupo?"}"#,
+            ),
+            None,
+        ),
+    ] {
+        let (db, journal, mut update) = escalation_fixture();
+        update.observation = Some(json!({"fuente":"Recordatorios de iCloud","asunto":"Buscar un servidor de estudio",
+            "observacion":{"tipo":"appeared"},"novedad":{"title":"Buscar un servidor de estudio","notes":""}}).to_string());
+        let store = Store(db.clone());
+        store.accept(&update).unwrap();
+        let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true, budget));
+        let render = |_: &Settings, instructions: &str, input: &str, _| -> Result<String> {
+            assert!(instructions.contains("pregunta por ese criterio"));
+            assert!(input.contains("Buscar un servidor de estudio"));
+            Ok(draft.expect("Sin presupuesto no hay turno").into())
+        };
+        assert!(
+            step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
+        );
+        if let Some((code, reason)) = expected {
+            assert!(messages(&db).is_empty());
+            db.with_connection(|db| {
+                let (state, failure, notice_reason): (String, Option<String>, String) = db
+                    .query_row(
+                        "SELECT state,failure_code,notice_reason FROM llm_execution_notices",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )?;
+                assert_eq!(state, "discarded");
+                assert_eq!(failure.as_deref(), code);
+                assert!(notice_reason.contains(reason));
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            let delivered = messages(&db);
+            assert_eq!(delivered.len(), 1);
+            assert_eq!(
+                delivered[0]
+                    .to_lowercase()
+                    .matches("recordatorios de icloud")
+                    .count(),
+                1
+            );
+            assert!(delivered[0].contains("¿Qué materia te gustaría estudiar en grupo?"));
+        }
+    }
+}
+
+#[test]
 fn unavailable_or_interrupted_escalation_never_replays_the_bot_turn() {
     let (db, journal, update) = escalation_fixture();
     let store = Store(db.clone());
@@ -259,31 +565,6 @@ fn unavailable_or_interrupted_escalation_never_replays_the_bot_turn() {
     let allowed: guidance::GuideFactory = Arc::new(EscalationPermission(true, true));
     assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&allowed)).unwrap());
     assert!(messages(&db).is_empty());
-}
-
-#[test]
-fn controlled_read_failure_does_not_claim_execution_was_paused_or_not_sent() {
-    let (_, _, mut update) = fixture();
-    update.state = "rejected".into();
-    update.reference.state = "rejected".into();
-    update.code = "controlled_read_failed".into();
-    let text = update.fallback();
-    assert!(text.contains("lectura no se completó"));
-    assert!(!text.contains("pausada"));
-    assert!(!text.contains("no se envió"));
-}
-
-#[test]
-fn unavailable_source_explains_why_this_occurrence_was_skipped() {
-    let (_, _, mut update) = fixture();
-    update.state = "skipped".into();
-    update.reference.state = "skipped".into();
-    update.code = "preflight_unavailable".into();
-    assert!(
-        update
-            .fallback()
-            .contains("La fuente no estuvo disponible para esta ocurrencia.")
-    );
 }
 
 #[test]
@@ -375,7 +656,7 @@ fn failed_delivery_rolls_back_message_and_reuses_ready_text_without_more_inferen
     assert_eq!(messages(&db).len(), 1);
 }
 #[test]
-fn interrupted_or_invalid_render_uses_fixed_bot_facts_without_copying_observation() {
+fn interrupted_or_invalid_render_does_not_send_a_fallback() {
     for interrupted in [false, true] {
         let (db, journal, update) = fixture();
         let store = Store(db.clone());
@@ -391,9 +672,7 @@ fn interrupted_or_invalid_render_uses_fixed_bot_facts_without_copying_observatio
         };
         step(&db, journal.as_ref(), &render).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), usize::from(!interrupted));
-        let text = messages(&db).pop().unwrap();
-        assert!(text.contains("no confirmar") || text.contains("No se pudo confirmar"));
-        assert!(!text.contains("OBSERVATION_NOT_A_MESSAGE"));
+        assert!(messages(&db).is_empty());
         assert!(!step(&db, journal.as_ref(), &render).unwrap());
     }
 }
@@ -428,7 +707,7 @@ fn invalid_origin_is_discarded_before_render_and_inconsistent_facts_are_rejected
 }
 
 #[test]
-fn shutdown_retains_interrupted_render_for_delivery_without_a_second_model_call() {
+fn shutdown_records_interrupted_render_without_a_second_model_call() {
     let (db, journal, update) = fixture();
     let store = Store(db.clone());
     store.accept(&update).unwrap();
@@ -463,7 +742,7 @@ fn shutdown_retains_interrupted_render_for_delivery_without_a_second_model_call(
         .unwrap()
     );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(messages(&db).len(), 1);
+    assert!(messages(&db).is_empty());
 }
 
 #[test]

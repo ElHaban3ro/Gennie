@@ -82,6 +82,7 @@ const VOICE_PROFILE: &str = "gennie_voice";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScopedOutput {
     Message,
+    MessageAlternatives,
     BuildReview,
 }
 impl ScopedOutput {
@@ -89,6 +90,10 @@ impl ScopedOutput {
         match self {
             Self::Message => {
                 json!({"type":"object","properties":{"message":{"type":"string"}},"required":["message"],"additionalProperties":false})
+            }
+            Self::MessageAlternatives => {
+                json!({"type":"object","properties":{"message":{"type":"string"},"alternative":{"type":"string"}},
+                    "required":["message","alternative"],"additionalProperties":false})
             }
             Self::BuildReview => json!({"type":"object","properties":{
                 "decision":{"type":"string","enum":["continue","missing_capability","user_action"]},

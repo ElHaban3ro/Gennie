@@ -1,6 +1,6 @@
-//! Avisos deterministas de hechos locales. Se persisten junto con el hecho que los origina.
+//! Hechos locales persistidos junto con el aviso que redactará el Asistente.
 use super::{
-    notices::{Notice, Template},
+    notices::{Notice, NoticeDraft, Template},
     schedule, store,
 };
 use crate::monitoring::{Condition, Monitoring, Outcome, TemplateStyle};
@@ -9,17 +9,21 @@ use gennie_db::{SqliteConnection, params};
 use serde_json::{Value, json};
 
 enum Fact {
-    Deadline {
-        id: i64,
-        due: String,
-        advance: bool,
-        subject: Option<String>,
-    },
+    Deadline(Deadline),
     Empty(i64, String),
-    Inactivity(i64, String),
+    Inactivity(i64, String, Vec<String>),
     Change(i64, String),
-    Semantic(i64),
+    Semantic(i64, Option<Value>),
     Operation(&'static str),
+}
+
+pub(crate) struct Deadline {
+    pub id: i64,
+    pub due: String,
+    pub advance: bool,
+    pub subject: Option<String>,
+    pub day: Option<String>,
+    pub subject_field: Option<String>,
 }
 
 fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
@@ -45,67 +49,64 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
             .strftime("%d/%m/%Y %H:%M:%S")
             .to_string())
     };
-    let (kind, fact_id, sentence, question) = match fact {
-        Fact::Deadline {
-            id,
-            due,
-            advance,
-            subject,
-        } => {
-            let subject = subject.map_or_else(
-                || "Un recordatorio pendiente".into(),
-                |title| format!("«{title}»"),
-            );
-            let verb = if advance { "vence" } else { "venció" };
-            (
-                "deadline",
-                id,
-                format!("{subject} {verb} el {}.", civil(&due)?),
-                " ¿Sigue pendiente esta tarea?",
-            )
-        }
-        Fact::Empty(fact, field) => (
-            "content",
-            fact,
-            format!("El campo «{field}» está vacío."),
-            " ¿Quieres completar ese campo?",
-        ),
-        Fact::Inactivity(fact, since) => (
-            "content",
-            fact,
-            format!(
-                "Sin cambios observados desde el {} en los campos de seguimiento.",
-                civil(&since)?
-            ),
-            " ¿Quieres revisar esta entrada?",
-        ),
-        Fact::Change(event, field) => (
-            "change",
-            event,
-            format!("Observé un cambio en el campo «{field}»."),
-            " ¿Quieres revisar ese cambio?",
-        ),
-        Fact::Semantic(event) => (
-            "semantic",
-            event,
-            "Encontré un mensaje que coincide con lo que estamos siguiendo.".into(),
-            " ¿Quieres revisar esa novedad?",
-        ),
-        Fact::Operation(text) => ("operation", run, text.into(), ""),
+    let mut draft = NoticeDraft {
+        source: plan.source.name.clone(),
+        subject: None,
+        date: None,
+        advance: false,
+        facts: None,
     };
-    let asked = plan.template_style == Some(TemplateStyle::Question) && !question.is_empty();
+    let (kind, fact_id) = match fact {
+        Fact::Deadline(deadline) => {
+            draft.date = Some(match deadline.day {
+                Some(day) => day
+                    .parse::<jiff::civil::Date>()?
+                    .strftime("%d/%m/%Y")
+                    .to_string(),
+                None => civil(&deadline.due)?,
+            });
+            draft.subject = deadline.subject.filter(|_| {
+                !plan.guide_authorized()
+                    || deadline
+                        .subject_field
+                        .as_ref()
+                        .is_some_and(|field| plan.share_with_guide.contains(field))
+            });
+            draft.advance = deadline.advance;
+            ("deadline", deadline.id)
+        }
+        Fact::Empty(id, field) => {
+            draft.facts = Some(json!({"event":"empty_field","field":field}));
+            ("content", id)
+        }
+        Fact::Inactivity(id, since, fields) => {
+            draft.facts =
+                Some(json!({"event":"inactivity","since":civil(&since)?,"fields":fields}));
+            ("content", id)
+        }
+        Fact::Change(id, field) => {
+            draft.facts = Some(json!({"event":"changed_field","field":field}));
+            ("change", id)
+        }
+        Fact::Semantic(id, context) => {
+            draft.facts = Some(json!({"event":"relevant_observation","observation":context}));
+            ("semantic", id)
+        }
+        Fact::Operation(code) => {
+            draft.facts = Some(json!({"event":code,"paused":true}));
+            ("operation", run)
+        }
+    };
+    let asked = plan.template_style == Some(TemplateStyle::Question) && kind != "operation";
     let title = policy.assignment.document.title;
-    let text = format!(
-        "Encargo «{title}». {sentence}{}",
-        if asked { question } else { "" }
-    );
     let notice = Notice {
         guidance: None,
         template: Some(Template {
             kind: kind.into(),
             id: fact_id,
             asked,
-            text,
+            text: String::new(),
+            draft: Some(draft),
         }),
         event_key: format!("assignment-local:{kind}:{fact_id}"),
         destination,
@@ -146,7 +147,11 @@ pub(super) fn queue_observation(db: &SqliteConnection, run: i64, plan: &Monitori
         let fact = if kind == "empty_field" {
             Fact::Empty(id, serde_json::from_str::<Vec<String>>(&fields)?.join(", "))
         } else {
-            Fact::Inactivity(id, since.ok_or("Falta la referencia de inactividad")?)
+            Fact::Inactivity(
+                id,
+                since.ok_or("Falta la referencia de inactividad")?,
+                serde_json::from_str(&fields)?,
+            )
         };
         queue(db, run, fact)?;
     }
@@ -163,46 +168,82 @@ pub(super) fn queue_observation(db: &SqliteConnection, run: i64, plan: &Monitori
     Ok(())
 }
 
-pub(crate) fn queue_deadline(
-    db: &SqliteConnection,
-    run: i64,
-    id: i64,
-    due: String,
-    advance: bool,
-    subject: Option<String>,
-) -> Result<()> {
-    queue(
-        db,
-        run,
-        Fact::Deadline {
-            id,
-            due,
-            advance,
-            subject,
-        },
-    )
+pub(crate) fn queue_deadline(db: &SqliteConnection, run: i64, deadline: Deadline) -> Result<()> {
+    queue(db, run, Fact::Deadline(deadline))
 }
 
-pub(crate) fn queue_semantic(db: &SqliteConnection, run: i64, event: i64) -> Result<()> {
-    queue(db, run, Fact::Semantic(event))
+pub(crate) fn queue_semantic(
+    db: &SqliteConnection,
+    run: i64,
+    event: i64,
+    context: Option<Value>,
+) -> Result<()> {
+    queue(db, run, Fact::Semantic(event, context))
 }
 
 pub(super) fn queue_operation(db: &SqliteConnection, run: i64, code: &str) -> Result<()> {
-    let text = match code {
-        "preflight_failed" => "La comprobación de la fuente falló y la revisión quedó pausada.",
-        "rejected_before_effect" => "La fuente rechazó la revisión y el encargo quedó pausado.",
-        "effect_unconfirmed" => {
-            "La revisión quedó pausada. Comprueba el intento antes de reactivarla."
-        }
+    let kind = match code {
+        "preflight_failed" => "source_check_failed",
+        "rejected_before_effect" => "source_rejected_review",
+        "effect_unconfirmed" => "effect_unconfirmed",
         _ => return Ok(()),
     };
-    queue(db, run, Fact::Operation(text))
+    queue(db, run, Fact::Operation(kind))
 }
 
 pub(super) fn pending(db: &SqliteConnection) -> Result<Option<Notice>> {
-    let text:Option<String> = db.prepare("SELECT document FROM assignment_monitoring_notices WHERE state='pending' ORDER BY created_at,event_key LIMIT 1")?
+    let text:Option<String> = db.prepare("SELECT document FROM assignment_monitoring_notices WHERE state='pending' AND drafting=0 ORDER BY created_at,event_key LIMIT 1")?
         .query_map([],|r|r.get(0))?.next().transpose()?;
     Ok(text.map(|body| serde_json::from_str(&body)).transpose()?)
+}
+
+/// Confirma la salida de la cola del Runner dentro de la transacción de entrada del bot.
+pub fn draft_handoff(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
+    if notice
+        .template
+        .as_ref()
+        .and_then(|t| t.draft.as_ref())
+        .is_none()
+        || !permitted(db, notice)?
+    {
+        return Ok(false);
+    }
+    Ok(db.execute(
+        "UPDATE assignment_monitoring_notices SET drafting=1 WHERE event_key=?1 AND state='pending'",
+        [&notice.event_key],
+    )? == 1)
+}
+
+pub fn draft_notice(db: &SqliteConnection, key: &str) -> Result<Option<Notice>> {
+    let document: Option<String> = db.prepare(
+        "SELECT document FROM assignment_monitoring_notices WHERE event_key=?1 AND drafting=1 AND state='pending'",
+    )?.query_map([key], |row| row.get(0))?.next().transpose()?;
+    Ok(document
+        .map(|text| serde_json::from_str(&text))
+        .transpose()?)
+}
+
+pub fn finish_local_draft(db: &SqliteConnection, key: &str, delivered: bool) -> Result<()> {
+    let notice = draft_notice(db, key)?.ok_or("Falta el aviso pendiente de redacción")?;
+    confirm(db, &notice, delivered)
+}
+
+pub fn reserve_local_draft(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
+    let policy = store::version(db, &notice.policy_id, notice.policy_revision)?;
+    let limit = policy
+        .assignment
+        .document
+        .monitoring
+        .and_then(|plan| plan.inference_budget)
+        .and_then(|budget| budget.llm_per_day);
+    if !crate::monitoring::inference::local_draft_allowed(db, &notice.instance_id, limit)? {
+        return Ok(false);
+    }
+    Ok(db.execute(
+        "UPDATE assignment_monitoring_notices SET draft_attempt_day=date('now')
+         WHERE event_key=?1 AND drafting=1 AND state='pending' AND draft_attempt_day IS NULL",
+        [&notice.event_key],
+    )? == 1)
 }
 
 pub(super) fn confirm(db: &SqliteConnection, notice: &Notice, delivered: bool) -> Result<()> {
@@ -251,6 +292,13 @@ pub fn permitted(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
             return Ok(false);
         };
         if !plan.guide_authorized() {
+            return Ok(false);
+        }
+        if template.kind == "deadline"
+            && template.draft.as_ref().is_some_and(|draft| draft.subject.is_some()
+                || plan.conditions.iter().any(|condition| matches!(condition,
+                    Condition::Deadline { due_at_field, .. } if plan.share_with_guide.contains(due_at_field))))
+        {
             return Ok(false);
         }
         plan.revoke_guide();

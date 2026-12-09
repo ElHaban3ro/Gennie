@@ -63,7 +63,8 @@ pub fn build_messages(
         Ok(Some(messages))
     })
 }
-pub(crate) fn context(db: &Database, origin: &Origin) -> Result<Option<Vec<ContextMessage>>> {
+/// Devuelve el contexto acotado del origen vigente sin activar su conversación.
+pub fn context(db: &Database, origin: &Origin) -> Result<Option<Vec<ContextMessage>>> {
     origin.validate()?;
     db.with_connection(|c| {
         if origin_in(c, origin.conversation_id)?.as_ref() != Some(origin) { return Ok(None); }

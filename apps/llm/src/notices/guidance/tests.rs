@@ -86,7 +86,7 @@ fn a_decisions_intervention_reserves_one_turn_only_to_draft_its_notice() {
 }
 
 #[test]
-fn an_abrupt_question_uses_a_friendly_notice_with_context() {
+fn an_invalid_question_stays_in_activity_without_a_fixed_reply() {
     for draft in [
         "¿En qué zona necesitas el servicio?",
         "Vi lo del aseo. ¿Qué tipo de ayuda necesitas y en qué zona?",
@@ -100,9 +100,7 @@ fn an_abrupt_question_uses_a_friendly_notice_with_context() {
             Ok(json!({"message":draft}).to_string())
         };
         assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
-        let messages = crate::notices::tests::messages(&db);
-        assert!(messages[0].starts_with("Vi «Buscar un servicio de aseo». Si quieres"));
-        assert!(!messages[0].contains("Guía"));
+        assert!(crate::notices::tests::messages(&db).is_empty());
     }
 }
 
@@ -119,7 +117,10 @@ fn decisions_is_the_only_classifier_and_silence_never_reserves_a_draft() {
             assert_eq!(output, crate::codex::ScopedOutput::Message);
             assert_eq!(serde_json::from_str::<Value>(input)?["action"], action);
             Ok((
-                json!({"message":"Texto según la decisión"}).to_string(),
+                json!({"message":if action == "ask" {
+                    "Puedo ayudarte a revisar ese pendiente. ¿Qué parte quieres resolver primero?"
+                } else { "Texto según la decisión" }})
+                .to_string(),
                 crate::codex::ReportedTokens {
                     input: Some(200),
                     output: Some(30),
@@ -220,7 +221,7 @@ fn unavailable_invalid_failed_or_interrupted_guidance_keeps_results_without_retr
 }
 
 #[test]
-fn operational_uncertainty_bypasses_the_contextual_filter_and_never_calls_the_guide() {
+fn legacy_operational_uncertainty_is_drafted_without_calling_the_guide() {
     let (db, journal, mut update) = fixture();
     update.state = "uncertain".into();
     update.reference.state = "uncertain".into();
@@ -231,7 +232,11 @@ fn operational_uncertainty_bypasses_the_contextual_filter_and_never_calls_the_gu
     step_with_guide(
         &db,
         journal.as_ref(),
-        &|_, _, _, _| panic!("El aviso operativo debe usar texto local"),
+        &|_, instructions, input, _| {
+            assert_eq!(instructions, super::super::INSTRUCTIONS);
+            assert!(input.contains("effect_unconfirmed"));
+            Ok(json!({"message":"La revisión del buzón quedó pausada porque falta comprobar el resultado."}).to_string())
+        },
         &|| false,
         Some(&guide),
     )
@@ -570,6 +575,17 @@ fn reopening_an_interrupted_valuation_keeps_advice_without_another_inference() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+fn reserve_fixture_draft(store: &Store, update: &Update) {
+    let guide = factory(Arc::new(AtomicUsize::new(0)), Some(response_for("notify")));
+    let invocation = guide.prepare(update).unwrap();
+    store.reserve_guide(update, &invocation).unwrap();
+    store
+        .finish_guide(update, Some(&advice(response_for("notify")).unwrap()), 1)
+        .unwrap();
+    let bot = employees::load(&store.0, employees::Role::Bot).unwrap();
+    assert!(store.reserve_contextual_draft(update, &bot).unwrap());
+}
+
 #[test]
 fn prepared_messages_revalidate_policy_without_preparing_a_model_even_after_recovery() {
     for permitted in [false, true] {
@@ -577,6 +593,7 @@ fn prepared_messages_revalidate_policy_without_preparing_a_model_even_after_reco
         let store = Store(db.clone());
         store.accept(&update).unwrap();
         store.next().unwrap();
+        reserve_fixture_draft(&store, &update);
         store
             .decide(
                 &update,
@@ -633,6 +650,7 @@ fn permission_read_failure_keeps_prepared_text_for_a_later_check_without_inferen
     let store = Store(db.clone());
     store.accept(&update).unwrap();
     store.next().unwrap();
+    reserve_fixture_draft(&store, &update);
     store
         .decide(
             &update,

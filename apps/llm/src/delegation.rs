@@ -240,8 +240,8 @@ impl Receiver {
         let _ = self.0.wake.try_send(());
     }
     pub fn accept_execution_notice(&self, update: &crate::notices::Update) -> Result<()> {
-        if update.is_escalation() {
-            return Err("El escalamiento requiere comprobar el permiso de Encargos".into());
+        if update.is_escalation() || update.is_local_draft() {
+            return Err("El aviso de seguimiento requiere comprobar el permiso de Encargos".into());
         }
         self.accept_notice_when(update, |_| Ok(true)).map(|_| ())
     }
@@ -253,6 +253,17 @@ impl Receiver {
     ) -> Result<bool> {
         if !update.is_escalation() {
             return Err("El recibo no corresponde a un escalamiento de Encargos".into());
+        }
+        self.accept_notice_when(update, permitted)
+    }
+
+    pub fn accept_execution_draft(
+        &self,
+        update: &crate::notices::Update,
+        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
+    ) -> Result<bool> {
+        if !update.is_local_draft() {
+            return Err("El aviso no corresponde a un hecho para redactar".into());
         }
         self.accept_notice_when(update, permitted)
     }
@@ -280,25 +291,11 @@ impl Receiver {
         }
         Ok(accepted)
     }
-    pub fn deliver_execution_template(
+    pub fn legacy_execution_template_receipt(
         &self,
         update: &crate::notices::Update,
-        permitted: impl FnOnce(&gennie_db::SqliteConnection) -> Result<bool>,
     ) -> Result<bool> {
-        let accepting = self
-            .0
-            .accepting
-            .lock()
-            .map_err(|_| "Entrada del bot inválida")?;
-        if !*accepting {
-            return Err("El bot se está cerrando".into());
-        }
-        let journal = self
-            .0
-            .journal
-            .as_deref()
-            .ok_or("El bot no tiene diario de conversaciones")?;
-        crate::notices::Store(self.0.store.0.clone()).deliver_template(update, journal, permitted)
+        crate::notices::Store(self.0.store.0.clone()).legacy_template_receipt(update)
     }
     pub fn origin(&self, conversation: i64) -> Result<Option<Origin>> {
         let accepting = self
@@ -379,7 +376,11 @@ pub(crate) fn validate_rendered_with_limit(text: &str, max_characters: usize) ->
     }
     let output: Output =
         serde_json::from_str(text).map_err(|_| "Respuesta de mediación no válida")?;
-    let message = output.message.trim();
+    validate_message_body(&output.message, max_characters)
+}
+
+pub(crate) fn validate_message_body(message: &str, max_characters: usize) -> Result<String> {
+    let message = message.trim();
     if message.is_empty()
         || message.chars().count() > max_characters
         || message

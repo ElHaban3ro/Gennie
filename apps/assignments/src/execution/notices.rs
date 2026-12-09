@@ -1,5 +1,8 @@
 //! Outbox de hechos de ejecución; el bot decide su redacción y posee la entrega al chat.
-pub use super::templates::permitted as template_permitted;
+pub use super::templates::{
+    draft_handoff, draft_notice, finish_local_draft, permitted as template_permitted,
+    reserve_local_draft,
+};
 use super::*;
 use gennie_db::{SqliteConnection, params};
 
@@ -74,7 +77,21 @@ pub struct Template {
     pub kind: String,
     pub id: i64,
     pub asked: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft: Option<NoticeDraft>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NoticeDraft {
+    pub source: String,
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    pub advance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub facts: Option<Value>,
 }
 impl Notice {
     pub fn validate(&self) -> Result<()> {
@@ -105,11 +122,26 @@ impl Notice {
                 || self.guidance.is_some()
                 || self.observation.is_some()
                 || self.observation_truncated
-                || template.text.trim().is_empty()
+                || (template.draft.is_none() && template.text.trim().is_empty())
                 || template.text.chars().count() > 1000
                 || template.text.contains('\0')
+                || (template.kind != "operation" && self.state != "succeeded")
             {
                 return Err("La plantilla de seguimiento no es válida".into());
+            }
+            if let Some(draft) = &template.draft {
+                crate::text(&draft.source, 200, "Fuente del vencimiento")?;
+                if let Some(date) = &draft.date {
+                    crate::text(date, 32, "Fecha del vencimiento")?;
+                }
+                if (template.kind == "deadline") != draft.date.is_some()
+                    || (draft.date.is_none() && !draft.facts.as_ref().is_some_and(Value::is_object))
+                {
+                    return Err("El aviso no identifica el hecho observado".into());
+                }
+                if let Some(subject) = &draft.subject {
+                    crate::text(subject, 120, "Asunto del vencimiento")?;
+                }
             }
             format!("assignment-local:{}:{}", template.kind, template.id)
         } else {

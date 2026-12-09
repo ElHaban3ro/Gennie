@@ -73,6 +73,28 @@ pub enum EscalationResult {
 pub trait Guide: Send + Sync {
     fn prepare(&self, update: &Update) -> Result<GuideInvocation>;
     fn permitted(&self, update: &Update) -> Result<bool>;
+    fn local_draft_permitted(
+        &self,
+        _db: &gennie_db::SqliteConnection,
+        _update: &Update,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+    fn reserve_local_notice(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &Update,
+    ) -> Result<bool> {
+        self.local_draft_permitted(db, update)
+    }
+    fn finish_local_draft(
+        &self,
+        _db: &gennie_db::SqliteConnection,
+        _update: &Update,
+        _delivered: bool,
+    ) -> Result<()> {
+        Ok(())
+    }
     fn escalation_permitted(
         &self,
         _db: &gennie_db::SqliteConnection,
@@ -245,27 +267,15 @@ impl Candidate {
                 "La observación quedó registrada. El seguimiento de ese mismo asunto todavía no corresponde.",
             );
         }
-        let subject = &self.subject;
-        let message = match self.action {
-            Action::Record => {
-                return Decision::record(
-                    "Decisions eligió conservar la observación sin enviar un aviso.",
-                );
-            }
-            Action::Notify => {
-                format!("Hay una novedad sobre {subject}. Dejé el detalle en Actividad.")
-            }
-            Action::Ask => format!(
-                "Vi {subject}. Si quieres, te ayudo a avanzar. ¿Qué te gustaría aclarar primero?"
-            ),
-            Action::OfferHelp => {
-                format!("Vi {subject}. ¿Te gustaría que te ayude con el siguiente paso?")
-            }
-        };
+        if self.action == Action::Record {
+            return Decision::record(
+                "Decisions eligió conservar la observación sin enviar un aviso.",
+            );
+        }
         Decision {
             action: self.action,
             reason: "Decisions seleccionó la intervención.".into(),
-            message: Some(message),
+            message: None,
             follow_up_to: prior.map(|notice| notice.root_run_id),
         }
     }
@@ -379,7 +389,7 @@ pub(super) fn step(
             ));
         };
         let mut decision = candidate.notice(&interventions);
-        if decision.message.is_none() {
+        if decision.action == Action::Record {
             return Ok(decision);
         }
         if closing() || !guide.permitted(update)? {
@@ -403,7 +413,11 @@ pub(super) fn step(
             super::validate_proactive_draft(&text, candidate.action == Action::Ask)
         }) {
             Ok(text) => decision.message = Some(text),
-            Err(_) => draft_failure = Some("render_failed"),
+            Err(_) => {
+                draft_failure = Some("render_failed");
+                decision =
+                    Decision::record("La redacción falló. La observación quedó en Actividad.");
+            }
         }
         draft = Some((
             i64::try_from(began.elapsed().as_millis()).unwrap_or(i64::MAX),

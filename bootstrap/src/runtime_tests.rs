@@ -1966,6 +1966,7 @@ fn execution_template_reuses_the_origin_receipt_after_ack_loss_and_reopen() {
             id: 1,
             asked: true,
             text: question.into(),
+            draft: None,
         }),
     };
     backend.state.db.with_connection(|c| {
@@ -1980,6 +1981,17 @@ fn execution_template_reuses_the_origin_receipt_after_ack_loss_and_reopen() {
             identity_key,condition_index,kind,fields) VALUES(1,1,1,1,'a',0,'empty_field','[\"description\"]')",[])?;
         tx.execute("INSERT INTO assignment_monitoring_notices(event_key,run_id,document) VALUES(?1,1,?2)",
             gennie_db::params![notice.event_key,serde_json::to_string(&notice)?])?;
+        let saved = crate::executions::notice_update(&notice)?;
+        let journal = PresenceModule::default().conversation_journal(backend.state.db.clone());
+        assert!(journal.deliver_execution_notice(&tx, &saved, question)?);
+        tx.execute("INSERT INTO llm_execution_notices(event_key,bot_id,document,state,rendered_text,notice_action)
+            VALUES(?1,'gennie',?2,'delivered',?3,'notify')",
+            gennie_db::params![saved.event_key,serde_json::to_string(&saved)?,question])?;
+        let mut unsent = notice.clone();
+        unsent.event_key = "assignment-local:content:2".into();
+        unsent.template.as_mut().unwrap().id = 2;
+        tx.execute("INSERT INTO assignment_monitoring_notices(event_key,run_id,document) VALUES(?1,1,?2)",
+            gennie_db::params![unsent.event_key,serde_json::to_string(&unsent)?])?;
         tx.execute_batch("CREATE TRIGGER lose_template_ack BEFORE UPDATE ON assignment_monitoring_notices
             WHEN NEW.state='delivered' BEGIN SELECT RAISE(ABORT,'fixture ACK loss'); END;
             UPDATE modules SET active=1 WHERE name IN ('assignments','llm');")?;
@@ -1996,6 +2008,8 @@ fn execution_template_reuses_the_origin_receipt_after_ack_loss_and_reopen() {
                 AND (SELECT count(*) FROM llm_execution_notices WHERE event_key=?1 AND state='delivered'
                     AND render_attempted_at IS NULL AND guide_state='not_requested' AND rendered_text=?3)=1
                 AND (SELECT count(*) FROM presence_execution_messages)=1
+                AND (?2='pending' OR (SELECT state FROM assignment_monitoring_notices
+                    WHERE event_key='assignment-local:content:2')='discarded')
                 AND (SELECT count(*) FROM codex_conversation)=0",
                 gennie_db::params![notice.event_key,outbox_state,question], |r| r.get::<_,bool>(0))?)).unwrap();
             if ready {
@@ -2050,6 +2064,7 @@ fn seed_composed_monitoring(
     guide_enabled: bool,
     criteria: &str,
     body: &str,
+    item_title: Option<&str>,
 ) -> i64 {
     fixture.seed_selection();
     let mut backend = fixture.open();
@@ -2060,19 +2075,41 @@ fn seed_composed_monitoring(
         let mut profile =
             gennie_employees::load(&backend.state.db, gennie_employees::Role::Guide).unwrap();
         profile.enabled = true;
+        if item_title.is_some() {
+            profile.provider = "openai_decisions".into();
+            profile.model = "gpt-6-luna".into();
+        }
         gennie_employees::save(&backend.state.db, &profile).unwrap();
     }
     let origin = gennie_presence::delegation::origin(&backend.state.db, conversation)
         .unwrap()
         .unwrap();
+    let source_name = if item_title.is_some() {
+        "Recordatorios de iCloud"
+    } else {
+        "Fuente ficticia"
+    };
+    let (condition, share, observation) = if let Some(title) = item_title {
+        (
+            serde_json::json!({"kind":"relevant_item","subject_field":"title","watch_fields":["title","notes"],"criteria":criteria}),
+            serde_json::json!(["title", "notes"]),
+            serde_json::json!({"fields":{"title":title,"notes":body},"trigger":"appeared"}),
+        )
+    } else {
+        (
+            serde_json::json!({"kind":"important_message","body_field":"body","criteria":criteria}),
+            serde_json::json!(["body"]),
+            serde_json::json!({"body":body}),
+        )
+    };
     let document = serde_json::from_value(serde_json::json!({
         "title":"Novedades de prueba","description":"Revisar los mensajes","kind":"goal",
         "priority":"normal","status":"active","timezone":"America/Bogota","preparation":{"interval_minutes":1,"rationale":"Revisión controlada"},
         "method":{"plugin_id":"fixture","functions":["read"]},
         "authorization":{"scope":"Lista ficticia","allowed_routes":["http"]},
-        "monitoring":{"version":"v1","source":{"name":"Fuente ficticia","scope":"Lista ficticia","identity_field":"id","arguments":{}},
-            "conditions":[{"kind":"important_message","body_field":"body","criteria":criteria}],
-            "options":["record","notify_template","escalate"],"destination":"chat","share_with_guide":["body"]}
+        "monitoring":{"version":"v1","source":{"name":source_name,"scope":"Lista ficticia","identity_field":"id","arguments":{}},
+            "conditions":[condition],
+            "options":["record","notify_template","escalate"],"destination":"chat","share_with_guide":share}
     })).unwrap();
     let assignment = backend
         .assignments
@@ -2099,7 +2136,7 @@ fn seed_composed_monitoring(
         tx.execute("INSERT INTO assignment_monitoring_events(id,policy_id,run_id,instance_id,observation_key,condition_index,identity_key,kind)
             VALUES(1,'monitoring-policy',1,?1,'fixture-observation',0,'fixture-message','semantic')",[&assignment.instance_id])?;
         tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,context)
-            VALUES(1,'evaluation','pending',?1)",[serde_json::json!({"body":body}).to_string()])?;
+            VALUES(1,'evaluation','pending',?1)",[observation.to_string()])?;
         tx.execute("UPDATE modules SET active=1 WHERE name IN ('assignments','llm','proactivity')",[])?;
         tx.commit()?;
         Ok(())
@@ -2116,6 +2153,7 @@ fn monitoring_queue_uses_the_composed_guide_and_records_when_it_is_unavailable()
         false,
         "Revisar mensajes urgentes",
         "mensaje ficticio",
+        None,
     );
     let mut backend = fixture.open();
     let control = backend.execution_control.as_ref().unwrap();
@@ -2153,18 +2191,149 @@ fn monitoring_queue_uses_the_composed_guide_and_records_when_it_is_unavailable()
 }
 
 #[test]
-#[ignore = "Consume una decisión Jev y hasta un turno aislado de Codex con contenido ficticio y base temporal"]
+#[ignore = "Usa dos turnos aislados de Codex con datos ficticios y Telegram desactivado"]
+fn real_deadline_reaches_the_origin_as_a_contextual_message() {
+    let fixture = Fixture::new();
+    let tasks = ["Renovar el permiso", "Preparar la mochila"];
+    let origin =
+        seed_composed_monitoring(&fixture, false, "Ayudar con pendientes", "", Some(tasks[0]));
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        let tx = c.transaction()?;
+        let deadline = serde_json::json!({"kind":"deadline","due_at_field":"due_at",
+            "status_field":"status","pending_value":"pending"});
+        tx.execute("UPDATE assignment_execution_versions SET document=json_set(document,
+            '$.assignment.document.monitoring.conditions[#]',json(?1),
+            '$.assignment.document.monitoring.share_with_guide[#]','due_at',
+            '$.assignment.document.monitoring.template_style','question')",
+            [deadline.to_string()])?;
+        tx.execute("UPDATE assignments SET document=(SELECT json_extract(document,'$.assignment.document')
+            FROM assignment_execution_versions WHERE policy_id='monitoring-policy')", [])?;
+        tx.execute("DELETE FROM assignment_monitoring_work", [])?;
+        tx.execute("DELETE FROM assignment_monitoring_events", [])?;
+        tx.execute("UPDATE modules SET active=1 WHERE name='plugins'", [])?;
+        for task in tasks {
+            tx.execute("INSERT INTO assignment_monitoring_deadlines(
+                policy_id,policy_revision,assignment_revision,stream,identity_key,condition_index,
+                source_run_id,due_at,observed_at,valid_until,active,subject,due_on,subject_field)
+                SELECT id,revision,1,'read',?1,1,1,'2026-10-30T05:00:00Z',
+                  strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 second'),strftime('%Y-%m-%dT%H:%M:%fZ','now','+5 minutes'),
+                  1,?1,'2026-10-29','title' FROM assignment_execution_policies", [task])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }).unwrap();
+    db.close().unwrap();
+
+    let mut backend = fixture.open();
+    let start = std::time::Instant::now();
+    let receipts = loop {
+        let rows = backend.state.db.with_connection(|c| {
+            let mut query = c.prepare("SELECT a.state,l.state,l.rendered_text,l.failure_code,l.render_attempted_at IS NOT NULL,
+                l.guide_attempted_at IS NOT NULL
+                FROM assignment_monitoring_notices a JOIN llm_execution_notices l USING(event_key)
+                WHERE a.state IN ('delivered','discarded') ORDER BY event_key")?;
+            Ok(query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,
+                r.get::<_,Option<String>>(2)?,r.get::<_,Option<String>>(3)?,r.get::<_,bool>(4)?,r.get::<_,bool>(5)?)))?
+                .collect::<std::result::Result<Vec<_>,_>>()?)
+        }).unwrap();
+        if rows.len() == tasks.len() {
+            break rows;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(90),
+            "El aviso no se confirmó"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let wording: Vec<String> = receipts
+        .into_iter()
+        .map(|receipt| {
+            assert_eq!(
+                (&*receipt.0, &*receipt.1, receipt.3, receipt.4, receipt.5),
+                ("delivered", "delivered", None, true, false)
+            );
+            let text = receipt.2.unwrap();
+            println!("Aviso ficticio: {text}");
+            assert!(text.to_lowercase().contains("recordatorios de icloud"));
+            text
+        })
+        .collect();
+    for subject in ["el permiso", "la mochila"] {
+        assert_eq!(
+            wording
+                .iter()
+                .filter(|text| text.to_lowercase().contains(subject))
+                .count(),
+            1
+        );
+    }
+    let question = |index: usize| {
+        wording[index]
+            .split_once('¿')
+            .unwrap()
+            .1
+            .split_once('?')
+            .unwrap()
+            .0
+    };
+    assert_ne!(question(0), question(1));
+    let opening = |index: usize| {
+        wording[index]
+            .split_whitespace()
+            .take(3)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    assert_ne!(opening(0), opening(1));
+    let question_position = |index: usize| {
+        let text = wording[index].trim();
+        (text.starts_with('¿'), text.ends_with('?'))
+    };
+    assert_ne!(question_position(0), question_position(1));
+    let page = chat_page(&backend.state.db, None).unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .filter(|m| m.conversation_id == origin.to_string()
+                && wording.contains(&m.message.text)
+                && m.execution.as_ref().is_some_and(|e| e
+                    .novelty
+                    .as_ref()
+                    .is_some_and(|n| n.kind == "deadline" && n.asked)))
+            .count(),
+        tasks.len()
+    );
+    backend.close().unwrap();
+}
+
+#[test]
+#[ignore = "Consume una decisión y hasta un turno aislado de Codex con contenido ficticio y base temporal"]
 fn real_guide_escalation_delivers_via_codex_with_separate_usage() {
     let fixture = Fixture::new();
-    let origin = seed_composed_monitoring(
-        &fixture,
-        true,
-        "Escala al bot únicamente las incidencias ficticias abiertas que pidan interpretar a quién corresponde una acción.",
-        "El respaldo ficticio del ensayo se detuvo. Hay dos equipos posibles. ¿Puedes interpretar a quién corresponde atenderlo?",
-    );
+    let opportunity = std::env::var("GENNIE_PROBE_DECISIONS_ITEM").as_deref() == Ok("1");
+    let (criteria, body, item_title) = if opportunity {
+        (
+            "Ofrece ayuda cuando la tarea ficticia sea una búsqueda y falte un criterio que permita empezarla.",
+            "",
+            Some("Encontrar un grupo de estudio en Discord"),
+        )
+    } else {
+        (
+            "Escala al bot únicamente las incidencias ficticias abiertas que pidan interpretar a quién corresponde una acción.",
+            "El respaldo ficticio del ensayo se detuvo. Hay dos equipos posibles. ¿Puedes interpretar a quién corresponde atenderlo?",
+            None,
+        )
+    };
+    let origin = seed_composed_monitoring(&fixture, true, criteria, body, item_title);
     let env = std::env::var("GENNIE_PROBE_DECISIONS_ENV").unwrap();
     let secrets = gennie_config::Secrets::load(std::path::Path::new(&env)).unwrap();
-    assert!(secrets.openrouter_api_key.is_some());
+    assert!(if opportunity {
+        secrets.openai_api_key.is_some()
+    } else {
+        secrets.openrouter_api_key.is_some()
+    });
     let helper = std::env::current_exe().unwrap();
     let mut backend = Backend::open_config_with_secrets(
         fixture.config.clone(),
@@ -2216,6 +2385,26 @@ fn real_guide_escalation_delivers_via_codex_with_separate_usage() {
         .collect::<Vec<_>>();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].conversation_id, origin.to_string());
+    if opportunity {
+        let text = &messages[0].message.text;
+        assert_eq!(
+            text.to_lowercase()
+                .matches("recordatorios de icloud")
+                .count(),
+            1
+        );
+        let (_, question) = text
+            .split_once('¿')
+            .expect("La ayuda debe preguntar por un dato concreto");
+        assert_eq!(text.matches('?').count(), 1);
+        assert!(
+            ["tema", "materia", "asignatura", "área", "curso"]
+                .iter()
+                .any(|term| question.to_lowercase().contains(term)),
+            "Pregunta de la sonda: {question}"
+        );
+        println!("Ejemplo ficticio redactado: {text}");
+    }
     assert!(
         messages[0]
             .execution

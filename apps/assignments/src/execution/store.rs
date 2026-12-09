@@ -579,7 +579,7 @@ impl Store {
                 detail["monitoring_deadlines"]=json!(deadlines::activity(c,run_id)?);
                 detail["monitoring_local_facts"]=json!(local::activity(c,run_id)?);
                 detail["monitoring_notices"]=json!(templates::activity(c,run_id)?);
-                detail["monitoring_usage"]=inference::activity(c,run_id,plan.inference_budget)?;
+                detail["monitoring_usage"]=inference::activity(c,run_id,plan.inference_budget.unwrap_or_default())?;
             }
             Ok(detail)
         })

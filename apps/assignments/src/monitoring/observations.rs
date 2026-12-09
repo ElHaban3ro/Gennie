@@ -93,11 +93,32 @@ struct Row {
     local: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     deadline_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deadline_subject_field: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     context: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "local::Evidence::is_empty")]
     local_evidence: local::Evidence,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    explicit_nulls: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    item_review: Option<ItemReview>,
     since: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ItemReview {
+    since: String,
+    inactivity_recorded: bool,
+}
+
+impl Row {
+    fn fingerprint(&self, field: &str) -> Option<&str> {
+        self.fields
+            .get(field)
+            .map(String::as_str)
+            .or_else(|| self.explicit_nulls.contains(field).then_some("null"))
+    }
 }
 
 fn hash(value: &[u8]) -> String {
@@ -181,8 +202,11 @@ fn project(plan: &Monitoring, observation: Observation, at: &str) -> Result<Opti
         fields: BTreeMap::new(),
         local: BTreeMap::new(),
         deadline_subject: None,
+        deadline_subject_field: None,
         context: BTreeMap::new(),
         local_evidence: local::Evidence::default(),
+        explicit_nulls: BTreeSet::new(),
+        item_review: None,
         since: at.into(),
     };
     if plan
@@ -190,27 +214,37 @@ fn project(plan: &Monitoring, observation: Observation, at: &str) -> Result<Opti
         .iter()
         .any(|condition| matches!(condition, Condition::Deadline { .. }))
     {
-        row.deadline_subject = ["title", "titulo"]
+        let subject = ["title", "titulo"]
             .into_iter()
-            .filter_map(|field| observation.fields.get(field).and_then(Value::as_str))
-            .map(|title| {
-                title
+            .filter_map(|field| Some((field, observation.fields.get(field)?.as_str()?)))
+            .find_map(|(field, title)| {
+                let title = title
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ")
                     .chars()
                     .filter(|ch| !ch.is_control())
                     .take(120)
-                    .collect::<String>()
-            })
-            .find(|title| !title.is_empty());
+                    .collect::<String>();
+                (!title.is_empty()).then_some((field, title))
+            });
+        if let Some((field, title)) = subject {
+            row.deadline_subject = Some(title);
+            row.deadline_subject_field = Some(field.into());
+        }
     }
+    let reviews_items = plan.reviews_items();
     for field in plan.required_fields() {
-        let Some(value) = observation
-            .fields
-            .get(field)
-            .filter(|v| v.is_string() || v.is_number() || v.is_boolean())
-        else {
+        if reviews_items && observation.fields.get(field) == Some(&Value::Null) {
+            row.explicit_nulls.insert(field.into());
+            if plan.share_with_guide.iter().any(|allowed| allowed == field) {
+                row.context.insert(field.into(), Value::Null);
+            }
+            continue;
+        }
+        let Some(value) = observation.fields.get(field).filter(|v| {
+            v.is_string() || v.is_number() || v.is_boolean() || deadlines::all_day_date(v).is_some()
+        }) else {
             continue;
         };
         let encoded = serde_json::to_vec(value)?;
@@ -251,9 +285,10 @@ fn add_rows(
             continue;
         };
         if !capture
-            || known.is_some_and(|snapshot| {
-                snapshot.rows.contains_key(&key) || snapshot.ambiguous_absence
-            })
+            || (!plan.reviews_items()
+                && known.is_some_and(|snapshot| {
+                    snapshot.rows.contains_key(&key) || snapshot.ambiguous_absence
+                }))
         {
             row.context.clear();
         }
@@ -278,9 +313,16 @@ struct Reading<'a> {
 }
 
 impl Reading<'_> {
-    fn event(&self, key: &str, condition: i64, kind: &str, context: Option<Value>) -> Result<bool> {
+    fn event(
+        &self,
+        key: &str,
+        condition: i64,
+        kind: &str,
+        context: Option<Value>,
+        repeatable: bool,
+    ) -> Result<bool> {
         // Un mensaje que sale del ámbito y vuelve conserva la misma identidad para valorarlo.
-        let transition = (kind != "semantic").then_some(self.run_id);
+        let transition = (kind != "semantic" || repeatable).then_some(self.run_id);
         let observation = hash(&serde_json::to_vec(&(self.stream, transition, key))?);
         let inserted = self.db.execute(
             "INSERT OR IGNORE INTO assignment_monitoring_events
@@ -317,7 +359,7 @@ impl Reading<'_> {
             .context
             .contains_key(body_field)
             .then(|| json!(row.context));
-        self.event(key, index as i64, "semantic", context)
+        self.event(key, index as i64, "semantic", context, false)
     }
 
     fn record_delta(
@@ -416,7 +458,7 @@ impl Reading<'_> {
         if can_claim_absence && let Some(prior) = &comparable {
             for (key, old) in &prior.rows {
                 if old.is_some() && !current.rows.contains_key(key) {
-                    self.event(key, -1, "absent", None)?;
+                    self.event(key, -1, "absent", None, false)?;
                     absent += 1;
                 }
             }
@@ -424,6 +466,7 @@ impl Reading<'_> {
 
         for (key, entry) in &mut current.rows {
             let Some(row) = entry else { continue };
+            let observed_at = row.since.clone();
             let old = comparable.as_ref().and_then(|prior| prior.rows.get(key));
             let earlier = old.and_then(Option::as_ref);
             if let Some(evaluation) = &local {
@@ -442,7 +485,7 @@ impl Reading<'_> {
                 .as_ref()
                 .is_some_and(|prior| !prior.ambiguous_absence && old.is_none());
             if stable && new {
-                self.event(key, -1, "appeared", None)?;
+                self.event(key, -1, "appeared", None, false)?;
                 appeared += 1;
             }
             if stable && let Some(earlier) = earlier {
@@ -452,7 +495,7 @@ impl Reading<'_> {
                 } else if row.fields.iter().any(|(field, observed)| {
                     earlier.fields.get(field).is_some_and(|was| was != observed)
                 }) {
-                    self.event(key, -1, "changed", None)?;
+                    self.event(key, -1, "changed", None, false)?;
                     changed += 1;
                 }
             }
@@ -465,7 +508,7 @@ impl Reading<'_> {
                                 .zip(row.fields.get(field))
                                 .is_some_and(|(a, b)| a != b) =>
                     {
-                        self.event(key, index as i64, "changed", None)?;
+                        self.event(key, index as i64, "changed", None, false)?;
                     }
                     Condition::ImportantMessage { body_field, .. }
                         if stable
@@ -473,6 +516,55 @@ impl Reading<'_> {
                             && (new || (baseline && plan.include_existing)) =>
                     {
                         semantic += usize::from(self.message(key, index, row, body_field)?);
+                    }
+                    Condition::RelevantItem {
+                        subject_field,
+                        watch_fields,
+                        active_when,
+                        unchanged_after_minutes,
+                        ..
+                    } if stable
+                        && current.authoritative
+                        && row
+                            .fingerprint(subject_field)
+                            .is_some_and(|value| value != "null") =>
+                    {
+                        let first = if new {
+                            Some("appeared")
+                        } else if baseline && plan.include_existing {
+                            Some("existing")
+                        } else {
+                            None
+                        };
+                        let scope = active_when
+                            .as_ref()
+                            .map(|status| {
+                                Ok::<_, serde_json::Error>((
+                                    status.field.as_str(),
+                                    hash(&serde_json::to_vec(&status.value)?),
+                                ))
+                            })
+                            .transpose()?;
+                        let active = |row: &Row| {
+                            scope.as_ref().is_none_or(|(field, target)| {
+                                row.fingerprint(field) == Some(target.as_str())
+                            })
+                        };
+                        if !active(row) && !earlier.is_some_and(active) {
+                            continue;
+                        }
+                        let minutes = unchanged_after_minutes.filter(|_| active(row));
+                        let context =
+                            review_item(row, earlier, watch_fields, &observed_at, minutes, first)?;
+                        if let Some(context) = context {
+                            semantic += usize::from(self.event(
+                                key,
+                                index as i64,
+                                "semantic",
+                                Some(context),
+                                true,
+                            )?);
+                        }
                     }
                     _ => {}
                 }
@@ -501,6 +593,59 @@ impl Reading<'_> {
             "ambiguous":ambiguous,"semantic":semantic}),
         ))
     }
+}
+
+fn review_item(
+    row: &mut Row,
+    earlier: Option<&Row>,
+    watch_fields: &[String],
+    at: &str,
+    unchanged_after_minutes: Option<u32>,
+    first: Option<&str>,
+) -> Result<Option<Value>> {
+    let comparable = |field: &str| {
+        earlier
+            .and_then(|old| old.fingerprint(field))
+            .zip(row.fingerprint(field))
+    };
+    let changes = watch_fields
+        .iter()
+        .filter(|field| comparable(field).is_some_and(|(old, now)| old != now))
+        .collect::<Vec<_>>();
+    let same = watch_fields
+        .iter()
+        .all(|field| comparable(field).is_some_and(|(old, now)| old == now));
+    let previous = earlier
+        .and_then(|old| old.item_review.as_ref())
+        .filter(|review| same && at >= review.since.as_str());
+    let mut review = previous.cloned().unwrap_or_else(|| ItemReview {
+        since: at.into(),
+        inactivity_recorded: false,
+    });
+    let trigger = if first.is_some() {
+        first
+    } else if !changes.is_empty() {
+        Some("changed")
+    } else if let Some(minutes) = unchanged_after_minutes
+        && previous.is_some()
+        && !review.inactivity_recorded
+        && schedule_seconds(at, &review.since)? >= i64::from(minutes) * 60
+    {
+        review.inactivity_recorded = true;
+        Some("unchanged")
+    } else {
+        None
+    };
+    let context = trigger.map(|trigger| {
+        json!({"fields":row.context,"trigger":trigger,
+        "changed_fields":changes,"observed_since":review.since})
+    });
+    row.item_review = Some(review);
+    Ok(context)
+}
+
+fn schedule_seconds(at: &str, since: &str) -> Result<i64> {
+    Ok(crate::schedule::epoch(at)?.saturating_sub(crate::schedule::epoch(since)?))
 }
 
 pub(crate) fn commit(
@@ -632,6 +777,7 @@ pub(crate) fn commit(
                 evidence: row.as_ref().map(|row| deadlines::Evidence {
                     fields: &row.local,
                     subject: row.deadline_subject.as_deref(),
+                    subject_field: row.deadline_subject_field.as_deref(),
                     // Antes de comparar, la marca de cada fila corresponde a su página observada.
                     observed_at: &row.since,
                 }),

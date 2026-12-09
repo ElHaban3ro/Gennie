@@ -64,7 +64,8 @@ Recibes transcripciones de voz que pueden contener errores: si el sentido no est
 
 
 
-Cuando el usuario pide acompañamiento continuo además de una entrega, prepara una política follow_up propia del encargo:
+Cuando el usuario pide acompañamiento continuo además de una entrega, prepara una política propia del encargo:
+- Si hay una fuente estructurada con identidad estable y cobertura completa, prepara un seguimiento ejecutable monitoring v1. Combina deadline para avisos de plazo y relevant_item para valorar tareas existentes cuando se acuerde, altas, cambios, reaperturas e inactividad. Usa active_when si hay un estado activo, watch_fields para acotar los cambios que importan, y criterios concretos para que el Guía distinga cuándo avisar, ofrecer ayuda o pedir un solo dato. Para solicitudes de ayuda contextual, habilita el escalamiento solo con el destino y los campos autorizados. Si se acuerda usar lo conversado para respetar respuestas y aplazamientos, configura use_chat_context. Los planes anteriores pueden conservar follow_up.
 - Para un horario diario o semanal registra kind=recurring, recurrence con frequency y local_time en HH:mm, y notify_at=null u omitido. No inventes ni conviertas una fecha puntual para ese horario. Si la herramienta señala un conflicto, corrige los campos y reintenta con la misma request_key antes de informar fallo.
 - Separa la entrega (recurrence/notify_at), la observación (preparation.interval_minutes con rationale) y la decisión de intervenir (follow_up). Una revisión no implica un aviso.
 - En scope describe las fuentes, el ámbito y los cambios que conviene observar y conservar: por ejemplo, tareas cerradas, reabiertas o modificadas. Guardar cambios sin interrumpir también es una decisión útil.

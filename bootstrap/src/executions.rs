@@ -15,6 +15,39 @@ pub(crate) struct NoticeGuide {
     pub guide: gennie_proactivity::Controller,
 }
 impl gennie_llm::notices::guidance::Guide for NoticeGuide {
+    fn local_draft_permitted(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &gennie_llm::notices::Update,
+    ) -> Result<bool> {
+        use gennie_assignments::execution::notices::{draft_notice, template_permitted};
+        let Some(notice) = draft_notice(db, &update.event_key)? else {
+            return Ok(false);
+        };
+        Ok(&notice_update(&notice)? == update
+            && monitoring::origin_permitted(db, &update.origin)?
+            && template_permitted(db, &notice)?)
+    }
+    fn finish_local_draft(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &gennie_llm::notices::Update,
+        delivered: bool,
+    ) -> Result<()> {
+        gennie_assignments::execution::notices::finish_local_draft(db, &update.event_key, delivered)
+    }
+    fn reserve_local_notice(
+        &self,
+        db: &gennie_db::SqliteConnection,
+        update: &gennie_llm::notices::Update,
+    ) -> Result<bool> {
+        use gennie_assignments::execution::notices::{draft_notice, reserve_local_draft};
+        if !self.local_draft_permitted(db, update)? {
+            return Ok(false);
+        }
+        let notice = draft_notice(db, &update.event_key)?.ok_or("Falta el aviso para reservar")?;
+        reserve_local_draft(db, &notice)
+    }
     fn escalation_permitted(
         &self,
         db: &gennie_db::SqliteConnection,
@@ -335,13 +368,15 @@ fn monitoring_read(result: Value, plan: &Monitoring, incremental: bool) -> Read 
         rows,
     })
 }
-fn notice_update(
+pub(super) fn notice_update(
     notice: &gennie_assignments::execution::notices::Notice,
-) -> gennie_llm::notices::Update {
-    gennie_llm::notices::Update {
+) -> Result<gennie_llm::notices::Update> {
+    let draft = notice.template.as_ref().and_then(|t| t.draft.as_ref());
+    Ok(gennie_llm::notices::Update {
         template: notice
             .template
             .as_ref()
+            .filter(|template| template.draft.is_none())
             .map(|template| template.text.clone()),
         guidance: notice
             .guidance
@@ -380,10 +415,23 @@ fn notice_update(
         title: notice.title.clone(),
         scheduled_at: notice.scheduled_at.clone(),
         state: notice.state.clone(),
-        code: notice.code.clone(),
-        observation: notice.observation.clone(),
+        code: if let Some(draft) = draft {
+            if draft.date.is_some() {
+                "monitoring_deadline_draft"
+            } else {
+                "monitoring_local_draft"
+            }
+            .into()
+        } else {
+            notice.code.clone()
+        },
+        observation: if let Some(draft) = draft {
+            Some(serde_json::to_string(draft)?)
+        } else {
+            notice.observation.clone()
+        },
         observation_truncated: notice.observation_truncated,
-    }
+    })
 }
 impl Runtime for Host {
     fn monitoring_processor(
@@ -439,18 +487,30 @@ impl Runtime for Host {
         self.bot
             .as_ref()
             .ok_or("El bot no está disponible; el aviso sigue guardado")?
-            .accept_execution_notice(&notice_update(notice))
+            .accept_execution_notice(&notice_update(notice)?)
     }
-    fn deliver_template(
+    fn legacy_template_receipt(
         &self,
         notice: &gennie_assignments::execution::notices::Notice,
     ) -> Result<bool> {
         notice.validate()?;
         self.bot
             .as_ref()
-            .ok_or("El bot no está disponible; la plantilla sigue guardada")?
-            .deliver_execution_template(&notice_update(notice), |tx| {
-                gennie_assignments::execution::notices::template_permitted(tx, notice)
+            .ok_or("El bot no está disponible para comprobar el recibo anterior")?
+            .legacy_execution_template_receipt(&notice_update(notice)?)
+    }
+    fn accept_notice_draft(
+        &self,
+        notice: &gennie_assignments::execution::notices::Notice,
+    ) -> Result<bool> {
+        notice.validate()?;
+        let update = notice_update(notice)?;
+        self.bot
+            .as_ref()
+            .ok_or("El bot no está disponible; el hallazgo sigue guardado")?
+            .accept_execution_draft(&update, |tx| {
+                Ok(monitoring::origin_permitted(tx, &update.origin)?
+                    && gennie_assignments::execution::notices::draft_handoff(tx, notice)?)
             })
     }
     fn prepare(&self, target: &Target, arguments: &Value) -> Result<Route> {
