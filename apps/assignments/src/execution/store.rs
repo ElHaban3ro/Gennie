@@ -274,7 +274,7 @@ impl Store {
     ) -> Result<Value> {
         let result=self.db.with_connection(|c| {
             let tx=c.transaction()?;
-            let mut wording_previous = None;
+            let mut previous_reference = None;
             if !current(&tx,&policy)? {return Err("El encargo cambió antes de confirmar".into());}
             if pending_target(&tx,&policy.target)? {return Err("Revisa el resultado incierto de esta función antes de volver a programarla".into());}
             let existing={let mut q=tx.prepare("SELECT id,revision FROM assignment_execution_policies WHERE instance_id=?1 AND trigger=?2")?;q.query_map(params![policy.assignment.instance_id,trigger(policy.trigger)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?)))?.next().transpose()?};
@@ -288,14 +288,14 @@ impl Store {
                     policy.contextual_notice = policy.inherits_contextual_notice(&version(&tx, &id, revision)?);
                 } else if policy.assignment.document.monitoring.is_some() {
                     let previous=version(&tx,&id,revision)?;
-                    let changed_source=previous.target!=policy.target || previous.arguments!=policy.arguments;
+                    let changed_source=previous.target!=policy.target || previous.arguments!=policy.arguments
+                        || previous.route!=policy.route;
                     work::cancel_pending(&tx, &policy.assignment.instance_id, changed_source)?;
-                    if !changed_source && previous.route == policy.route
-                        && previous.delivery == policy.delivery
+                    if !changed_source
                         && previous.assignment.revision != policy.assignment.revision
                         && previous.assignment.document.retains_monitoring_reference(&policy.assignment.document)
                     {
-                        wording_previous = Some(previous);
+                        previous_reference = Some(previous);
                     }
                 }
                 (id,revision.checked_add(1).ok_or("Revisión agotada")?)
@@ -309,8 +309,8 @@ impl Store {
             let state=if enabled {"active"}else{"paused"};
             tx.execute("INSERT INTO assignment_execution_policies(id,assignment_id,instance_id,trigger,revision,enabled,state,next_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,enabled=excluded.enabled,state=excluded.state,next_at=excluded.next_at,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now')",params![id,policy.assignment.id,policy.assignment.instance_id,trigger(policy.trigger),revision,enabled,state,if enabled{Some(schedule::utc(next)?)}else{None}])?;
             tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document) VALUES(?1,?2,?3)",params![id,revision,serde_json::to_string(&policy)?])?;
-            if let Some(previous) = wording_previous {
-                observations::retain_reference_after_wording_change(&tx,&id,&previous,&policy,revision)?;
+            if let Some(previous) = previous_reference {
+                observations::retain_reference_after_reconfigure(&tx,&id,&previous,&policy,revision)?;
             }
             let result=present(&tx,&id)?;tx.commit()?;Ok(result)
         })?;

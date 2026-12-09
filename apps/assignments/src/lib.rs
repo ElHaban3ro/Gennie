@@ -122,6 +122,8 @@ impl Document {
             let Some(plan) = &mut document.monitoring else {
                 return false;
             };
+            document.preparation.interval_minutes = None;
+            document.preparation.rationale = None;
             plan._legacy_inference_budget = None;
             plan.template_style = None;
             for condition in &mut plan.conditions {

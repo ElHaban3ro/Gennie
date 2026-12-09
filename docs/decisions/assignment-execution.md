@@ -151,7 +151,7 @@ La migración 0013 guarda un hallazgo por condición, entrada y primera lectura 
 
 Las oportunidades usan el diario del Guía. La elección puede guardar la observación, escalarla para redactar un aviso contextual o seleccionar las acciones previamente aprobadas del plan. `notify_template` sigue disponible para los hechos locales del mismo plan. Con acuerdo explícito, `use_chat_context` añade al Guía el contexto reciente del chat de origen. Puede usarlo para respetar respuestas o aplazamientos al evaluar una intervención. El texto de la fuente se trata como datos. Un sondeo idéntico reutiliza la referencia y no genera otra consulta hasta que se cumple una condición nueva.
 
-Los cambios limitados a los criterios de valoración o al estilo de la plantilla conservan la referencia observada. Al volver a configurar la misma fuente y destino, el ejecutor vincula la referencia y los vencimientos deduplicados a la nueva revisión. Los trabajos pendientes de la revisión anterior pierden vigencia.
+Los cambios de cadencia, destino de entrega, criterio de valoración o estilo de la plantilla conservan la referencia cuando se mantiene la misma fuente, el ámbito y los permisos de lectura. Al reactivar, el ejecutor vincula la referencia y los vencimientos deduplicados a la nueva revisión. Los trabajos pendientes de la revisión anterior pierden vigencia. Si cambia la cadencia, el destino o el fin de la ejecución, los vencimientos que aún no se detectaron esperan una lectura nueva.
 
 ## Acciones delegadas por Encargos
 

@@ -171,7 +171,7 @@ pub(crate) fn retain_reference_without_guide(
     Ok(())
 }
 
-pub(crate) fn retain_reference_after_wording_change(
+pub(crate) fn retain_reference_after_reconfigure(
     db: &SqliteConnection,
     id: &str,
     original: &Policy,
@@ -185,10 +185,16 @@ pub(crate) fn retain_reference_after_wording_change(
         params![id, previous_stream, next_stream],
     )?;
     if changed != 0 {
-        // Conserva también la deduplicación de los vencimientos ya detectados.
+        let refresh_deadlines = original.assignment.document.preparation.interval_minutes
+            != updated.assignment.document.preparation.interval_minutes
+            || original.delivery != updated.delivery
+            || original.until != updated.until;
+        // Los vencimientos ya detectados siguen deduplicados. Los pendientes requieren evidencia
+        // nueva si cambió la vigencia de la lectura o el destinatario del próximo aviso.
         db.execute("UPDATE assignment_monitoring_deadlines SET stream=?3,policy_revision=?4,assignment_revision=?5
+            ,active=CASE WHEN ?6 AND detected_at IS NULL THEN 0 ELSE active END
             WHERE policy_id=?1 AND stream=?2",
-            params![id,previous_stream,next_stream,revision,updated.assignment.revision])?;
+            params![id,previous_stream,next_stream,revision,updated.assignment.revision,refresh_deadlines])?;
     }
     Ok(())
 }

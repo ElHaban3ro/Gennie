@@ -886,6 +886,15 @@ fn delegated_actions_keep_the_human_parameters_and_recover_without_repeating_a_r
 
 #[test]
 fn wording_edit_keeps_existing_items_and_notices_out_of_the_next_review() {
+    assert_reconfigured_reference(false);
+}
+
+#[test]
+fn cadence_and_chat_change_keep_existing_items_out_of_the_next_review() {
+    assert_reconfigured_reference(true);
+}
+
+fn assert_reconfigured_reference(change_cadence_and_chat: bool) {
     let (c, clock, fake, reference) = setup();
     fake.source_fields.lock().unwrap().push("title".into());
     let mut document = monitoring_document(&c, &reference, deadline());
@@ -930,6 +939,14 @@ fn wording_edit_keeps_existing_items_and_notices_out_of_the_next_review() {
         panic!("Falta la condición de seguimiento");
     };
     *criteria = "Ofrecer ayuda con un tono informal".into();
+    let destination = if change_cadence_and_chat {
+        updated.preparation.interval_minutes = Some(5);
+        updated.preparation.rationale = Some("Consultar cada cinco minutos".into());
+        fake.alternate_destination.store(true, Ordering::SeqCst);
+        fake.notice_origin(Some(4)).unwrap()
+    } else {
+        fake.notice_origin(None).unwrap()
+    };
     let saved =
         c.0.store
             .update(current.id, current.revision, updated)
@@ -937,8 +954,11 @@ fn wording_edit_keeps_existing_items_and_notices_out_of_the_next_review() {
     let mut cfg = configuration(reference_of(&saved));
     cfg.expected_policy_revision = policy["revision"].as_u64().unwrap() as u32;
     cfg.arguments = json!({"list":"fixture"});
-    cfg.delivery = Some(fake.notice_origin(None).unwrap());
+    cfg.delivery = Some(destination.clone());
     c.configure(cfg).unwrap();
+    if change_cadence_and_chat {
+        clock.fetch_add(240, Ordering::SeqCst);
+    }
     feed(
         &fake,
         None,
@@ -959,6 +979,7 @@ fn wording_edit_keeps_existing_items_and_notices_out_of_the_next_review() {
     assert_eq!(deadline["id"], previous_deadline["id"]);
     assert_eq!(deadline["detected_at"], previous_deadline["detected_at"]);
     let job = c.0.store.claim_monitoring_work().unwrap().unwrap();
+    assert_eq!(job.destination(), Some(&destination));
     assert_eq!(
         job.context.unwrap()["fields"]["title"],
         "Buscar ideas para la cena"

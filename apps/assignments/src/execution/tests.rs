@@ -12,6 +12,7 @@ struct Fake {
     busy_dispatching: AtomicBool,
     recoverable_read: AtomicBool,
     destination_lost: AtomicBool,
+    alternate_destination: AtomicBool,
     source_fields: Mutex<Vec<String>>,
     complete_identity: Mutex<Option<String>>,
     observation_pages: Mutex<std::collections::VecDeque<(Option<String>, observations::Batch)>>,
@@ -33,6 +34,7 @@ impl Default for Fake {
             busy_dispatching: AtomicBool::new(false),
             recoverable_read: AtomicBool::new(false),
             destination_lost: AtomicBool::new(false),
+            alternate_destination: AtomicBool::new(false),
             source_fields: Mutex::new(vec!["id".into(), "due_at".into(), "status".into()]),
             complete_identity: Mutex::new(Some("id".into())),
             observation_pages: Mutex::default(),
@@ -54,11 +56,15 @@ impl Runtime for Fake {
         Ok(self.guide_ready.load(Ordering::SeqCst))
     }
     fn notice_origin(&self, conversation: Option<i64>) -> Result<notices::Delivery> {
-        if self.destination_lost.load(Ordering::SeqCst) || conversation.is_some_and(|id| id != 3) {
+        let conversation_id = conversation.unwrap_or(3);
+        if self.destination_lost.load(Ordering::SeqCst)
+            || !(conversation_id == 3
+                || (conversation_id == 4 && self.alternate_destination.load(Ordering::SeqCst)))
+        {
             return Err("Destino inexistente".into());
         }
         Ok(notices::Delivery {
-            conversation_id: 3,
+            conversation_id,
             bot_id: "gennie".into(),
             epoch: 1,
             provider_thread: Some("origin".into()),
