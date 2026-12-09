@@ -311,7 +311,7 @@ pub(crate) fn schema() -> Value {
                     "after_minutes":{"type":["integer","null"],"minimum":1,"maximum":525600,"description":"Plazo acordado. Si se omite, se registra al confirmar la primera repetición comparable."}}), &["fields"]),
                 condition("important_message",json!({"body_field":field,"criteria":{"type":"string","minLength":1,"maxLength":2000}}), &["body_field","criteria"])
             ]}},
-            "options":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action"]},"description":"record guarda en Actividad. notify_template permite un aviso fijo al chat autorizado. escalate permite al bot interpretar una novedad. propose_action crea una propuesta para revisar el alcance con el usuario."},
+            "options":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action"]},"description":"record guarda en Actividad. notify_template permite un aviso fijo al chat autorizado. escalate comunica una novedad elegida por Decisions y permite redactar el aviso dentro del presupuesto. propose_action crea una propuesta para revisar el alcance con el usuario."},
             "destination":{"enum":["activity","chat"]},
             "template_style":{"enum":["notice","question",null],"description":"Con notify_template, el valor predeterminado es notice. Usa question si el usuario acordó recibir una pregunta breve sobre cada novedad local."},
             "include_existing":{"type":"boolean","default":false,"description":"Permite valorar mensajes de la primera lectura solo si el usuario lo pidió expresamente."},

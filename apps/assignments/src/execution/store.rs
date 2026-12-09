@@ -120,6 +120,25 @@ fn trigger(trigger: Trigger) -> &'static str {
     }
 }
 impl Store {
+    pub fn is_scheduled_report(&self, run_id: i64) -> Result<bool> {
+        self.db.with_connection(|c| {
+            let mut query = c.prepare(
+                "SELECT policy_id,policy_revision FROM assignment_execution_runs WHERE id=?1",
+            )?;
+            let run = query
+                .query_map([run_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+                })?
+                .next()
+                .transpose()?;
+            let Some((policy_id, revision)) = run else {
+                return Ok(false);
+            };
+            let policy = version(c, &policy_id, revision)?;
+            Ok(policy.trigger == Trigger::Delivery && policy.delivery.is_some())
+        })
+    }
+
     /// Próximas fechas ya guardadas de los encargos visibles; no prepara ni ejecuta funciones.
     pub fn upcoming_execution_times(
         &self,

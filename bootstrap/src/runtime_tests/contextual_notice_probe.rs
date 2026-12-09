@@ -291,7 +291,7 @@ fn one(plan: &Plan, case: &Case) -> Result<Value> {
     } else {
         row["decision"]["guide_state"] == "ready"
             && row["decision"]["failure_code"].is_null()
-            && row["state"]["bot_attempts"] == 1
+            && row["state"]["bot_attempts"] == usize::from(action != "record")
             && row["state"]["guide_attempts"] == 1
             && delivered == usize::from(action != "record")
     };
@@ -389,7 +389,7 @@ fn planned_contextual_notices_reach_the_origin_without_effects() {
 }
 
 #[test]
-#[ignore = "Usa Codex y, en dos comparaciones opcionales, el Guía con recordatorios ficticios"]
+#[ignore = "Comprueba revisiones silenciosas y, opcionalmente, Decisions y redacción de avisos con recordatorios ficticios"]
 fn isolated_reminder_scenarios_use_the_production_notice_worker() -> Result<()> {
     let output = PathBuf::from(
         std::env::var_os("GENNIE_REMINDER_PROBE_DIR").ok_or("Falta directorio de resultados")?,
@@ -404,8 +404,15 @@ fn isolated_reminder_scenarios_use_the_production_notice_worker() -> Result<()> 
         guide: GuideRoute::Off,
         scheduled_at: "2026-12-09T15:55:00Z",
     };
+    let selected = std::env::var("GENNIE_REMINDER_PROBE_CASE").ok();
+    let cases: Vec<_> = corpus
+        .cases
+        .iter()
+        .filter(|case| selected.as_ref().is_none_or(|id| case.id == *id))
+        .collect();
+    assert!(!cases.is_empty(), "El caso solicitado no existe");
     let mut rows = Vec::new();
-    for case in &corpus.cases {
+    for case in &cases {
         let mut row = run_fixture(
             case,
             &profile,
@@ -428,11 +435,7 @@ fn isolated_reminder_scenarios_use_the_production_notice_worker() -> Result<()> 
             guide: GuideRoute::OpenAi,
             ..profile
         };
-        for case in corpus
-            .cases
-            .iter()
-            .filter(|case| matches!(case.id.as_str(), "flowers" | "policy"))
-        {
+        for case in &cases {
             let key = gennie_config::Secrets::load(Path::new(&environment))?.openai_api_key;
             if key.is_none() {
                 break;
@@ -445,7 +448,11 @@ fn isolated_reminder_scenarios_use_the_production_notice_worker() -> Result<()> 
             let mut row = run_fixture(case, &profile, secrets, Duration::from_secs(85))?;
             row["scenario"] = json!(case.observation);
             row["expected_action"] = json!(case.expected_action);
-            row["route"] = json!("bot_with_guide");
+            row["route"] = json!("decisions");
+            row["used_expected_provider"] = json!(
+                row["decision"]["guide_configuration"]["provider"] == "openai"
+                    && row["decision"]["guide_configuration"]["model"] == "gpt-6-luna"
+            );
             write(&output.join(format!("guide-{}.json", case.id)), &row)?;
             eprintln!(
                 "Sonda ficticia {} con Guía: {}",
@@ -457,13 +464,16 @@ fn isolated_reminder_scenarios_use_the_production_notice_worker() -> Result<()> 
     write(
         &output.join("reminder-scenarios.json"),
         &json!({
-            "as_of":profile.scheduled_at,"bot_model":profile.model,"bot_effort":profile.effort,
+            "as_of":profile.scheduled_at,"configured_bot_model":profile.model,"configured_bot_effort":profile.effort,
             "guide_available":guide_available,"cases":rows
         }),
     )?;
-    assert!(
-        rows.iter()
-            .all(|row| row["checks_ok"] == true && row["fixture_removed"] == true)
-    );
+    assert!(rows.iter().all(|row| {
+        let drafts = row["state"]["bot_attempts"].as_u64().unwrap_or(u64::MAX);
+        let positive = row["decision"]["guide_advice"]["choice"]
+            .as_str()
+            .is_some_and(|choice| choice != "record");
+        row["checks_ok"] == true && row["fixture_removed"] == true && drafts <= u64::from(positive)
+    }));
     Ok(())
 }

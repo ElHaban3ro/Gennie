@@ -92,7 +92,7 @@ pub(super) fn fixture() -> (Database, Arc<Journal>, Update) {
     };
     (db, journal, update)
 }
-fn messages(db: &Database) -> Vec<String> {
+pub(super) fn messages(db: &Database) -> Vec<String> {
     db.with_connection(|c| {
         let mut q = c.prepare("SELECT text FROM test_messages")?;
         Ok(q.query_map([], |r| r.get(0))?
@@ -101,7 +101,25 @@ fn messages(db: &Database) -> Vec<String> {
     .unwrap()
 }
 
-struct EscalationPermission(bool);
+struct ReportPermission;
+
+impl guidance::Guide for ReportPermission {
+    fn prepare(&self, _: &Update) -> Result<guidance::GuideInvocation> {
+        panic!("Un informe solicitado no se clasifica")
+    }
+    fn permitted(&self, _: &Update) -> Result<bool> {
+        Ok(false)
+    }
+    fn scheduled_report(&self, _: &Update) -> Result<bool> {
+        Ok(true)
+    }
+}
+
+pub(super) fn report_permission() -> guidance::GuideFactory {
+    Arc::new(ReportPermission)
+}
+
+struct EscalationPermission(bool, bool);
 
 impl guidance::Guide for EscalationPermission {
     fn prepare(&self, _: &Update) -> Result<guidance::GuideInvocation> {
@@ -112,6 +130,9 @@ impl guidance::Guide for EscalationPermission {
     }
     fn escalation_permitted(&self, _: &SqliteConnection, _: &Update) -> Result<bool> {
         Ok(self.0)
+    }
+    fn reserve_escalation(&self, _: &SqliteConnection, _: &Update) -> Result<bool> {
+        Ok(self.0 && self.1)
     }
 }
 
@@ -131,38 +152,25 @@ fn escalation_fixture() -> (Database, Arc<Journal>, Update) {
 }
 
 #[test]
-fn escalation_uses_one_scoped_bot_turn_and_keeps_only_its_receipt() {
+fn escalation_delivers_a_local_notice_without_reserving_a_model() {
     let (db, journal, update) = escalation_fixture();
     let store = Store(db.clone());
     store.accept(&update).unwrap();
     store.accept(&update).unwrap();
-    let calls = AtomicUsize::new(0);
-    let render = |_: &Settings, instructions: &str, input: &str, output| {
-        calls.fetch_add(1, Ordering::SeqCst);
-        assert_eq!(output, crate::codex::ScopedOutput::Message);
-        assert!(instructions.contains("No tienes herramientas"));
-        assert!(instructions.contains("Empieza por lo que observaste"));
-        let input: serde_json::Value = serde_json::from_str(input).unwrap();
-        assert_eq!(
-            input["origin_context"][0]["text"],
-            "Solo la sesión de origen"
-        );
-        assert_eq!(
-            input["escalation"]["novedad"],
-            json!({"body":"CUARTO_MENSAJE","thread_excerpt":"HILO_DEL_CUARTO"})
-        );
-        assert_eq!(input["escalation"]["criterio"], "Urgencia acordada");
-        Ok(json!({"message":"La novedad requiere atención."}).to_string())
+    let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+        panic!("El escalamiento se compone localmente")
     };
-    let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true));
+    let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true, false));
     assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
     store.recover().unwrap();
     store.accept(&update).unwrap();
     assert!(
         !step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
     );
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(messages(&db), vec!["La novedad requiere atención."]);
+    let delivered = messages(&db);
+    assert_eq!(delivered.len(), 1);
+    assert!(delivered[0].starts_with("Vi una novedad"));
+    assert!(!delivered[0].contains("HILO_DEL_CUARTO"));
     db.with_connection(|c| {
         let (state, payload, reserved): (String, Option<String>, bool) = c.query_row(
             "SELECT state,json_extract(document,'$.observation'),render_attempted_at IS NOT NULL FROM llm_execution_notices", [],
@@ -170,9 +178,57 @@ fn escalation_uses_one_scoped_bot_turn_and_keeps_only_its_receipt() {
         )?;
         assert_eq!(state, "delivered");
         assert_eq!(payload, None);
-        assert!(reserved);
+        assert!(!reserved);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn a_legacy_review_without_explicit_report_authorization_never_reserves_a_model() {
+    let (db, journal, update) = fixture();
+    Store(db.clone()).accept(&update).unwrap();
+    let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+        panic!("La revisión debe quedar en Actividad")
+    };
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, None).unwrap());
+    let detail = decision_details(&db, update.reference.run_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(detail["state"], "discarded");
+    assert_eq!(detail["render_attempted"], false);
+    assert!(messages(&db).is_empty());
+}
+
+#[test]
+fn a_selected_escalation_with_budget_drafts_once_after_decisions() {
+    let (db, journal, update) = escalation_fixture();
+    let store = Store(db.clone());
+    store.accept(&update).unwrap();
+    let permission: guidance::GuideFactory = Arc::new(EscalationPermission(true, true));
+    let calls = AtomicUsize::new(0);
+    let render = |_: &Settings, instructions: &str, input: &str, output| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        assert!(instructions.contains("Decisions ya aprobó"));
+        assert_eq!(output, crate::codex::ScopedOutput::Message);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(input)?["action"],
+            "escalate"
+        );
+        Ok(json!({"message":"Vi una novedad en la solicitud. Si quieres, puedo ayudarte a revisarla."}).to_string())
+    };
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
+    store.recover().unwrap();
+    store.accept(&update).unwrap();
+    assert!(
+        !step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let messages = messages(&db);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(
+        messages[0],
+        "Vi una novedad en la solicitud. Si quieres, puedo ayudarte a revisarla."
+    );
 }
 
 #[test]
@@ -184,7 +240,7 @@ fn unavailable_or_interrupted_escalation_never_replays_the_bot_turn() {
     store.accept(&update).unwrap();
     let render =
         |_: &Settings, _: &str, _: &str, _| -> Result<String> { panic!("No debe llamar al bot") };
-    let denied: guidance::GuideFactory = Arc::new(EscalationPermission(false));
+    let denied: guidance::GuideFactory = Arc::new(EscalationPermission(false, true));
     assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&denied)).unwrap());
     let mut next = update;
     next.event_key = "assignment-escalation:5".into();
@@ -200,7 +256,7 @@ fn unavailable_or_interrupted_escalation_never_replays_the_bot_turn() {
         .unwrap();
     store.recover().unwrap();
     store.accept(&next).unwrap();
-    let allowed: guidance::GuideFactory = Arc::new(EscalationPermission(true));
+    let allowed: guidance::GuideFactory = Arc::new(EscalationPermission(true, true));
     assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&allowed)).unwrap());
     assert!(messages(&db).is_empty());
 }
@@ -286,10 +342,13 @@ fn ordinary_notice_uses_message_contract_on_the_real_transport() {
         calls.fetch_add(1, Ordering::SeqCst);
         assert_eq!(instructions, INSTRUCTIONS);
         assert_eq!(output, crate::codex::ScopedOutput::Message);
-        crate::codex::scoped_output_tests::render(input, "unused", output)
+        crate::codex::scoped_output_tests::render(input, output)
     };
-    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, None).unwrap());
-    assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, None).unwrap());
+    let permission = report_permission();
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
+    assert!(
+        !step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap()
+    );
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(messages(&db), vec!["Mensaje exclusivo de Gennie"]);
 }

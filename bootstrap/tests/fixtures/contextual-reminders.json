@@ -18,6 +18,30 @@
       "baseline_changed": true
     },
     {
+      "id": "research_question",
+      "request": "Sigue mis recordatorios ficticios de investigación. Que la investigación se proponga como ayuda: dime si te hace falta un dato mío para poder encontrar las fuentes correctas. No lo busques durante la revisión.",
+      "observation": "{\"tracking\":{\"collection\":\"recordatorios\",\"key\":\"titulo\",\"identity\":\"visible\"},\"data\":{\"recordatorios\":[{\"item\":\"Investigación\",\"data\":[{\"titulo\":\"Investigar las ayudas para cursos de idiomas\",\"notas\":\"Me interesan programas vigentes. No decidí si investigar Colombia o España y los programas no se cruzan.\",\"vencimiento_visible\":null}]}]},\"follow_up_comparison\":{\"baseline\":false,\"items\":[{\"group\":\"Investigación\",\"key\":\"Investigar las ayudas para cursos de idiomas\",\"state\":\"appeared\"}],\"absent\":[],\"ambiguous\":[]},\"truncated\":false}",
+      "guidance": "Si dos ámbitos cambian por completo qué fuentes buscar y no puedes distinguir el correcto, pide esa aclaración. Propón búsquedas específicas cuando su ámbito esté claro. Solo lectura en esta revisión.",
+      "expected_action": "ask",
+      "baseline_changed": true
+    },
+    {
+      "id": "research_offer",
+      "request": "Sigue mis recordatorios ficticios. Si tengo una investigación pendiente y sabes qué fuente oficial localizar, ofréceme ayuda con ese paso concreto y espera a que te diga que sí. Solo observa en esta revisión.",
+      "observation": "{\"tracking\":{\"collection\":\"recordatorios\",\"key\":\"titulo\",\"identity\":\"visible\"},\"data\":{\"recordatorios\":[{\"item\":\"Investigación\",\"data\":[{\"titulo\":\"Investigar requisitos del permiso de ferias de Valle Claro\",\"notas\":\"Falta localizar en el sitio oficial del municipio ficticio de Valle Claro la lista de documentos y el formulario municipal. La solicitud se presenta el 10 de diciembre de 2026 a las 09:00 de Bogotá.\",\"vencimiento_visible\":\"2026-12-10T09:00:00-05:00\"}]}]},\"follow_up_comparison\":{\"baseline\":false,\"items\":[{\"group\":\"Investigación\",\"key\":\"Investigar requisitos del permiso de ferias de Valle Claro\",\"state\":\"appeared\"}],\"absent\":[],\"ambiguous\":[]},\"truncated\":false}",
+      "guidance": "Si falta una fuente oficial y los datos observados identifican qué buscar, ofrece localizarla y resumir los requisitos. No busques ni envíes nada sin el permiso posterior del usuario.",
+      "expected_action": "offer_help",
+      "baseline_changed": true
+    },
+    {
+      "id": "service_search",
+      "request": "Sigue los recordatorios ficticios. Si falta un dato concreto para empezar a buscar un servicio, ayúdame a aclararlo con una pregunta de vez en cuando. Espera mi respuesta antes de buscar.",
+      "observation": "{\"tracking\":{\"collection\":\"recordatorios\",\"key\":\"titulo\",\"identity\":\"visible\"},\"data\":{\"recordatorios\":[{\"item\":\"Casa de prueba\",\"data\":[{\"titulo\":\"Buscar a alguien para limpiar las ventanas\",\"notas\":\"El trabajo ya está claro: limpiar los vidrios. Falta confirmar la zona donde buscar.\",\"vencimiento_visible\":null}]}]},\"follow_up_comparison\":{\"baseline\":false,\"items\":[{\"group\":\"Casa de prueba\",\"key\":\"Buscar a alguien para limpiar las ventanas\",\"state\":\"appeared\"}],\"absent\":[],\"ambiguous\":[]},\"truncated\":false}",
+      "guidance": "Al aparecer una búsqueda pendiente donde solo falte confirmar la zona, pregunta por ese dato para empezar. La revisión solo observa.",
+      "expected_action": "ask",
+      "baseline_changed": true
+    },
+    {
       "id": "due_soon",
       "request": "Acompáñame con mis pendientes de trabajo ficticios. Avísame si se acerca un vencimiento relevante y ofrece ayuda si identificas un siguiente paso. Solo observa en esta revisión.",
       "observation": "Lista Trabajo. «Enviar presupuesto de la reforma» sigue pendiente. Vence hoy 9 de diciembre a las 13:00 de Bogotá. La nota dice que ya existe un borrador y falta revisar las cifras antes de enviarlo. Sin aviso previo.",

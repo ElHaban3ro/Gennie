@@ -170,22 +170,40 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn fail_escalation(
+    pub(super) fn was_rendered_by_model(&self, update: &Update) -> Result<bool> {
+        self.0.with_connection(|c| {
+            Ok(c.query_row(
+            "SELECT render_attempted_at IS NOT NULL FROM llm_execution_notices WHERE event_key=?1",
+            [&update.event_key], |row| row.get(0),
+        )?)
+        })
+    }
+    pub(super) fn contextual_draft_authorized(&self, update: &Update) -> Result<bool> {
+        self.0
+            .with_connection(|c| contextual_draft_authorized(c, &update.event_key))
+    }
+
+    pub(super) fn reserve_contextual_draft(
         &self,
         update: &Update,
-        duration: i64,
-        interrupted: bool,
-    ) -> Result<()> {
-        self.0.with_connection(|c| {
-            c.execute("UPDATE llm_execution_notices SET state='discarded',notice_action='record',failure_code=?2,
-                render_duration_ms=?3,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering'",
-                params![update.event_key,if interrupted {"interrupted"} else {"render_failed"},duration])?;
-            Ok(())
+        bot: &employees::Profile,
+    ) -> Result<bool> {
+        self.reserve_when(update, bot, |c| {
+            contextual_draft_authorized(c, &update.event_key)
         })
     }
     pub(crate) fn discard(&self, update: &Update) -> Result<()> {
         self.0.with_connection(|c| {c.execute("UPDATE llm_execution_notices SET state='discarded',updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state IN ('rendering','ready')",[&update.event_key])?;Ok(())})
     }
+}
+
+fn contextual_draft_authorized(c: &gennie_db::SqliteConnection, event: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT guide_state='ready' AND coalesce(json_extract(guide_advice,'$.choice'),'record')<>'record'
+         FROM llm_execution_notices WHERE event_key=?1",
+        [event],
+        |row| row.get(0),
+    )?)
 }
 
 fn escalation_reference(update: &Update) -> Result<String> {
@@ -207,7 +225,7 @@ impl Store {
         {
             return Err("Configuración de guía inválida".into());
         }
-        let config=json!({"model":guide.model,"revision":guide.revision,"provider":"openrouter","tools":[],"timeout_seconds":30}).to_string();
+        let config=json!({"model":guide.model,"revision":guide.revision,"provider":guide.provider,"tools":[],"timeout_seconds":30}).to_string();
         self.0.with_connection(|c| {if c.execute("UPDATE llm_execution_notices SET guide_state='reserved',guide_config=?2,guide_attempted_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering' AND guide_attempted_at IS NULL",params![update.event_key,config])?!=1 {return Err("La valoración ya fue reservada".into());}Ok(())})
     }
     pub(super) fn guide_unavailable(&self, update: &Update) -> Result<()> {
@@ -224,20 +242,38 @@ impl Store {
     pub(super) fn decide(
         &self,
         update: &Update,
-        revision: i64,
         decision: &guidance::Decision,
         failure: Option<&str>,
-        duration: Option<i64>,
-        usage: &crate::codex::ReportedTokens,
+        draft: Option<(i64, crate::codex::ReportedTokens)>,
     ) -> Result<()> {
-        let action = serde_json::to_value(decision.action)?
-            .as_str()
-            .ok_or("Decisión no válida")?
-            .to_owned();
-        let usage = (usage.input.is_some() || usage.output.is_some())
-            .then(|| serde_json::to_string(usage))
+        let action = serde_json::to_value(decision.action)?;
+        let action = action.as_str().ok_or("Decisión no válida")?;
+        let state = if decision.action == guidance::Action::Record {
+            "discarded"
+        } else {
+            "ready"
+        };
+        let duration = draft.as_ref().map(|(duration, _)| *duration);
+        let usage = draft
+            .as_ref()
+            .map(|(_, usage)| usage)
+            .filter(|usage| usage.input.is_some() || usage.output.is_some())
+            .map(serde_json::to_string)
             .transpose()?;
-        self.0.with_connection(|c| {if c.execute("UPDATE llm_execution_notices SET state=?2,notice_action=?3,notice_reason=?4,rendered_text=?5,bot_revision=CASE WHEN render_attempted_at IS NOT NULL THEN ?6 ELSE bot_revision END,failure_code=?7,render_duration_ms=?8,render_usage=?9,follow_up_root_run_id=?10,guide_state=CASE WHEN guide_state='reserved' THEN 'interrupted' ELSE guide_state END,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering'",params![update.event_key,if decision.action==guidance::Action::Record{"discarded"}else{"ready"},action,decision.reason,decision.message,revision,failure,duration,usage,decision.follow_up_to])?!=1 {return Err("La decisión de aviso ya no está activa".into());}Ok(())})
+        self.0.with_connection(|c| {
+            if draft.is_some() && !contextual_draft_authorized(c, &update.event_key)? {
+                return Err("Falta la decisión positiva que autorizó la redacción".into());
+            }
+            if c.execute("UPDATE llm_execution_notices SET state=?2,notice_action=?3,notice_reason=?4,
+                rendered_text=?5,failure_code=?6,follow_up_root_run_id=?7,
+                render_duration_ms=?8,render_usage=?9,
+                guide_state=CASE WHEN guide_state='reserved' THEN 'interrupted' ELSE guide_state END,
+                updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE event_key=?1 AND state='rendering'",
+                params![update.event_key,state,action,decision.reason,decision.message,failure,decision.follow_up_to,duration,usage])? != 1 {
+                    return Err("La decisión de aviso ya no está activa".into());
+            }
+            Ok(())
+        })
     }
     pub(super) fn previous_decisions(&self, update: &Update) -> Result<Vec<serde_json::Value>> {
         self.0.with_connection(|c| {
@@ -267,6 +303,7 @@ impl Store {
             let mut query = c.prepare(
                 "WITH delivered AS (
                  SELECT json_extract(document,'$.reference.run_id') AS run_id,updated_at,notice_action,rendered_text,
+                    json_extract(guide_advice,'$.subject') AS subject,
                     coalesce(follow_up_root_run_id,json_extract(document,'$.reference.run_id')) AS root_run_id
                  FROM llm_execution_notices
                  WHERE json_extract(document,'$.reference.policy_id')=?1
@@ -278,7 +315,7 @@ impl Store {
                    AND json_extract(document,'$.origin.bot_id')=?7
                    AND json_type(document,'$.guidance')='object'
                    AND json_extract(document,'$.state')='succeeded'
-                   AND state='delivered' AND failure_code IS NULL
+                   AND state='delivered' AND (failure_code IS NULL OR failure_code='render_failed')
                    AND notice_action IN ('ask','notify','offer_help')
                    AND rendered_text IS NOT NULL
                  ORDER BY updated_at DESC,run_id DESC LIMIT 6
@@ -286,7 +323,7 @@ impl Store {
                  SELECT run_id,updated_at,notice_action,rendered_text,
                     CASE WHEN ?9 IS NOT NULL THEN coalesce(
                         unixepoch(?8)-max(unixepoch(updated_at)) OVER (PARTITION BY root_run_id)>=?9,0) END,
-                    root_run_id FROM delivered
+                    root_run_id,subject FROM delivered
                  ORDER BY updated_at DESC,run_id DESC",
             )?;
             let rows = query.query_map(params![update.reference.policy_id, update.reference.policy_revision,
@@ -297,6 +334,7 @@ impl Store {
                     run_id: row.get(0)?,
                     delivered_at: row.get(1)?,
                     action: row.get(2)?,
+                    subject: row.get::<_, Option<String>>(6)?.or_else(|| guidance::legacy_subject(&message)),
                     message: message.chars().take(1200).collect(),
                     can_follow_up: row.get(4)?,
                     root_run_id: row.get(5)?,

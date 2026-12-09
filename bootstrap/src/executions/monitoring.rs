@@ -252,7 +252,7 @@ fn evaluate(
     let mut options = [
         (Outcome::Record, "record", "Guardar la novedad en Actividad sin interrumpir al usuario."),
         (Outcome::NotifyTemplate, "notify_template", "Avisar con el mensaje fijo acordado cuando baste señalar el hallazgo."),
-        (Outcome::Escalate, "escalate", "Pedir al bot que sitúe la novedad y plantee una aclaración útil u ofrezca un siguiente paso concreto cuando el criterio lo justifique."),
+        (Outcome::Escalate, "escalate", "Señalar una novedad que merece atención y autorizar la redacción de un aviso contextual en el chat."),
         (Outcome::ProposeAction, "propose_action", "Preparar una propuesta de alcance para que el usuario decida si autoriza alguna acción adicional."),
     ].into_iter().filter(|(outcome, _, _)| job.allows(*outcome))
         .map(|(_, value, description)| ChoiceOption { value: value.into(), description: description.into() }).collect::<Vec<_>>();

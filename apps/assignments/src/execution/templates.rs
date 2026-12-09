@@ -71,7 +71,7 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
         Fact::Semantic(event) => (
             "semantic",
             event,
-            "El Guía señaló un mensaje que cumple el criterio de seguimiento.".into(),
+            "Encontré un mensaje que coincide con lo que estamos siguiendo.".into(),
             " ¿Quieres revisar esa novedad?",
         ),
         Fact::Operation(text) => ("operation", run, text.into(), ""),

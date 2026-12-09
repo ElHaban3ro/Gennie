@@ -1,7 +1,7 @@
 //! Proveedor ficticio: respeta el esquema enviado por el transporte real, sin cuenta o red.
 use super::*;
 
-pub(crate) fn render(prompt: &str, action: &str, output: ScopedOutput) -> Result<String> {
+pub(crate) fn render(prompt: &str, output: ScopedOutput) -> Result<String> {
     let script = r#"
 import json, sys
 request = json.loads(sys.stdin.readline())
@@ -12,12 +12,6 @@ schema = params['outputSchema']
 assert schema['additionalProperties'] is False
 assert sorted(schema['required']) == sorted(schema['properties'])
 output = {'message': 'Mensaje exclusivo de Gennie'}
-if 'action' in schema['properties']:
-    action = sys.argv[1]
-    assert action in schema['properties']['action']['enum']
-    assert schema['properties']['message']['type'] == ['string', 'null']
-    output.update(action=action, reason='Necesidad concreta según el acuerdo', follow_up_to=None)
-    if action == 'record': output['message'] = None
 assert set(output) == set(schema['properties'])
 def emit(value): print(json.dumps(value), flush=True)
 emit({'id': request['id'], 'result': {'turn': {'id': 'fixture-turn'}}})
@@ -29,7 +23,7 @@ emit({'method': 'item/completed', 'params': {'threadId': params['threadId'], 'tu
 emit({'method': 'turn/completed', 'params': {'turn': {'id': 'fixture-turn', 'status': 'completed'}}})
 "#;
     let mut child = Command::new("python3")
-        .args(["-c", script, action])
+        .args(["-c", script])
         .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -83,7 +77,7 @@ emit({'method': 'turn/completed', 'params': {'turn': {'id': 'fixture-turn', 'sta
 
 #[test]
 fn ordinary_scoped_output_remains_message_only() {
-    let text = render("Observación ficticia", "unused", ScopedOutput::Message).unwrap();
+    let text = render("Observación ficticia", ScopedOutput::Message).unwrap();
     assert_eq!(
         crate::delegation::validate_rendered(&text).unwrap(),
         "Mensaje exclusivo de Gennie"

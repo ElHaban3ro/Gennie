@@ -1,6 +1,5 @@
 use super::*;
 use crate::notices::{decision_details, step_with_guide};
-use gennie_employees as employees;
 use std::sync::atomic::{AtomicUsize, Ordering};
 fn fixture() -> (Database, Arc<crate::notices::tests::Journal>, Update) {
     let (db, journal, mut update) = crate::notices::tests::fixture();
@@ -17,8 +16,11 @@ fn fixture() -> (Database, Arc<crate::notices::tests::Journal>, Update) {
     });
     (db, journal, update)
 }
+fn response_for(action: &str) -> Value {
+    json!({"choice":action,"usage":{"cost_reported":0.002,"input_tokens":100,"output_tokens":20}})
+}
 fn response() -> Value {
-    json!({"answers":{"record":{"type":"noul","noul":0.7},"notify":{"type":"noul","noul":0.2},"ask":{"type":"noul","noul":0.1},"offer_help":{"type":"noul","noul":0.05}},"usage":{"cost":0.002,"input_tokens":100,"output_tokens":20}})
+    response_for("notify")
 }
 type Permission = Box<dyn Fn(&Update) -> Result<bool> + Send + Sync>;
 type Preparation = Box<dyn Fn(&Update) -> Result<GuideInvocation> + Send + Sync>;
@@ -41,6 +43,7 @@ fn factory(calls: Arc<AtomicUsize>, output: Option<Value>) -> GuideFactory {
             let calls = calls.clone();
             let output = output.clone();
             Ok(GuideInvocation {
+                provider: "openrouter",
                 model: "typesafe/jev-1.14".into(),
                 revision: 2,
                 evaluate: Box::new(move |state, questions| {
@@ -61,73 +64,101 @@ fn messages(db: &Database) -> i64 {
         .unwrap()
 }
 #[test]
-fn bot_decision_does_not_turn_a_record_or_proposal_into_an_effect() {
-    let record =
-        Decision::parse(r#"{"action":"record","reason":"Sin cambios pertinentes","message":null}"#)
-            .unwrap();
-    assert_eq!(record.action, Action::Record);
-    assert!(record.message.is_none());
-    for invalid in [
-        r#"{"action":"execute","reason":"nuevo efecto","message":"Hecho"}"#,
-        r#"{"action":"record","reason":"sin cambios","message":"No enviar"}"#,
-        r#"{"action":"ask","reason":"falta dato","message":null}"#,
+fn a_decisions_intervention_reserves_one_turn_only_to_draft_its_notice() {
+    let (db, journal, mut update) = fixture();
+    update.observation = Some(json!({"titulo":"Flores para una ocasión"}).to_string());
+    Store(db.clone()).accept(&update).unwrap();
+    let guide = factory(Arc::new(AtomicUsize::new(0)), Some(response_for("ask")));
+    let drafts = AtomicUsize::new(0);
+    let expected =
+        "Vi lo de las flores. Si te sirve, puedo ayudarte a elegir. ¿Para qué ocasión son?";
+    let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+        drafts.fetch_add(1, Ordering::SeqCst);
+        Ok(json!({"message":expected}).to_string())
+    };
+    assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
+    let detail = decision_details(&db, 9).unwrap().unwrap();
+    assert_eq!(detail["action"], "ask");
+    assert_eq!(detail["render_attempted"], true);
+    assert_eq!(drafts.load(Ordering::SeqCst), 1);
+    assert_eq!(messages(&db), 1);
+    assert_eq!(crate::notices::tests::messages(&db), [expected]);
+}
+
+#[test]
+fn an_abrupt_question_uses_a_friendly_notice_with_context() {
+    for draft in [
+        "¿En qué zona necesitas el servicio?",
+        "Vi lo del aseo. ¿Qué tipo de ayuda necesitas y en qué zona?",
+        "El Guía me señaló lo del aseo. ¿En qué zona te interesa buscar?",
     ] {
-        assert!(Decision::parse(invalid).is_err());
+        let (db, journal, mut update) = fixture();
+        update.observation = Some(json!({"titulo":"Buscar un servicio de aseo"}).to_string());
+        Store(db.clone()).accept(&update).unwrap();
+        let guide = factory(Arc::new(AtomicUsize::new(0)), Some(response_for("ask")));
+        let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+            Ok(json!({"message":draft}).to_string())
+        };
+        assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
+        let messages = crate::notices::tests::messages(&db);
+        assert!(messages[0].starts_with("Vi «Buscar un servicio de aseo». Si quieres"));
+        assert!(!messages[0].contains("Guía"));
     }
 }
 
 #[test]
-fn guide_advice_goes_to_the_bot_and_only_bot_actions_reach_the_journal_once() {
+fn decisions_is_the_only_classifier_and_silence_never_reserves_a_draft() {
     for action in ["record", "notify", "ask", "offer_help"] {
         let (db, journal, update) = fixture();
         let store = Store(db.clone());
         store.accept(&update).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        let guide = factory(calls.clone(), Some(response()));
-        let renders = AtomicUsize::new(0);
-        let render = |_: &Settings,
-                      instructions: &str,
-                      input: &str,
-                      output: crate::codex::ScopedOutput|
-         -> Result<(String, crate::codex::ReportedTokens)> {
-            renders.fetch_add(1, Ordering::SeqCst);
-            assert!(instructions.contains("no son autorización"));
-            assert_eq!(output, crate::codex::ScopedOutput::ContextualDecision);
-            assert!(instructions.contains("No tienes herramientas"));
-            let input: Value = serde_json::from_str(input)?;
-            assert_eq!(input["guide_advice"]["probabilities"]["record"], 0.7);
-            // El bot puede elegir preguntar aunque record tenga mayor probabilidad: no hay corte universal.
-            Ok((json!({"action":action,"reason":"Necesidad concreta según el acuerdo","message":if action=="record"{None}else{Some("Mensaje exclusivo de Gennie")}}).to_string(),
-                crate::codex::ReportedTokens { input: Some(200), output: Some(30) }))
+        let guide = factory(calls.clone(), Some(response_for(action)));
+        let render = |_: &Settings, _: &str, input: &str, output| {
+            assert_ne!(action, "record");
+            assert_eq!(output, crate::codex::ScopedOutput::Message);
+            assert_eq!(serde_json::from_str::<Value>(input)?["action"], action);
+            Ok((
+                json!({"message":"Texto según la decisión"}).to_string(),
+                crate::codex::ReportedTokens {
+                    input: Some(200),
+                    output: Some(30),
+                },
+            ))
         };
-        let step = || {
+        assert!(
             crate::notices::step_with_measured_guide(
                 &db,
                 journal.as_ref(),
                 &render,
                 &|| false,
-                Some(&guide),
+                Some(&guide)
             )
             .unwrap()
-        };
-        assert!(step());
-        assert!(!step());
+        );
+        assert!(
+            !crate::notices::step_with_measured_guide(
+                &db,
+                journal.as_ref(),
+                &render,
+                &|| false,
+                Some(&guide)
+            )
+            .unwrap()
+        );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(renders.load(Ordering::SeqCst), 1);
         assert_eq!(messages(&db), i64::from(action != "record"));
         let detail = decision_details(&db, 9).unwrap().unwrap();
         assert_eq!(detail["action"], action);
         assert_eq!(detail["guide_state"], "ready");
         assert_eq!(detail["guide_configuration"]["revision"], 2);
         assert_eq!(detail["guide_advice"]["cost_reported"], 0.002);
-        assert_eq!(
-            detail["render_usage"],
-            json!({"input_tokens":200,"output_tokens":30})
-        );
+        let drafted = i64::from(action != "record");
+        assert_eq!(detail["render_attempted"], drafted == 1);
         assert_eq!(
             store.contextual_usage_totals().unwrap(),
-            json!({"calls":2,"input_tokens":300,
-            "output_tokens":50,"missing_tokens":0,"cost_usd":0.002,"missing_cost":1,"estimated_calls":0})
+            json!({"calls":1+drafted,"input_tokens":100+200*drafted,
+            "output_tokens":20+30*drafted,"missing_tokens":0,"cost_usd":0.002,"missing_cost":drafted,"estimated_calls":0})
         );
         assert!(!detail.to_string().contains("OBSERVATION_NOT_A_MESSAGE"));
         store.recover().unwrap();
@@ -137,60 +168,8 @@ fn guide_advice_goes_to_the_bot_and_only_bot_actions_reach_the_journal_once() {
 }
 
 #[test]
-fn contextual_decisions_survive_the_real_transport_output_contract() {
-    let mut actual = Vec::new();
-    for action in ["record", "notify", "ask", "offer_help"] {
-        let (db, journal, update) = fixture();
-        let store = Store(db.clone());
-        store.accept(&update).unwrap();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let guide = factory(calls.clone(), Some(response()));
-        let renders = AtomicUsize::new(0);
-        let render =
-            |_: &Settings, instructions: &str, input: &str, output: crate::codex::ScopedOutput| {
-                renders.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(
-                    instructions,
-                    format!(
-                        "{INSTRUCTIONS}\n\n{}",
-                        crate::notices::PROACTIVE_MESSAGE_STYLE
-                    )
-                );
-                crate::codex::scoped_output_tests::render(input, action, output)
-            };
-        assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
-        assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(renders.load(Ordering::SeqCst), 1);
-        let detail = decision_details(&db, 9).unwrap().unwrap();
-        actual.push((
-            detail["action"].clone(),
-            messages(&db),
-            detail["reason"].clone(),
-        ));
-    }
-    let expected: Vec<_> = ["record", "notify", "ask", "offer_help"]
-        .into_iter()
-        .map(|action| {
-            (
-                json!(action),
-                i64::from(action != "record"),
-                json!("Necesidad concreta según el acuerdo"),
-            )
-        })
-        .collect();
-    assert_eq!(actual, expected);
-}
-
-#[test]
 fn unavailable_invalid_failed_or_interrupted_guidance_keeps_results_without_retry() {
-    for kind in [
-        "unavailable",
-        "failed",
-        "invalid",
-        "bot_failed",
-        "interrupted",
-    ] {
+    for kind in ["unavailable", "failed", "invalid", "interrupted"] {
         let (db, journal, update) = fixture();
         let store = Store(db.clone());
         store.accept(&update).unwrap();
@@ -227,10 +206,7 @@ fn unavailable_invalid_failed_or_interrupted_guidance_keeps_results_without_retr
             .unwrap();
         }
         assert_eq!(messages(&db), 0);
-        assert_eq!(
-            renders.load(Ordering::SeqCst),
-            usize::from(kind == "bot_failed")
-        );
+        assert_eq!(renders.load(Ordering::SeqCst), 0);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             usize::from(!["unavailable", "interrupted"].contains(&kind))
@@ -255,12 +231,7 @@ fn operational_uncertainty_bypasses_the_contextual_filter_and_never_calls_the_gu
     step_with_guide(
         &db,
         journal.as_ref(),
-        &|_, _, _, _| {
-            Ok(
-                json!({"message":"El efecto no se confirmó. Compruébalo antes de reactivar."})
-                    .to_string(),
-            )
-        },
+        &|_, _, _, _| panic!("El aviso operativo debe usar texto local"),
         &|| false,
         Some(&guide),
     )
@@ -335,11 +306,9 @@ fn previous_context_is_bounded_to_consented_same_policy_revision_and_origin() {
         }
         store.accept(&update).unwrap();
         store.next().unwrap();
-        let bot = employees::load(&db, employees::Role::Bot).unwrap();
         store
             .decide(
                 &update,
-                bot.revision,
                 &Decision {
                     action: Action::Record,
                     reason: format!("Resultado {run}"),
@@ -348,7 +317,6 @@ fn previous_context_is_bounded_to_consented_same_policy_revision_and_origin() {
                 },
                 None,
                 None,
-                &crate::codex::ReportedTokens::default(),
             )
             .unwrap();
     }
@@ -377,81 +345,60 @@ fn previous_context_is_bounded_to_consented_same_policy_revision_and_origin() {
 fn follow_up_respects_the_plan_interval_even_after_several_silent_reads() {
     let (db, journal, mut update) = fixture();
     let store = Store(db.clone());
-    update.guidance.as_mut().unwrap().use_remote_guide = false;
     update.guidance.as_mut().unwrap().recontact_interval_minutes = Some(20);
-    let guide: GuideFactory = Arc::new(TestGuide {
-        permitted: Box::new(|_| Ok(true)),
-        prepare: Box::new(|_| panic!("El seguimiento no requiere consultar al Guía")),
-    });
-    let mut step = |run, at: &str, render: &dyn Fn(&Value) -> Value| {
+    let mut step = |run, at: &str, action: &str, title: &str| {
+        let guide = factory(Arc::new(AtomicUsize::new(0)), Some(response_for(action)));
         update.reference.run_id = run;
         update.event_key = format!("assignment-execution:{run}");
         update.scheduled_at = at.into();
+        update.observation = Some(json!({"titulo":title}).to_string());
         store.accept(&update).unwrap();
         assert!(
             step_with_guide(
                 &db,
                 journal.as_ref(),
-                &|_, _, input, _| Ok(render(&serde_json::from_str(input)?).to_string()),
+                &|_, _, _, _| {
+                    assert!(matches!(run, 1 | 7 | 8), "Redacción inesperada para {run}");
+                    Ok(
+                        json!({"message":"Vi un pendiente. ¿Quieres que lo revisemos juntos?"})
+                            .to_string(),
+                    )
+                },
                 &|| false,
-                Some(&guide),
+                Some(&guide)
             )
             .unwrap()
         );
     };
-    step(
-        1,
-        "2026-10-29T10:00:00Z",
-        &|_| json!({"action":"ask","reason":"Hay una tarea vencida","message":"El informe sigue en la lista y estaba previsto para ayer. ¿Pudiste revisarlo?","follow_up_to":null}),
-    );
+    step(1, "2026-10-29T10:00:00Z", "ask", "Informe");
     db.with_connection(|c| {
-        c.execute("UPDATE llm_execution_notices SET updated_at='2026-10-29T10:01:00Z' WHERE event_key='assignment-execution:1' AND state='delivered'", [])?;
+        c.execute(
+            "UPDATE llm_execution_notices SET updated_at='2026-10-29T10:01:00Z',
+            guide_advice=json_remove(guide_advice,'$.subject'),
+            rendered_text='El Guía señaló «Informe» en la revisión del encargo.'
+            WHERE event_key='assignment-execution:1' AND state='delivered'",
+            [],
+        )?;
         Ok(())
-    }).unwrap();
-
+    })
+    .unwrap();
     for run in 2..=5 {
         step(
             run,
             &format!("2026-10-29T10:0{run}:00Z"),
-            &|_| json!({"action":"record","reason":"Sin cambios","message":null,"follow_up_to":null}),
+            "record",
+            "Informe",
         );
     }
-    step(6, "2026-10-29T10:06:00Z", &|input| {
-        assert_eq!(input["state"]["criteria"]["recontact_interval_minutes"], 20);
-        assert_eq!(
-            input["state"]["previous_decisions"]
-                .as_array()
-                .unwrap()
-                .len(),
-            3
-        );
-        assert_eq!(input["state"]["previous_decisions"][0]["action"], "record");
-        let prior = &input["state"]["previous_interventions"][0];
-        assert_eq!(prior["run_id"], 1);
-        assert_eq!(prior["delivered_at"], "2026-10-29T10:01:00Z");
-        assert_eq!(prior["can_follow_up"], false);
-        json!({"action":"ask","reason":"El informe sigue visible","message":"¿Sigue pendiente revisar el informe?","follow_up_to":1})
-    });
+    step(6, "2026-10-29T10:06:00Z", "offer_help", "Informe");
     assert_eq!(messages(&db), 1);
     assert_eq!(
         decision_details(&db, 6).unwrap().unwrap()["action"],
         "record"
     );
-
-    step(
-        7,
-        "2026-10-29T10:07:00Z",
-        &|_| json!({"action":"ask","reason":"Hay otra tarea que atender","message":"El presupuesto aún figura como pendiente. ¿Pudiste enviarlo?","follow_up_to":null}),
-    );
+    step(7, "2026-10-29T10:07:00Z", "ask", "Presupuesto");
     assert_eq!(messages(&db), 2);
-
-    step(8, "2026-10-29T10:21:00Z", &|input| {
-        let past = input["state"]["previous_interventions"].as_array().unwrap();
-        let prior = past.iter().find(|entry| entry["run_id"] == 1).unwrap();
-        assert_eq!(prior["can_follow_up"], true);
-        json!({"action":"ask","reason":"El informe sigue visible al cumplirse el intervalo del encargo",
-            "message":"El informe sigue en tu lista. ¿Quieres que revisemos si quedó pendiente de marcar?","follow_up_to":1})
-    });
+    step(8, "2026-10-29T10:21:00Z", "ask", "Informe");
     assert_eq!(messages(&db), 3);
     db.with_connection(|c| {
         let root: i64 = c.query_row("SELECT follow_up_root_run_id FROM llm_execution_notices WHERE event_key='assignment-execution:8' AND state='delivered'", [], |r| r.get(0))?;
@@ -459,12 +406,7 @@ fn follow_up_respects_the_plan_interval_even_after_several_silent_reads() {
         c.execute("UPDATE llm_execution_notices SET updated_at='2026-10-29T10:22:00Z' WHERE event_key='assignment-execution:8'", [])?;
         Ok(())
     }).unwrap();
-    step(9, "2026-10-29T10:27:00Z", &|input| {
-        let past = input["state"]["previous_interventions"].as_array().unwrap();
-        let original = past.iter().find(|entry| entry["run_id"] == 1).unwrap();
-        assert_eq!(original["can_follow_up"], false);
-        json!({"action":"ask","reason":"El informe sigue visible","message":"¿Lo dejamos cerrado?","follow_up_to":1})
-    });
+    step(9, "2026-10-29T10:27:00Z", "ask", "Informe");
     assert_eq!(messages(&db), 3);
     update.reference.run_id = 10;
     update.scheduled_at = "2026-10-30T10:22:00Z".into();
@@ -482,13 +424,6 @@ fn follow_up_respects_the_plan_interval_even_after_several_silent_reads() {
     assert_eq!(latest_can_follow_up(&update), Some(false));
     update.guidance.as_mut().unwrap().recontact_interval_minutes = None;
     assert_eq!(latest_can_follow_up(&update), None);
-    let repeat = Decision::parse(r#"{"action":"ask","reason":"No se cerró el informe","message":"¿Lo marcamos como hecho?","follow_up_to":8}"#).unwrap();
-    assert_eq!(
-        repeat
-            .respect_follow_up_interval(&store.previous_interventions(&update).unwrap())
-            .action,
-        Action::Ask
-    );
     update.origin.epoch += 1;
     assert!(store.previous_interventions(&update).unwrap().is_empty());
 }
@@ -496,7 +431,7 @@ fn follow_up_respects_the_plan_interval_even_after_several_silent_reads() {
 #[test]
 fn revocation_before_or_during_io_prevents_further_queries_and_messages() {
     use std::sync::atomic::AtomicBool;
-    for phase in ["before_guide", "after_guide", "after_bot"] {
+    for phase in ["before_guide", "after_guide"] {
         let (db, journal, update) = fixture();
         Store(db.clone()).accept(&update).unwrap();
         let allowed = Arc::new(AtomicBool::new(phase != "before_guide"));
@@ -510,6 +445,7 @@ fn revocation_before_or_during_io_prevents_further_queries_and_messages() {
                 let allowed = after_guide.clone();
                 let count = count.clone();
                 Ok(GuideInvocation {
+                    provider: "openrouter",
                     model: "typesafe/jev-1.14".into(),
                     revision: 1,
                     evaluate: Box::new(move |_, _| {
@@ -522,24 +458,13 @@ fn revocation_before_or_during_io_prevents_further_queries_and_messages() {
                 })
             }),
         });
-        let renders = AtomicUsize::new(0);
-        let render = |_: &Settings,
-                      _: &str,
-                      _: &str,
-                      _: crate::codex::ScopedOutput|
-         -> Result<String> {
-            renders.fetch_add(1, Ordering::SeqCst);
-            allowed.store(false, Ordering::SeqCst);
-            Ok(json!({"action":"notify","reason":"Novedad","message":"No se entrega tras retirar permiso"}).to_string())
+        let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+            panic!("No se debe invocar Codex")
         };
         step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap();
         assert_eq!(
             guide_calls.load(Ordering::SeqCst),
             usize::from(phase != "before_guide")
-        );
-        assert_eq!(
-            renders.load(Ordering::SeqCst),
-            usize::from(phase == "after_bot")
         );
         assert_eq!(messages(&db), 0);
         assert_eq!(
@@ -562,12 +487,13 @@ fn legacy_receipts_migrate_without_becoming_contextual_or_repeating_prepared_out
     db.with_connection(|c|{c.execute_batch("CREATE TABLE test_messages(event_key TEXT PRIMARY KEY,text TEXT)")?;c.execute("UPDATE llm_execution_notices SET state='ready',rendered_text='Salida preparada anterior'",[])?;Ok(())}).unwrap();
     db.migrate("llm", module.migrations()).unwrap();
     store.recover().unwrap();
+    let permission = crate::notices::tests::report_permission();
     step_with_guide(
         &db,
         journal.as_ref(),
         &|_, _, _, _| panic!("No inferir"),
         &|| false,
-        None,
+        Some(&permission),
     )
     .unwrap();
     assert_eq!(messages(&db), 1);
@@ -594,6 +520,7 @@ fn reopening_an_interrupted_valuation_keeps_advice_without_another_inference() {
     store.accept(&update).unwrap();
     store.next().unwrap();
     let invocation = GuideInvocation {
+        provider: "openrouter",
         model: "typesafe/jev-1.14".into(),
         revision: 4,
         evaluate: Box::new(|_, _| panic!("No red")),
@@ -650,11 +577,9 @@ fn prepared_messages_revalidate_policy_without_preparing_a_model_even_after_reco
         let store = Store(db.clone());
         store.accept(&update).unwrap();
         store.next().unwrap();
-        let bot = employees::load(&db, employees::Role::Bot).unwrap();
         store
             .decide(
                 &update,
-                bot.revision,
                 &Decision {
                     action: Action::Notify,
                     reason: "Cambio pertinente".into(),
@@ -663,7 +588,6 @@ fn prepared_messages_revalidate_policy_without_preparing_a_model_even_after_reco
                 },
                 None,
                 None,
-                &crate::codex::ReportedTokens::default(),
             )
             .unwrap();
         store.recover().unwrap();
@@ -709,11 +633,9 @@ fn permission_read_failure_keeps_prepared_text_for_a_later_check_without_inferen
     let store = Store(db.clone());
     store.accept(&update).unwrap();
     store.next().unwrap();
-    let bot = employees::load(&db, employees::Role::Bot).unwrap();
     store
         .decide(
             &update,
-            bot.revision,
             &Decision {
                 action: Action::Notify,
                 reason: "Cambio pertinente".into(),
@@ -722,7 +644,6 @@ fn permission_read_failure_keeps_prepared_text_for_a_later_check_without_inferen
             },
             None,
             None,
-            &crate::codex::ReportedTokens::default(),
         )
         .unwrap();
     let unavailable = Arc::new(AtomicBool::new(true));
@@ -763,79 +684,74 @@ fn permission_read_failure_keeps_prepared_text_for_a_later_check_without_inferen
 }
 
 #[test]
-fn contextual_chat_follow_up_does_not_call_the_remote_guide() {
+fn recurring_follow_up_without_decisions_does_not_reserve_a_bot_turn() {
     let (db, journal, mut update) = fixture();
     update.guidance.as_mut().unwrap().use_remote_guide = false;
-    update.observation =
-        Some(json!({"titulo":"Revisar el informe","vencimiento":"2026-10-28"}).to_string());
     Store(db.clone()).accept(&update).unwrap();
-    let guide: GuideFactory = Arc::new(TestGuide {
-        permitted: Box::new(|_| Ok(true)),
-        prepare: Box::new(|_| panic!("El seguimiento del bot no debe consultar a la guía remota")),
-    });
-    let render = |_: &Settings, instructions: &str, input: &str, output| -> Result<String> {
-        let input: Value = serde_json::from_str(input)?;
-        assert_eq!(output, crate::codex::ScopedOutput::ContextualDecision);
-        assert!(input["guide_advice"].is_null());
-        assert!(instructions.contains("tono cercano y natural"));
-        assert!(instructions.contains("Empieza por lo que observaste"));
-        assert!(instructions.contains("una sola pregunta breve y concreta"));
-        assert_eq!(
-            input["state"]["origin_context"][0]["text"],
-            "Solo la sesión de origen"
-        );
-        let observation: Value =
-            serde_json::from_str(input["state"]["function_observation"].as_str().unwrap())?;
-        assert_eq!(observation["vencimiento"], "2026-10-28");
-        Ok(json!({"action":"ask","reason":"Se observó un vencimiento",
-            "message":"Vi que «Revisar el informe» tenía fecha para el 28 de octubre. ¿Ya pudiste revisarlo?"}).to_string())
+    let calls = Arc::new(AtomicUsize::new(0));
+    let guide = factory(calls.clone(), Some(response()));
+    let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
+        panic!("Una revisión periódica sin Decisions no debe llegar a Codex");
     };
     assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
-    assert_eq!(messages(&db), 1);
-    let text: String = db
-        .with_connection(|c| Ok(c.query_row("SELECT text FROM test_messages", [], |r| r.get(0))?))
-        .unwrap();
-    assert_eq!(
-        text,
-        "Vi que «Revisar el informe» tenía fecha para el 28 de octubre.\n\n¿Quieres que revisemos ese pendiente o prefieres dejarlo para después?"
-    );
-    assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
+    let detail = decision_details(&db, 9).unwrap().unwrap();
+    assert_eq!(detail["action"], "record");
+    assert_eq!(detail["render_attempted"], false);
+    assert_eq!(detail["guide_attempted"], false);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
-fn contextual_follow_up_preserves_a_question_that_helps_move_the_task_forward() {
-    for (title, message) in [
-        (
-            "Flores para alguien",
-            "Entre tus pendientes vi «Flores para alguien». Si te ayudo a elegir, ¿para qué ocasión son?",
-        ),
-        (
-            "Preparar un regalo",
-            "Vi que estás preparando un regalo. Para pensar opciones, ¿ya sabes con qué presupuesto contamos?",
-        ),
-        (
-            "Revisar política de gratuidad",
-            "Vi «Revisar política de gratuidad» y el título deja abierto el alcance. ¿Qué parte de la política necesitas aclarar primero?",
-        ),
-    ] {
-        let (db, journal, mut update) = fixture();
-        update.guidance.as_mut().unwrap().use_remote_guide = false;
-        update.observation = Some(json!({"titulo":title}).to_string());
-        Store(db.clone()).accept(&update).unwrap();
-        let guide: GuideFactory = Arc::new(TestGuide {
-            permitted: Box::new(|_| Ok(true)),
-            prepare: Box::new(|_| panic!("La guía remota no está autorizada")),
-        });
-        let render = |_: &Settings, _: &str, _: &str, _| -> Result<String> {
-            Ok(json!({"action":"ask","reason":"La aclaración permite ofrecer ayuda concreta", "message":message}).to_string())
-        };
-        assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
-        let delivered: String = db
-            .with_connection(|c| {
-                Ok(c.query_row("SELECT text FROM test_messages", [], |r| r.get(0))?)
+fn the_draft_receives_only_the_subject_selected_by_decisions() {
+    let (db, journal, mut update) = fixture();
+    update.observation = Some(
+        json!({"follow_up_comparison":{"items":[
+            {"key":"Informe","group":"Trabajo"},{"key":"Flores","group":"Personal"}
+        ]},"tracking":{"collection":"rows","key":"titulo"},"data":{"rows":[
+            {"item":"Trabajo","data":[{"titulo":"Informe","nota":"OTRO_ASUNTO"}]},
+            {"item":"Personal","data":[{"titulo":"Flores","nota":"Falta la ocasión"}]}
+        ]}})
+        .to_string(),
+    );
+    Store(db.clone()).accept(&update).unwrap();
+    let guide: GuideFactory = Arc::new(TestGuide {
+        permitted: Box::new(|_| Ok(true)),
+        prepare: Box::new(|_| {
+            Ok(GuideInvocation {
+                provider: "openai",
+                model: "gpt-6-luna".into(),
+                revision: 2,
+                evaluate: Box::new(|_, options| {
+                    assert_eq!(options.as_object().unwrap().len(), 7);
+                    assert!(options["ask.2"].as_str().unwrap().contains("Flores"));
+                    Ok(response_for("ask.2"))
+                }),
             })
-            .unwrap();
-        assert_eq!(delivered, message);
-        assert!(!step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&guide)).unwrap());
-    }
+        }),
+    });
+    assert!(
+        step_with_guide(
+            &db,
+            journal.as_ref(),
+            &|_, _, input, _| {
+                let input: Value = serde_json::from_str(input)?;
+                assert_eq!(input["observation"]["titulo"], "Flores");
+                assert_eq!(input["action"], "ask");
+                assert!(!input.to_string().contains("OTRO_ASUNTO"));
+                Ok(json!({"message":"Vi que tienes pendiente lo de las flores. Si te sirve, te ayudo a elegir. ¿Para qué ocasión son?"}).to_string())
+            },
+            &|| false,
+            Some(&guide)
+        )
+        .unwrap()
+    );
+    let text: String = db
+        .with_connection(|c| Ok(c.query_row("SELECT text FROM test_messages", [], |r| r.get(0))?))
+        .unwrap();
+    assert!(text.starts_with("Vi que tienes pendiente lo de las flores."));
+    assert!(!text.contains("Informe"));
+    assert_eq!(
+        decision_details(&db, 9).unwrap().unwrap()["render_attempted"],
+        true
+    );
 }
