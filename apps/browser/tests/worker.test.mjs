@@ -1,12 +1,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
-import {mkdtemp, rm} from 'node:fs/promises';
+import {mkdtemp, readFile, readdir, rm} from 'node:fs/promises';
 import {existsSync} from 'node:fs';
 import {tmpdir, homedir} from 'node:os';
 import path from 'node:path';
-import {createBrowserSession} from '../src/worker.mjs';
+import {createBrowserSession, debugRecorder} from '../src/worker.mjs';
 const runtime=path.join(homedir(),'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');
+  const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-debug-chromium-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  try {
+    const context=await browser.newContext();
+    context.setDefaultTimeout(400);
+    await context.route('**/*',route=>route.fulfill({contentType:'text/html',body:'<main>Prueba de diagnóstico<input value="texto privado"></main>'}));
+    const plugins=createWebPlugins({directory:path.join(root,'recetas'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+    const fn={name:'open_view',description:'Caso ficticio',parameters:{},transport:'sequence',path:'/',result_type:'object',steps:[{action:'navigate'},{action:'click',selector:'#missing'}]};
+    await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Prueba',origin:'https://example.com',functions:[fn]}});
+    const request={method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',expected_revision:1,program_allowed:true};
+    const directory=path.join(root,'debug');
+    const result=await plugins.dispatch({...request,debug_capture:debugRecorder(directory,request)});
+    assert.equal(result.status,'result_uncertain');
+    const images=await Promise.all((await readdir(directory)).map(async id=>[
+      JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8')),
+      await readFile(path.join(directory,id,'capture.jpg')),
+    ]));
+    const [step,pixels]=images.find(([entry])=>entry.action==='click');
+    assert.equal(step.code,'timeout');
+    assert.equal(step.previous_image,undefined);
+    assert.ok(pixels.length>1024);
+    assert.equal(pixels.readUInt16BE(0),0xffd8);
+  } finally { await browser.close(); }
+});
 test('snapshot distingue nombre calculado de atributos DOM sin exponer valores', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const root=await mkdtemp(path.join(tmpdir(),'gennie-selector-evidence-'));
   const server=createServer((request,response)=>{response.setHeader('content-type','text/html; charset=utf-8');response.end('<main id="scope" class="scope-root" role="main"><button id="toggle" class="state-trigger" aria-expanded="false" aria-labelledby="label" onclick="this.classList.add(\'changed\')"><span id="label">Nombre calculado</span></button><input type="password" name="password" value="fixture-secret" data-token="fixture-token"><div role="button" aria-disabled="true">Control ARIA desactivado</div></main>');});

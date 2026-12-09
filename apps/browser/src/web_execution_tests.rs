@@ -10,6 +10,71 @@ fn metadata() -> Value {
     json!({"plugin_id":"fixture","plugin_name":"Prueba","function_name":"send","revision":1})
 }
 #[test]
+fn browser_debug_opt_in_filters_artifacts_by_chat_and_rejects_invalid_image_ids() {
+    let (controller, db, dir) = fixture();
+    assert!(!controller.debug_enabled().unwrap());
+    controller.set_debug_enabled(true).unwrap();
+    assert!(controller.debug_enabled().unwrap());
+    let id = "1796840000000-00000000-0000-4000-8000-000000000000";
+    let other = "1796840000001-00000000-0000-4000-8000-000000000000";
+    let root = dir.0.join("debug");
+    for (id, scope, status, candidate) in [
+        (id, "chat:one", "failed", "job_104"),
+        (other, "chat:two", "ok", "job_105"),
+    ] {
+        let step = root.join(id);
+        std::fs::create_dir_all(&step).unwrap();
+        std::fs::write(
+            step.join("step.json"),
+            json!({"scope":scope,"status":status,"plugin":"mail","candidate":candidate})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(step.join("capture.jpg"), [255, 216, 255, 217]).unwrap();
+    }
+    let scoped = crate::tools::scoped_contextual_tools(
+        controller.clone(),
+        Arc::new(|| Ok(Some("chat:one".into()))),
+    );
+    let tool = scoped
+        .iter()
+        .find(|t| t.definition["name"] == "browser_debug_steps")
+        .unwrap();
+    let steps = (tool.call)(json!({"failures":true}), gennie_mcp::CallContext::default()).unwrap();
+    assert_eq!(steps["steps"].as_array().unwrap().len(), 1);
+    let step = &steps["steps"][0];
+    assert_eq!(step["id"], id);
+    assert!(step.get("scope").is_none());
+    assert!(controller.is_debug_artifact(std::path::Path::new(
+        step["artifact_path"].as_str().unwrap()
+    )));
+    assert_eq!(controller.debug_image(id).unwrap(), [255, 216, 255, 217]);
+    let job = controller
+        .debug_steps(None, false, Some("mail"), Some(104))
+        .unwrap();
+    assert_eq!(job.len(), 1);
+    assert_eq!(job[0]["id"], id);
+    assert!(
+        controller
+            .debug_steps(None, false, Some("other"), None)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(controller.debug_image("../capture.jpg").is_err());
+    assert!(controller.debug_image(&"é".repeat(25)).is_err());
+    assert!(
+        controller
+            .debug_steps(None, false, None, None)
+            .unwrap()
+            .iter()
+            .all(|step| step.get("artifact_path").is_none())
+    );
+    controller.set_debug_enabled(false).unwrap();
+    assert!(!controller.debug_enabled().unwrap());
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+#[test]
 fn gmail_evidence_is_atomic_and_resolution_requires_uncertain_attempt() {
     let db = db();
     let store = attempts::Store(db.clone());
@@ -435,6 +500,60 @@ fn assistant_can_close_exact_uncertain_attempt_without_claiming_success_or_repla
     assert!(
         (close.call)(json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":1})).is_err()
     );
+    controller.stop().unwrap();
+    db.close().unwrap();
+}
+
+#[test]
+fn assistant_reviews_exact_candidate_timeout_without_replaying_or_inventing_effect() {
+    let (controller, db, dir) = fixture();
+    let store = attempts::Store(db.clone());
+    let attempt = store
+        .reserve(&metadata(), "verify", Some("job_104"))
+        .unwrap();
+    let id = attempt["id"].as_i64().unwrap();
+    store
+        .finish_with_outcome(
+            id,
+            "reported_failure",
+            Some(&json!({"code":"timeout","phase":"action"})),
+            false,
+        )
+        .unwrap();
+    *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(
+        "while IFS= read -r line; do case \"$line\" in *'\"action\":\"get\"'*'\"candidate_id\":\"job_104\"'*) printf '%s\\n' '{\"plugin\":{\"revision\":1,\"manifest\":{\"id\":\"fixture\",\"functions\":[{\"name\":\"send\",\"transport\":\"sequence\",\"read_only\":true,\"workflow\":{\"startup\":\"browser\",\"requests\":[{\"phase\":\"interaction\"}]}}]}}}';; *) exit 1;; esac; done",
+        &dir.0.join("calls"),
+    ));
+    let tools = crate::tools::scoped_contextual_tools(
+        controller.clone(),
+        Arc::new(|| Ok(Some("chat:fixture".into()))),
+    );
+    let review = tools
+        .iter()
+        .find(|tool| tool.definition["name"] == "browser_web_review")
+        .expect("El bot debe poder revisar el intento desde el chat");
+    let args = json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":1});
+    let result = (review.call)(args, gennie_mcp::CallContext::default()).unwrap();
+    assert_eq!(result["status"], "effect_unconfirmed");
+    assert_eq!(result["attempt"]["failure_phase"], "action");
+    assert_eq!(result["recipe"]["declared_read_only"], true);
+    assert_eq!(result["recipe"]["declares_interaction_post"], true);
+    assert_eq!(result["executed"], false);
+    assert_eq!(store.page("fixture", None).unwrap()["total"], 1);
+    assert!(!store.quarantined("fixture", "send").unwrap());
+    for (revision, candidate) in [(2, "job_104"), (1, "job_105")] {
+        let result = controller
+            .inspect_web_attempt(
+                "fixture",
+                id,
+                revision,
+                Some(candidate),
+                gennie_mcp::CallContext::default(),
+            )
+            .unwrap();
+        assert_eq!(result["status"], "attempt_not_found");
+        assert!(result.get("attempt").is_none());
+    }
     controller.stop().unwrap();
     db.close().unwrap();
 }
@@ -992,11 +1111,17 @@ fn gmail_review_uses_saved_evidence_and_never_resends_archive() {
     let log = dir.0.join("review_calls");
     let script = "while IFS= read -r line; do case \"$line\" in *'\"action\":\"gmail_review\"'*) printf '%s\\n' review >> \"$GENNIE_WEB_FIXTURE_LOG\"; printf '%s\\n' '{\"status\":\"applied\"}';; *) printf '%s\\n' unexpected >> \"$GENNIE_WEB_FIXTURE_LOG\"; printf '%s\\n' '{\"status\":\"error\"}';; esac; done";
     *controller.inner.session.lock().unwrap() = Some(process::Session::scripted(script, &log));
-    let result = controller
-        .automate(json!({"method":"gmail_reconcile","attempt_id":id}))
+    let tools = crate::tools::tools(controller.clone());
+    let review = tools
+        .iter()
+        .find(|tool| tool.definition["name"] == "browser_web_review")
         .unwrap();
+    let result =
+        (review.call)(json!({"plugin_id":"fixture","attempt_id":id,"expected_revision":1}))
+            .unwrap();
     assert_eq!(result["status"], "reviewed");
     assert_eq!(result["resolution"], "applied");
+    assert_eq!(result["attempt"]["resolution"], "applied");
     assert_eq!(std::fs::read_to_string(log).unwrap().trim(), "review");
     assert_eq!(
         controller.web_attempts("fixture", None).unwrap()["total"],

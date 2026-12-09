@@ -340,6 +340,26 @@ pub fn connect() -> Result<Snapshot, String> {
 pub fn open_browser() -> Result<Snapshot, String> {
     runtime::request(Operation::OpenBrowser)
 }
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum BrowserDebugRequest {
+    List {
+        failures: bool,
+        plugin: Option<String>,
+        job: Option<i64>,
+    },
+    Set {
+        enabled: bool,
+    },
+    Image {
+        id: String,
+    },
+}
+
+pub fn browser_debug(request: BrowserDebugRequest) -> Result<serde_json::Value, String> {
+    runtime::browser_debug(request)
+}
 pub fn rename_conversation(id: String, title: String) -> Result<Snapshot, String> {
     runtime::request(Operation::Rename(id, title))
 }

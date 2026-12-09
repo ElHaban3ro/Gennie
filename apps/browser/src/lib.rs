@@ -1,5 +1,6 @@
 //! Navegador propio: un contexto persistente compartido por el escritorio y MCP.
 mod attempts;
+mod debug;
 mod process;
 mod tools;
 mod web_execution;
@@ -91,6 +92,7 @@ struct Inner {
     automation_allowed: AtomicBool,
     file_access_allowed: AtomicBool,
     program_allowed: AtomicBool,
+    debug_enabled: AtomicBool,
     session: Mutex<Option<Arc<process::Session>>>,
     attempts: Mutex<Option<attempts::Store>>,
     execution_revision: AtomicU64,
@@ -131,6 +133,7 @@ impl Controller {
                 active_scoped: AtomicUsize::new(0),
                 restore_warning: AtomicBool::new(false),
                 cleanup_warning: AtomicBool::new(false),
+                debug_enabled: AtomicBool::new(false),
             }),
         }
     }
@@ -492,6 +495,10 @@ impl Controller {
         let context = context.with_shutdown(self.inner.stopping.clone());
         context.check()?;
         if let Some(object) = request.as_object_mut() {
+            object.remove("debug_enabled");
+            if self.inner.debug_enabled.load(Ordering::Acquire) {
+                object.insert("debug_enabled".into(), json!(true));
+            }
             object.insert(
                 "program_allowed".into(),
                 json!(allow_program && self.inner.program_allowed.load(Ordering::Acquire)),
@@ -741,6 +748,10 @@ impl AppModule for BrowserModule {
             .attempts
             .lock()
             .map_err(|_| "Diario web inválido")? = Some(store);
+        self.controller
+            .inner
+            .debug_enabled
+            .store(self.controller.debug_enabled()?, Ordering::Release);
         self.controller
             .inner
             .stopping

@@ -820,6 +820,7 @@ dependencies = [
 name = "gennie-plugins"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gennie-browser",
  "gennie-config",
  "gennie-core",

@@ -533,24 +533,37 @@ function pacedContext(context, signal, override = {}) {
   const choose = override.choose || (() => randomInt(5001));
   const wait = override.wait || ((ms, options) => delayTimer(ms, undefined, options));
   const interactions = new Set(['goto','reload','goBack','goForward','click','dblclick','tap','fill','press','type','pressSequentially','check','uncheck','setChecked','selectOption','setInputFiles','hover','focus','blur','dragTo','scrollIntoViewIfNeeded','wheel','move','down','up','insertText','dispatchEvent','evaluate','evaluateAll','$eval','$$eval','get','head','post','put','patch','delete','fetch']);
+  const observations = new Set(['waitFor','waitForURL','waitForLoadState','waitForFunction','textContent','allTextContents','innerText','allInnerTexts','getAttribute','count','isVisible']);
   const factories = new Set(['locator','getByRole','getByText','getByLabel','getByPlaceholder','getByAltText','getByTitle','getByTestId','frameLocator','first','last','nth','filter','and','or','contentFrame','owner','frame','mainFrame','context','page','$','$$','elementHandle','elementHandles','waitForSelector','all']);
   const properties = new Set(['mouse','keyboard','touchscreen','request']);
   const cache = new WeakMap();
   let clock = interactionClocks.get(context);
   if (!clock) { clock = {previous:Promise.resolve(),started:false}; interactionClocks.set(context,clock); }
   function check() { if (signal?.aborted) { const error = new Error('cancelled'); error.name = 'AbortError'; throw error; } }
-  function wrap(value) {
+  async function traced(target, member, key, args, page) {
+    const step = await override.trace.begin?.(key);
+    try {
+      check();
+      const value = await member.apply(target,args);
+      await override.trace(page, key, signal?.aborted ? 'cancelled' : 'ok', null, step);
+      return value;
+    } catch (error) {
+      await override.trace(page, key, signal?.aborted ? 'cancelled' : 'failed', error.name === 'TimeoutError' ? 'timeout' : error.code || 'playwright_error', step);
+      throw error;
+    }
+  }
+  function wrap(value, page) {
     if (!value || (typeof value !== 'object' && typeof value !== 'function')) return value;
     if (cache.has(value)) return cache.get(value);
     const proxy = new Proxy(value, { get(target, key) {
       const member = Reflect.get(target, key, target);
-      if (properties.has(key)) return wrap(member);
+      if (properties.has(key)) return wrap(member, page);
       if (typeof member !== 'function') return member;
-      if (key === 'newPage') return async (...args) => { check(); return wrap(await member.apply(target,args)); };
-      if (key === 'pages' || key === 'frames') return (...args) => member.apply(target,args).map(wrap);
+      if (key === 'newPage') return async (...args) => { check(); const opened = await member.apply(target,args); return wrap(opened, opened); };
+      if (key === 'pages' || key === 'frames') return (...args) => member.apply(target,args).map(item => wrap(item, key === 'pages' ? item : page));
       if (factories.has(key)) return (...args) => {
         const result = member.apply(target,args);
-        const wrapResult = item => Array.isArray(item) ? item.map(wrap) : wrap(item);
+        const wrapResult = item => Array.isArray(item) ? item.map(child => wrap(child, page)) : wrap(item, page);
         return result instanceof Promise ? result.then(wrapResult) : wrapResult(result);
       };
       if (interactions.has(key)) return (...args) => {
@@ -560,11 +573,12 @@ function pacedContext(context, signal, override = {}) {
           check();
           clock.started = true;
           override.onInteraction?.();
-          return member.apply(target,args);
+          return override.trace ? traced(target, member, key, args, page) : member.apply(target,args);
         });
         clock.previous = next.catch(() => {});
         return next;
       };
+      if (override.trace && observations.has(key)) return (...args) => traced(target, member, key, args, page);
       return member.bind(target);
     }});
     cache.set(value,proxy);
@@ -817,13 +831,13 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       await pluginFs.rename(temporary, filename(record.manifest?.id || record.id));
     } finally { await pluginFs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
   }
-  async function execute(manifest, fn, args, evidence, signal, interaction) {
+  async function execute(manifest, fn, args, evidence, signal, interaction, trace) {
     if (fn.transport==='read_flow') return executeReadFlow(fn,args,async (name,values)=>{
       const child=manifest.functions.find(item=>item.name===name);
       if (!child || child.transport==='read_flow' || !canComposeRead(child) || pluginArguments(child,values)) return {status:'execution_failed',diagnostic:{code:'program_error'}};
       if (child.transport==='gmail_inbox' && values.consulta!==undefined && (!values.consulta.trim() || values.consulta.length>1000)) return {status:'invalid_arguments'};
       if ((child.transport==='gmail_print' && !/^[a-f0-9]{1,128}$/i.test(values.id)) || (child.transport==='gmail_importance' && !/^[a-f0-9]{1,16}$/i.test(values.id))) return {status:'invalid_arguments'};
-      const result=await execute(manifest,child,values,undefined,signal,interaction);
+      const result=await execute(manifest,child,values,undefined,signal,interaction,trace);
       if (child.transport==='sequence' && child.read_only===true && result.status==='ok' && Object.values(result.data?.reads || {}).some(read=>read.truncated===true)) result.truncated=true;
       return result;
     },signal);
@@ -833,7 +847,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     catch (error) { return {status:'browser_unavailable',executed:false,diagnostic:{code:programErrorCode(error),phase:'prepare'},message:'No se pudo preparar el navegador; la función no se ejecutó.'}; }
     if (!context) return { status: 'browser_unavailable', executed:false, diagnostic:{code:'program_error',phase:'prepare'}, message:'El navegador no está disponible; la función no se ejecutó.' };
     if (signal?.aborted) return {status:'cancelled',executed:false};
-    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;}});
+    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace});
     if (['linkedin_notifications','linkedin_conversations'].includes(fn.transport)) return linkedinRead(context,manifest,fn,args,signal);
     if (fn.workflow !== undefined) return executeWorkflow(context,target,manifest,fn,args,signal,interaction);
     if (fn.transport === 'sequence') {
@@ -1107,7 +1121,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if (['prepare','preflight','inspect_read'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(request.action === 'prepare' ? { monitoring_fields: monitoringFields(fn), monitoring_tracking: fn.workflow?.tracking } : {}), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
       let result;
       const interaction={started:false};
-      try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction); }
+      try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction, request.debug_capture); }
       catch (error) {
         if (error.code === 'invalid_plugin_arguments') throw error;
         result = fn.transport === 'program' ? { status: 'result_uncertain', message: 'El bloque pudo realizar cambios antes de fallar. Comprueba el resultado antes de repetirlo.' } : { status: error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed' };

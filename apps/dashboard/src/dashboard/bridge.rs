@@ -99,6 +99,9 @@ pub(super) enum Command {
     Plugins,
     Employees,
     OpenBrowser,
+    BrowserDebug {
+        request: api::BrowserDebugRequest,
+    },
     AssistantAvatar {
         assistant: Option<String>,
         revision: String,
@@ -303,6 +306,7 @@ pub(super) fn initialize() -> Result<gennie_auth::Auth, String> {
 
 pub(super) fn dispatch(command: Command) -> Result<Value, String> {
     match command {
+        Command::BrowserDebug { request } => api::browser_debug(request),
         Command::SourceLogo { .. } => {
             Err("El recurso visual pertenece al servidor del dashboard".into())
         }

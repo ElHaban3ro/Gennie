@@ -1964,6 +1964,7 @@ fn session_capabilities(settings: &Settings, tool_names: &[String]) -> Value {
             "background_builder_available":local_control && tool_names.iter().any(|name| name == "plugin_build_start"),
             "background_builder_tools": if local_control { tool_names.iter().filter(|name| matches!(name.as_str(), "plugin_build_start" | "plugin_build_jobs" | "plugin_build_wait")).collect::<Vec<_>>() } else { Vec::new() },
             "builder_schedules_assignments":false,
+            "review_tools": if local_control { tool_names.iter().filter(|name| matches!(name.as_str(), "browser_web_attempts" | "browser_web_review" | "browser_web_close_unconfirmed")).collect::<Vec<_>>() } else { Vec::new() },
             "gmail_reconciliation": if local_control && tool_names.iter().any(|name| name == "browser_gmail_reconcile") { "Para archivo de Gmail incierto, usa browser_gmail_reconcile con el ID del intento antes de pedir intervención. El host no repite la acción y solo confirma cuando la evidencia es suficiente. Si sigue pendiente y el usuario ordena expresamente continuar pese a la incertidumbre, usa browser_web_attempts y browser_web_close_unconfirmed sin afirmar que el efecto ocurrió." } else { "no disponible" },
             "authentication":"solo cuando la operación requiere acceso y la sesión existente no basta"
         },

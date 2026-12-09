@@ -27,6 +27,10 @@ pub(crate) const MIGRATIONS: &[gennie_core::Migration] = &[
         version: 6,
         sql: include_str!("../migrations/0006_gmail_archive_evidence.sql"),
     },
+    gennie_core::Migration {
+        version: 7,
+        sql: include_str!("../migrations/0007_browser_debug.sql"),
+    },
 ];
 const COLUMNS: &str = "id,plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason,CASE WHEN closed_unconfirmed_at IS NOT NULL THEN 'unknown' ELSE resolution END,created_at,updated_at,reviewed_at,COALESCE(failure_code_extended,failure_code),COALESCE(failure_phase_extended,failure_phase),observation_only,closed_unconfirmed_at,(SELECT auto_resolution FROM browser_gmail_archive_evidence WHERE attempt_id=id)";
 macro_rules! attempt_row { () => { |r| {
@@ -42,6 +46,15 @@ fn identifier(s: &str) -> bool {
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
 impl Store {
+    pub fn get(&self, plugin: &str, id: i64, revision: i64) -> Result<Option<Value>> {
+        self.0.with_connection(|c| {
+            let mut query = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM browser_web_attempts WHERE plugin_id=?1 AND id=?2 AND plugin_revision=?3"
+            ))?;
+            Ok(query.query_map(params![plugin, id, revision], attempt_row!())?.next().transpose()?)
+        })
+    }
+
     pub fn gmail_evidence(&self, id: i64) -> Result<Option<Value>> {
         self.0.with_connection(|c| {
             let mut q = c.prepare("SELECT e.account_hash,e.thread_id,e.unread_before,a.plugin_id,a.function_name,a.plugin_revision,a.candidate_id FROM browser_gmail_archive_evidence e JOIN browser_web_attempts a ON a.id=e.attempt_id WHERE a.id=?1 AND a.state='uncertain' AND e.auto_resolution IS NULL")?;

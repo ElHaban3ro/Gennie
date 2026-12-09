@@ -685,7 +685,7 @@ fn pause_for_web_review(controller: &Controller, job: &Job) -> Result<bool> {
     };
     let function = attempt["tool"].as_str().unwrap_or("función desconocida");
     let summary = format!(
-        "Una prueba web quedó sin resultado confirmado. Función: {function}. {explanation} La construcción está detenida hasta revisar el resultado pendiente en Plugins; no se repetirá automáticamente."
+        "Una prueba web quedó sin resultado confirmado. Función: {function}. {explanation} El bot puede comprobar el intento desde el chat. Si sigue sin confirmarse, puedes pedirle que continúe conservando el resultado como desconocido. La operación queda protegida contra reenvíos."
     );
     controller.transition(job.id, "waiting_user", &summary)?;
     Ok(true)
@@ -792,6 +792,15 @@ fn scoped_tools(
     strategy: Arc<Mutex<strategy::BuildStrategy>>,
 ) -> Vec<gennie_mcp::ContextTool> {
     use gennie_mcp::ContextTool as Tool;
+    let debug_scope = controller
+        .0
+        .store
+        .presentation_origin(job.id)
+        .ok()
+        .flatten()
+        .filter(|(_, legacy)| !legacy)
+        .and_then(|(origin, _)| origin.provider_thread)
+        .map(|thread| format!("chat:{thread}"));
     let mut result = Vec::new();
     for tool in gennie_browser::tools(controller.0.browser.clone()) {
         let name = tool.definition["name"].as_str().unwrap_or("");
@@ -820,12 +829,13 @@ fn scoped_tools(
         let job = job.clone();
         let strategy = strategy.clone();
         let page = page.to_owned();
+        let debug_scope = debug_scope.clone();
         let calls = calls.clone();
         let mut definition = tool.definition;
         let name = definition["name"].as_str().unwrap().to_owned();
         if name == "browser_screenshot" {
             definition["description"] = json!(
-                "Imagen real y transitoria de la pestaña propia del constructor, sin exportar un archivo. Complementa el DOM para investigar la interfaz oficial. Si orquestas mediante exec, emite el bloque content de type=image con image(bloque), no lo imprimas como JSON/base64. full_page y target/selector son excluyentes."
+                "Observa en cualquier momento la interfaz de la pestaña propia del constructor. Usa la imagen al explorar un flujo nuevo, comprobar un cambio visual o investigar un fallo, junto con el DOM para identificar controles. La imagen es transitoria. Para un paso anterior registrado, usa plugin_build_screenshots. Si orquestas mediante exec, emite el bloque content de type=image con image(bloque), no lo imprimas como JSON/base64. full_page y target/selector son excluyentes."
             );
         }
         if name == "browser_request" {
@@ -860,6 +870,9 @@ fn scoped_tools(
                 }
                 args["page_id"] = json!(page);
                 args["background_scope"] = json!(true);
+                args["debug_scope"] = json!(debug_scope);
+                args["debug_candidate"] = json!(format!("job_{}", job.id));
+                args["debug_plugin"] = json!(job.plugin_id);
                 args["method"] = json!(name.strip_prefix("browser_").unwrap());
                 let observation_args = args.clone();
                 let result = controller
@@ -983,6 +996,7 @@ fn scoped_tools(
         let calls = calls.clone();
         let strategy = strategy.clone();
         let candidate_ready = ready.clone();
+        let debug_scope = debug_scope.clone();
         result.push(Tool{definition,call:Box::new(move|mut args, context|{
             context.check()?;
             gate(&controller,&job,&calls)?;
@@ -998,6 +1012,7 @@ fn scoped_tools(
                 if args["action"]=="save" && (args["manifest"]["id"]!=job.plugin_id||args["manifest"]["origin"]!=job.origin){return Err("El candidato debe conservar plugin_id y origin del trabajo".into());}
             }
             args["method"]=json!("candidate");args["candidate_id"]=json!(format!("job_{}",job.id));args["plugin_id"]=json!(job.plugin_id);
+            args["debug_scope"]=json!(debug_scope);
             let saving = name == "plugin_candidate" && args["action"] == "save";
             let mut response=controller.0.browser.automate_with_context(args,context.clone())?;
             if response["review_required"] == true {
@@ -1022,6 +1037,72 @@ fn scoped_tools(
             Ok(response)
         })});
     }
+    let visual_controller = controller.clone();
+    let visual_job = job.clone();
+    let visual_calls = calls.clone();
+    let visual_schema = json!({"type":"object","properties":{
+        "action":{"type":"string","enum":["list","view"]},
+        "id":{"type":"string","minLength":50,"maxLength":50},
+        "attempt_id":{"type":"integer","minimum":1},
+        "failures":{"type":"boolean"}
+    },"required":["action"],"additionalProperties":false});
+    result.push(Tool {
+        definition: json!({"name":"plugin_build_screenshots","description":"Consulta capturas guardadas de tu propia construcción cuando estés explorando, verificando o diagnosticando. action=list devuelve pasos recientes y el ID de cada captura, con filtros opcionales attempt_id y failures. action=view devuelve los píxeles como imagen MCP de un ID obtenido en list. El historial requiere que el diagnóstico haya estado activo al ejecutar el paso. previous_image indica que la captura procede de un paso anterior. Para la vista actual usa browser_screenshot. Esta herramienta no navega ni repite acciones. Si orquestas mediante exec, emite content de type=image con image(bloque).","inputSchema":visual_schema,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+        call: Box::new(move |args, context| {
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
+            context.check()?;
+            gate(&visual_controller, &visual_job, &visual_calls)?;
+            gennie_browser::validate_arguments(&visual_schema, &args)?;
+            let browser = &visual_controller.0.browser;
+            let mut steps = browser.debug_steps(
+                None,
+                args["failures"] == true,
+                Some(&visual_job.plugin_id),
+                Some(visual_job.id),
+            )?;
+            if let Some(attempt) = args["attempt_id"].as_i64() {
+                steps.retain(|step| step["attempt"] == attempt);
+            }
+            if args["action"] == "list" {
+                steps.truncate(20);
+                return Ok(json!({"status":"ready","steps":steps}));
+            }
+            let id = args["id"].as_str().ok_or("Falta el identificador de captura")?;
+            let Some(step) = steps.into_iter().find(|step| step["id"] == id) else {
+                return Ok(json!({"status":"step_not_found"}));
+            };
+            if step["image"] != true {
+                return Ok(json!({"status":"image_unavailable","step":step}));
+            }
+            let Ok(bytes) = browser.debug_image(id) else {
+                return Ok(json!({"status":"image_unavailable","step":step}));
+            };
+            context.check()?;
+            gennie_mcp::with_image(json!({"status":"ready","step":step}), STANDARD.encode(bytes), "image/jpeg")
+        }),
+    });
+    let review_controller = controller.clone();
+    let review_job = job.clone();
+    let review_calls = calls.clone();
+    let review_schema = json!({"type":"object","properties":{
+        "attempt_id":{"type":"integer","minimum":1},
+        "expected_revision":{"type":"integer","minimum":1}
+    },"required":["attempt_id","expected_revision"],"additionalProperties":false});
+    result.push(Tool {
+        definition: json!({"name":"plugin_candidate_review","description":"Comprueba el intento exacto del candidato actual antes de pedir intervención. Usa el ID y la revisión del diario del trabajo. Devuelve evidencia del fallo y comprueba con una lectura independiente el efecto de archivo de Gmail si hay evidencia previa. Nunca repite la operación original ni permite declarar un efecto sin prueba.","inputSchema":review_schema}),
+        call: Box::new(move |args, context| {
+            context.check()?;
+            gate(&review_controller, &review_job, &review_calls)?;
+            gennie_browser::validate_arguments(&review_schema, &args)?;
+            review_controller.0.browser.inspect_web_attempt(
+                &review_job.plugin_id,
+                args["attempt_id"].as_i64().ok_or("Falta intento web")?,
+                args["expected_revision"].as_i64().ok_or("Falta revisión web")?,
+                Some(&format!("job_{}", review_job.id)),
+                context,
+            )
+        }),
+    });
     let investigation_controller = controller.clone();
     let investigation_job = job.clone();
     let investigation_calls = calls.clone();
@@ -1109,7 +1190,7 @@ _context.check()?;
             if !name.starts_with("browser_")
                 && !matches!(
                     name,
-                    "plugin_candidate" | "plugin_candidate_test" | "plugin_build_findings"
+                    "plugin_candidate" | "plugin_candidate_test" | "plugin_build_findings" | "plugin_build_screenshots"
                 )
             {
                 return tool;
@@ -1189,6 +1270,8 @@ fn independent_observation_allowed(name: &str, args: &Value) -> bool {
             | "browser_find"
             | "browser_read"
             | "plugin_build_findings"
+            | "plugin_candidate_review"
+            | "plugin_build_screenshots"
     ) || (name == "plugin_candidate" && args["action"] == "get")
 }
 fn independent_candidate_allowed(pending: &Value, candidate: &Value, args: &Value) -> bool {
@@ -1716,21 +1799,44 @@ mod retry_tests {
     #[test]
     fn uncertain_attempt_allows_independent_findings_but_blocks_actions_and_ready() {
         let (store, _, job) = running_build();
-        let root = std::env::temp_dir().join("gennie-independent-uncertainty-test");
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "gennie-independent-uncertainty-{}-{stamp}",
+            std::process::id()
+        ));
         let browser =
             gennie_browser::BrowserModule::new(root.clone()).with_database(store.0.clone());
+        browser.controller().set_automation_allowed(true);
         store
             .0
             .migrate("browser", gennie_core::AppModule::migrations(&browser))
             .unwrap();
         store.0.with_connection(|c| { c.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason) VALUES('mail','Mail','read',1,'job_1','verify','uncertain','reported_failure')", [])?; Ok(()) }).unwrap();
+        let navigating = "1796840000000-00000000-0000-4000-8000-000000000000";
+        let failed = "1796840000001-00000000-0000-4000-8000-000000000000";
+        let foreign = "1796840000002-00000000-0000-4000-8000-000000000000";
+        for (id, candidate, status, attempt) in [
+            (navigating, job.id, "ok", None),
+            (failed, job.id, "failed", Some(1)),
+            (foreign, job.id + 1, "failed", Some(1)),
+        ] {
+            let step = root.join("debug").join(id);
+            std::fs::create_dir_all(&step).unwrap();
+            std::fs::write(step.join("step.json"), json!({
+                "plugin":"mail","candidate":format!("job_{candidate}"),"status":status,"attempt":attempt,
+            }).to_string()).unwrap();
+            std::fs::write(step.join("capture.jpg"), [0xff, 0xd8, 0xff, 0xd9]).unwrap();
+        }
         let module = PluginsModule::new(
             store.0.clone(),
             browser.controller(),
             Arc::new(TestJournal),
             crate::AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
             root.join("helper"),
-            root,
+            root.clone(),
         );
         let controller = module.controller();
         controller.0.enabled.store(true, Ordering::Release);
@@ -1749,6 +1855,38 @@ mod retry_tests {
             (find("plugin_build_findings").call)(json!({"action":"list"}), ctx.clone()).unwrap()["jobs"],
             json!([])
         );
+        assert_eq!(
+            (find("plugin_candidate_review").call)(
+                json!({"attempt_id":1,"expected_revision":2}),
+                ctx.clone()
+            )
+            .unwrap()["status"],
+            "attempt_not_found"
+        );
+        let screenshots = find("plugin_build_screenshots");
+        let list = (screenshots.call)(json!({"action":"list"}), ctx.clone()).unwrap();
+        assert_eq!(list["steps"].as_array().unwrap().len(), 2);
+        let failures = (screenshots.call)(
+            json!({"action":"list","failures":true,"attempt_id":1}),
+            ctx.clone(),
+        )
+        .unwrap();
+        assert_eq!(failures["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(failures["steps"][0]["id"], failed);
+        assert_eq!(
+            (screenshots.call)(json!({"action":"view","id":foreign}), ctx.clone()).unwrap()["status"],
+            "step_not_found"
+        );
+        for id in [navigating, failed] {
+            let capture =
+                (screenshots.call)(json!({"action":"view","id":id}), ctx.clone()).unwrap();
+            let content = &capture["__gennie_mcp_output_v1"];
+            assert_eq!(content["image"]["type"], "image");
+            assert_eq!(content["image"]["mimeType"], "image/jpeg");
+            assert_eq!(content["image"]["data"], "/9j/2Q==");
+            assert_eq!(content["data"]["step"]["id"], id);
+            assert!(content["data"]["step"].get("artifact_path").is_none());
+        }
         for (name, args) in [
             ("browser_navigate", json!({"url":"https://example.com/"})),
             ("browser_click", json!({"selector":"button"})),
@@ -1769,6 +1907,7 @@ mod retry_tests {
             1
         );
         controller.0.mcp.stop().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
     fn independent_candidate_requires_known_distinct_observation_and_complete_pending_page() {
@@ -1838,7 +1977,12 @@ mod retry_tests {
                 .summary
                 .contains("agotó el tiempo de espera durante una lectura")
         );
-        assert!(saved.summary.contains("resultado pendiente en Plugins"));
+        assert!(saved.summary.contains("comprobar el intento desde el chat"));
+        assert!(
+            saved
+                .summary
+                .contains("conservando el resultado como desconocido")
+        );
         assert!(!saved.summary.contains("Revisa su efecto en el servicio"));
         assert_eq!(saved.attempts, 1);
         assert!(!reconcile_reviewed_builds(&controller).unwrap());

@@ -1,5 +1,15 @@
 # Navegador persistente de Gennie — D-026
 
+## Diagnóstico de pasos
+
+El constructor puede mirar la pantalla actual con `browser_screenshot` desde el inicio de la exploración y consultar el historial de su propia construcción con `plugin_build_screenshots`. Puede recuperar una captura registrada tanto de un paso completado como de un fallo, incluso si la pestaña de la prueba ya se cerró. La herramienta filtra por trabajo y puede identificar el intento exacto. Entrega una imagen MCP por selección, con metadatos del paso y sin exponer la ruta local.
+
+Al activarlo en Ajustes, el worker registra las operaciones de exploración y las llamadas de interacción y observación instrumentadas en las recetas: paso, fecha, resultado y código, con referencia al intento cuando existe. Guarda hasta 120 pasos en `browser/debug`. Las capturas JPEG se toman de la pestaña de trabajo, con campos editables enmascarados. El texto visible de la página puede aparecer en la imagen. El registro no guarda URLs, parámetros, selectores ni mensajes libres de Playwright.
+
+Los JPG y metadatos tienen permisos 0600 bajo directorios 0700. Una captura que falla o excede 512 KiB deja el paso registrado. Cuando se reutiliza la última captura anterior al fallo se indica explícitamente. El diagnóstico añade tiempo a cada paso y no repite operaciones. Un fallo completo del proceso puede dejar solo los pasos que ya se habían guardado.
+
+Una cuenta de administrador del dashboard permite revisar la secuencia y filtrar errores. La ficha de Plugins filtra por plugin o trabajo y se actualiza aproximadamente cada segundo. El worker registra el paso en curso antes de invocarlo y actualiza ese mismo registro al terminar. Mientras espera, la ficha puede mostrar la última captura disponible, identificada como anterior. `browser_debug_steps` conserva el ámbito de la conversación original, incluidos sus trabajos de construcción vinculados. Si se pide una imagen por Telegram, el bot adjunta ese JPG con el código del fallo mediante la ruta y el recibo de adjuntos existentes. El diagnóstico no envía capturas automáticamente.
+
 ## Requisito y alcance
 
 Un navegador dedicado que pueda abrir el usuario desde la barra superior del dashboard para iniciar sesión y preparar sitios. La ventana visible y la automatización alternan el uso del mismo perfil persistente; no se copia ni automatiza el navegador personal. No se incorporan conectores de IA ni un servidor HTTP/CDP.

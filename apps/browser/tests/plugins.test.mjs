@@ -1,9 +1,76 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, readFile, stat, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWebPlugins, validateWebPlugin } from '../src/plugins.mjs';
+import { debugRecorder } from '../src/worker.mjs';
+
+test('diagnóstico registra cada paso y captura un timeout antes de cerrar la receta', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-browser-debug-'));
+  t.after(() => rm(root, {recursive:true, force:true}));
+  let closed = false, clicks = 0, captures = 0;
+  let entered, continueNavigation;
+  const navigationStarted = new Promise(resolve => { entered = resolve; });
+  const navigationFinished = new Promise(resolve => { continueNavigation = resolve; });
+  const page = {
+    url: () => 'https://example.com/',
+    goto: async () => { entered(); await navigationFinished; },
+    locator: () => ({ click: async () => {
+      clicks++;
+      const error = new Error('contenido privado');
+      error.name = 'TimeoutError';
+      throw error;
+    } }),
+    isClosed: () => closed,
+    frames: () => [page],
+    screenshot: async options => {
+      assert.equal(closed, false);
+      assert.equal(options.mask.length, 1);
+      captures++;
+      return Buffer.from([255, 216, 255, 217]);
+    },
+    close: async () => { closed = true; },
+  };
+  const directory = path.join(root, 'debug');
+  const plugins = createWebPlugins({
+    directory: path.join(root, 'plugins'),
+    getContext: () => ({newPage:async () => page}),
+    interactionDelay:{choose:() => 0, wait:async () => {}},
+  });
+  const fn = { name:'open_view', description:'Cambiar de vista', parameters:{}, transport:'sequence',
+    path:'/', result_type:'object', steps:[{action:'navigate'},{action:'click',selector:'#tab'}] };
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{
+    id:'fixture',name:'Prueba',origin:'https://example.com',functions:[fn],
+  }});
+  const request = { method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',
+    expected_revision:1,program_allowed:true,debug_scope:'chat:fixture',debug_attempt:953 };
+  const running = plugins.dispatch({...request,debug_capture:debugRecorder(directory,request)});
+  await navigationStarted;
+  try {
+    const [id] = await readdir(directory);
+    const entry = JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8'));
+    assert.equal(entry.action, 'goto');
+    assert.equal(entry.status, 'running');
+    assert.equal(captures, 0);
+  } finally { continueNavigation(); }
+  const result = await running;
+  assert.equal(result.status, 'result_uncertain');
+  assert.equal(clicks, 1);
+  assert.equal(captures, 2);
+  const entries = await Promise.all((await readdir(directory)).map(async id => {
+    const entry = JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8'));
+    assert.equal((await stat(path.join(directory,id,'capture.jpg'))).mode & 0o777, 0o600);
+    assert.equal(entry.scope, 'chat:fixture');
+    assert.equal(entry.attempt, 953);
+    assert.ok(!JSON.stringify(entry).includes('contenido privado'));
+    return entry;
+  }));
+  entries.sort((a,b) => a.step-b.step);
+  assert.deepEqual(entries.map(({action,status,code}) => [action,status,code]), [
+    ['goto','ok',null], ['click','failed','timeout'],
+  ]);
+});
 
 const manifest = () => ({ id: 'mail', name: 'Correo de prueba', origin: 'https://example.com', login_url: 'https://example.com/login', login_urls: ['https://example.com/login'], functions: [{ name: 'list', description: 'Consulta de prueba', parameters: { after: 'string' }, transport: 'http', path: '/api/messages', query: { after: '{after}' }, result_type: 'array', result_pointer: '/messages', fields: { id: '/id', subject: '/subject' } }] });
 test('secuencia comprueba destinatario y exige un mensaje nuevo y editor vacío', async t => {

@@ -1,6 +1,75 @@
 //! Un solo paso con reserva durable para todos los consumidores de recetas web.
 use super::*;
 impl Controller {
+    /// Inspecciona el recibo exacto y solo reconcilia efectos con evidencia verificable.
+    pub fn inspect_web_attempt(
+        &self,
+        plugin: &str,
+        id: i64,
+        revision: i64,
+        candidate_scope: Option<&str>,
+        context: gennie_mcp::CallContext,
+    ) -> Result<Value> {
+        context.check()?;
+        if !self.inner.automation_allowed.load(Ordering::Acquire) {
+            return Err(AutomationPermissionRequired.into());
+        }
+        let store = self.attempt_store()?;
+        let Some(attempt) = store.get(plugin, id, revision)?.filter(|attempt| {
+            candidate_scope.is_none_or(|candidate| attempt["candidate_id"] == candidate)
+        }) else {
+            return Ok(json!({"status":"attempt_not_found","executed":false}));
+        };
+        if attempt["state"] != "uncertain" {
+            return Ok(json!({"status":attempt["state"],"attempt":attempt,"executed":false}));
+        }
+        if store.gmail_evidence(id)?.is_some() {
+            let mut result = self.automate_with_context(
+                json!({"method":"gmail_reconcile","attempt_id":id}),
+                context,
+            )?;
+            result["attempt"] = store.get(plugin, id, revision)?.unwrap_or(attempt);
+            return Ok(result);
+        }
+        let mut request = json!({"method":"plugins","action":"get","plugin_id":plugin});
+        if let Some(candidate) = attempt["candidate_id"].as_str() {
+            request["method"] = json!("candidate");
+            request["candidate_id"] = json!(candidate);
+        }
+        let record = self.automate_with_context(request, context)?;
+        let recipe = if record["plugin"]["revision"] == revision
+            && record["plugin"]["manifest"]["id"] == plugin
+        {
+            record["plugin"]["manifest"]["functions"]
+                .as_array()
+                .and_then(|functions| functions.iter().find(|f| f["name"] == attempt["tool"]))
+                .map(|function| {
+                    let workflow = &function["workflow"];
+                    json!({
+                        "transport":function["transport"],
+                        "declared_read_only":function["read_only"] == true,
+                        "browser_startup":workflow["startup"] == "browser",
+                        "declares_interaction_post":workflow["requests"].as_array().is_some_and(|rules| {
+                            rules.iter().any(|rule| rule["phase"] == "interaction")
+                        })
+                    })
+                })
+        } else {
+            None
+        };
+        let attempt = store.get(plugin, id, revision)?.unwrap_or(attempt);
+        let status = if attempt["state"] == "uncertain" {
+            "effect_unconfirmed"
+        } else {
+            attempt["state"].as_str().unwrap_or("attempt_not_found")
+        };
+        Ok(
+            json!({"status":status,"attempt":attempt,"recipe":recipe,"executed":false,
+            "automatic_evidence":false,
+            "instruction":"La configuración describe lo que la receta permitía. No acredita qué solicitudes salieron ni qué ocurrió. Usa observaciones independientes autorizadas. Si el usuario pide expresamente continuar pese a la incertidumbre, el bot puede cerrar como desconocido desde el chat; no repitas la operación."}),
+        )
+    }
+
     pub(super) fn review_gmail_attempt(
         &self,
         id: i64,
@@ -274,6 +343,9 @@ impl Controller {
         self.execution_changed();
         // Vincula la ejecución al tipo comprobado antes de crear la reserva.
         let mut execution_request = request.clone();
+        if request["debug_enabled"] == true {
+            execution_request["debug_attempt"] = reserved["id"].clone();
+        }
         execution_request["checked_transport"] = prepared["transport"].clone();
         if prepared["observation_only"].is_boolean() {
             execution_request["checked_observation_only"] = prepared["observation_only"].clone();

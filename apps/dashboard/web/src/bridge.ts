@@ -135,6 +135,7 @@ export type DashboardAction =
   | { action: "set_telegram_profile"; user: string; bot: string; profile: string | null }
 
 type Request = DashboardAction
+  | { action: "browser_debug"; request: { action: "list"; failures: boolean; plugin?: string; job?: number } | { action: "set"; enabled: boolean } | { action: "image"; id: string } }
   | { action: "source_logo"; source: LogoSource }
   | { action: "snapshot" | "plugins" | "employees" | "proactivity_activity" }
   | { action: "assistant_avatar"; assistant?: string; revision: string }

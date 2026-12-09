@@ -339,10 +339,24 @@ pub fn tools(controller: Controller) -> Vec<Tool> {
             false,
         ),
         (
+            "debug_steps",
+            "Consulta los pasos recientes de diagnóstico del chat actual, incluidas sus capturas. Usa failures=true para localizar un fallo. artifact_path identifica el JPG real para adjuntar con chat_attach_file si el usuario lo solicita. Si previous_image=true, indica que la captura corresponde al paso anterior. Usa el código del fallo y el nombre del paso en el pie. Nunca repitas una operación para conseguir una captura.",
+            json!({"failures":{"type":"boolean"}}),
+            vec![],
+            true,
+        ),
+        (
             "web_attempts",
             "Consulta los intentos web pendientes de un plugin. Si el plugin tiene una marca de eliminación confirmada, conserva sus intentos como resultado desconocido y evita pedir revisar una ficha inexistente. No realiza acciones en el servicio; mantiene la cuarentena de la función anterior.",
             json!({"plugin_id":string(64),"after":integer(1,2147483647)}),
             vec!["plugin_id"],
+            false,
+        ),
+        (
+            "web_review",
+            "Antes de pedir una revisión humana, comprueba el intento exacto con plugin, ID y revisión de browser_web_attempts. Lee el recibo y metadatos de la misma revisión de la receta. Si hay evidencia previa de archivo Gmail, comprueba el efecto por observación y registra applied solo cuando se confirma. No reejecuta la operación ni acepta una resolución elegida por el modelo. effect_unconfirmed conserva la incertidumbre. Si el usuario pide continuar pese a ella, usa browser_web_close_unconfirmed desde el chat.",
+            json!({"plugin_id":string(64),"attempt_id":integer(1,2147483647),"expected_revision":integer(1,2147483647)}),
+            vec!["plugin_id", "attempt_id", "expected_revision"],
             false,
         ),
         (
@@ -558,6 +572,14 @@ fn invoke(
     {
         return Err("Faltan datos de la receta web".into());
     }
+    if method == "debug_steps" {
+        let scope = scope
+            .as_deref()
+            .ok_or("El diagnóstico requiere el chat de origen")?;
+        return Ok(
+            json!({"steps":controller.debug_steps(Some(scope), value["failures"] == true, None, None)?}),
+        );
+    }
     if method == "web_attempts" {
         let plugin = value["plugin_id"].as_str().ok_or("Falta plugin web")?;
         let current = controller.web_attempts(plugin, value["after"].as_i64())?;
@@ -566,6 +588,17 @@ fn invoke(
             return controller.web_attempts(plugin, value["after"].as_i64());
         }
         return Ok(current);
+    }
+    if method == "web_review" {
+        return controller.inspect_web_attempt(
+            value["plugin_id"].as_str().ok_or("Falta plugin web")?,
+            value["attempt_id"].as_i64().ok_or("Falta intento web")?,
+            value["expected_revision"]
+                .as_i64()
+                .ok_or("Falta revisión web")?,
+            None,
+            context,
+        );
     }
     if method == "web_close_unconfirmed" {
         context.check()?;

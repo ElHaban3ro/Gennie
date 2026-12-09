@@ -17,6 +17,7 @@ import { SourceLogo, webLogo } from "./source-logo"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
+import { BrowserDebug } from "./browser-debug"
 
 function useCatalogue<T>(kind: "plugins" | "employees") {
   const [data, setData] = useState<T>()
@@ -42,11 +43,11 @@ const pluginStatus: Record<string, [string, Tone]> = {
 }
 const roles: Record<string, string> = { bot: "Asistente", helper: "Constructor", guide: "Guía" }
 
-export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
-  browserEnabled: boolean; busy: boolean; onBrowser: () => void; activeChat: string | null
+export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, activeChat }: {
+  browserEnabled: boolean; diagnosticsAllowed: boolean; busy: boolean; onBrowser: () => void; activeChat: string | null
 }) {
   const { data, error, loading, reload } = useCatalogue<PluginCatalogue>("plugins")
-  const [detail, setDetail] = useState<{ label: string; description: string; website?: string } | null>(null)
+  const [detail, setDetail] = useState<{ label: string; description: string; website?: string; plugin?: string; job?: number } | null>(null)
   const [mcp, setMcp] = useState<McpSource | null>(null)
   const [operationError, setOperationError] = useState("")
   const [pending, setPending] = useState(false)
@@ -107,7 +108,7 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
             : !plugins.length ? <Empty icon={Globe2} title="Sin plugins web publicados" description="Puedes pedir a Gennie que prepare uno desde el chat." />
             : <div className="divide-y">{plugins.map(({ manifest, revision }) => {
               const label = manifest.name || manifest.title || manifest.display_name || manifest.id
-              const open = () => setDetail({ label, description: manifest.description || manifest.id, website: manifest.origin ?? "" })
+              const open = () => setDetail({ label, description: manifest.description ?? "", website: manifest.origin ?? "", plugin: manifest.id })
               const actions: RowAction[] = [
                 { label: "Funciones", icon: Wrench, disabled: pending, run: () => setPluginTools({
                   id: manifest.id, label, revision, origin: manifest.origin, functions: manifest.functions?.map(item => item.name) ?? [],
@@ -182,13 +183,16 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
               <TableBody>{jobs.map(job => {
                 const [label, tone] = pluginStatus[job.state] ?? [job.state, "neutral"]
                 const job_id = Number(job.id)
-                const open = async () => {
-                  try {
-                    const result = await change({ action: "get_job", job_id }, false)
-                    setDetail({ label: job.plugin_id, description: JSON.stringify(result, null, 2), website: job.origin ?? "" })
-                  } catch { /* El aviso permanece visible. */ }
-                }
-                const actions: RowAction[] = [{ label: "Ver trabajo", icon: Eye, disabled: pending, run: open }]
+                const open = () => setDetail({ label: job.plugin_id, description: `Construcción ${job_id}`, website: job.origin ?? "", plugin: job.plugin_id, job: job_id })
+                const actions: RowAction[] = [
+                  { label: "Ver trabajo", icon: Eye, disabled: pending, run: open },
+                  { label: "Detalles del trabajo", icon: ClipboardList, disabled: pending, run: async () => {
+                    try {
+                      const result = await change({ action: "get_job", job_id }, false)
+                      setDetail({ label: job.plugin_id, description: JSON.stringify(result, null, 2), website: job.origin ?? "" })
+                    } catch { /* El aviso permanece visible. */ }
+                  } },
+                ]
                 if (["running", "queued", "waiting_user", "interrupted", "blocked"].includes(job.state)) {
                   actions.push({ label: "Cancelar trabajo", icon: Square, disabled: pending, run: () => void change({ action: "cancel", job_id }).catch(() => {}) })
                 }
@@ -233,14 +237,15 @@ export function Plugins({ browserEnabled, busy, onBrowser, activeChat }: {
       </Tabs>}
     </Card>
     <Dialog open={!!detail} onOpenChange={open => { if (!open) setDetail(null) }}>
-      {detail && <DialogContent>
-        <DialogHeader className="flex-row items-start gap-4 pr-6 text-left">
-          {detail.website !== undefined && <SourceLogo source={webLogo(detail.website)} name={detail.label} size="size-18 rounded-xl text-2xl" />}
+      {detail && <DialogContent className={detail.plugin && diagnosticsAllowed ? "max-h-[90dvh] overflow-y-auto p-3 sm:max-w-5xl sm:p-5" : undefined}>
+        <DialogHeader className="flex-row items-start gap-3 pr-8 text-left">
+          {detail.website !== undefined && <SourceLogo source={webLogo(detail.website)} name={detail.label} size="size-10 rounded-lg text-xl" />}
           <div className="grid min-w-0 gap-2">
-            <DialogTitle>{detail.label}</DialogTitle>
-            <DialogDescription className="max-h-[65vh] overflow-auto break-words whitespace-pre-wrap">{detail.description}</DialogDescription>
+            <DialogTitle className="break-words">{detail.label}</DialogTitle>
+            <DialogDescription className="max-h-[65vh] overflow-auto break-words whitespace-pre-wrap">{detail.description || detail.plugin}</DialogDescription>
           </div>
         </DialogHeader>
+        {detail.plugin && diagnosticsAllowed && <BrowserDebug key={`${detail.plugin}:${detail.job ?? ""}`} plugin={detail.plugin} job={detail.job} />}
       </DialogContent>}
     </Dialog>
     <Dialog open={!!pluginTools} onOpenChange={open => { if (!open) setPluginTools(null) }}>

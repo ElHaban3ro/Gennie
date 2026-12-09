@@ -10,6 +10,7 @@ import { request, type DashboardAction, type EmployeeCatalogue, type GeneralSett
 import { RowActions, type RowAction } from "./row-actions"
 import { VoiceForm } from "./audio-settings"
 import { Empty, Services, Status, type Tone } from "./overview"
+import { BrowserDebug } from "./browser-debug"
 
 const accessLabels: Record<TelegramAccount["access"], [string, Tone]> = {
   approved: ["Aprobado", "good"], blocked: ["Bloqueado", "neutral"], pending: ["Pendiente", "warn"],
@@ -31,8 +32,8 @@ function integrationEnabled(settings: GeneralSettings, key: string) {
   return settings.integrations[key] && (key !== "live" || settings.modes.live === "codex")
 }
 
-export function Settings({ snapshot, busy, onAction }: {
-  snapshot: Snapshot; busy: boolean; onAction: (command: DashboardAction) => Promise<Snapshot | null>
+export function Settings({ snapshot, diagnosticsAllowed, busy, onAction }: {
+  snapshot: Snapshot; diagnosticsAllowed: boolean; busy: boolean; onAction: (command: DashboardAction) => Promise<Snapshot | null>
 }) {
   const [decision, setDecision] = useState<{ account: TelegramAccount; access: "approved" | "blocked" } | null>(null)
   const [general, setGeneral] = useState<GeneralSettings | null>(null)
@@ -63,6 +64,7 @@ export function Settings({ snapshot, busy, onAction }: {
       </TabsContent>
       <TabsContent value="integrations" className={panelClass}>
         <Services snapshot={snapshot} showConversationModel={false} onConnect={() => void onAction({ action: "connect" })} busy={busy} />
+        {diagnosticsAllowed && <BrowserDebug />}
         {snapshot.general && <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><Settings2 size={15} className="subtle" /> Integraciones</h2><Button size="sm" variant="outline" disabled={busy} onClick={() => setGeneral(snapshot.general)}><Pencil /> Editar integraciones</Button></div>
           <dl className="divide-y">{Object.keys(snapshot.general.integrations).map(key => {

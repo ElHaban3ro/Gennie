@@ -1,6 +1,6 @@
 // Sesión Patchright privada: interfaz acotada por stdio, sin servidor HTTP/CDP.
 import { createRequire } from 'node:module';
-import { mkdir, chmod, writeFile, readFile, readdir, lstat, stat, realpath, rename, link, unlink, rmdir } from 'node:fs/promises';
+import { mkdir, chmod, writeFile, readFile, readdir, lstat, stat, realpath, rename, link, unlink, rmdir, rm } from 'node:fs/promises';
 import { randomUUID, createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
@@ -9,6 +9,76 @@ import { createWebPlugins } from './plugins.mjs';
 const TEXT_LIMIT = 20000;
 const RESPONSE_LIMIT = 4 * 1024 * 1024;
 const SESSION_LIMIT = 64 * 1024 * 1024;
+const DEBUG_TOOLS = new Set(['navigate','history','snapshot','find','read','wait_for','click','fill','press','hover','scroll','select_option','check','dialog','request','upload','tabs','plugin_run','candidate']);
+const DEBUG_LIMIT = 120;
+const DEBUG_ID = /^\d{13}-[a-f0-9-]{36}$/;
+let lastDebugTimestamp = 0;
+
+function debugCode(value) {
+  return typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : 'playwright_error';
+}
+
+export function debugRecorder(directory, request) {
+  const run = randomUUID();
+  let number = 0, lastImage;
+  async function record(page, action, status, reason, existing, diagnostic) {
+    if (!existing) lastDebugTimestamp = Math.max(Date.now(), lastDebugTimestamp + 1);
+    const id = existing?.id ?? `${lastDebugTimestamp}-${randomUUID()}`;
+    const staging = path.join(directory, `.${id}`);
+    const entry = {
+      run, step: existing?.step ?? ++number, at: existing?.at ?? new Date().toISOString(), action, status,
+      scope: request.debug_scope || request.scope || null,
+      candidate: request.debug_candidate || request.candidate_id || null,
+      plugin: request.debug_plugin || request.plugin_id || null,
+      operation: request.method,
+      function: request.function_name || null,
+      attempt: request.debug_attempt || null,
+      code: reason ? debugCode(reason) : null,
+      ...(diagnostic?.phase ? { phase: debugCode(diagnostic.phase) } : {}),
+      ...(Number.isSafeInteger(diagnostic?.step_index) ? { recipe_step: diagnostic.step_index } : {}),
+    };
+    try {
+      let image;
+      if (page && !page.isClosed() && status !== 'cancelled') {
+        try {
+          const mask = page.frames().map(frame => frame.locator('input, textarea, [contenteditable]:not([contenteditable="false"])'));
+          const bytes = await page.screenshot({ type: 'jpeg', quality: 55, scale: 'css', timeout: 600, mask });
+          if (bytes.length <= 512 * 1024) image = lastImage = bytes;
+        } catch { /* El estado del paso sigue disponible si los píxeles no se pudieron leer. */ }
+      }
+      if (!image && status === 'failed' && lastImage) {
+        image = lastImage;
+        entry.previous_image = true;
+      }
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      if (!(await lstat(directory)).isDirectory()) return;
+      await chmod(directory, 0o700);
+      const destination = path.join(directory, id);
+      if (existing) {
+        if (image) await writeFile(path.join(destination, 'capture.jpg'), image, { mode: 0o600 });
+        const pending = path.join(destination, '.step.json');
+        await writeFile(pending, JSON.stringify(entry), { mode: 0o600 });
+        await rename(pending, path.join(destination, 'step.json'));
+        return;
+      }
+      await mkdir(staging, { mode: 0o700 });
+      if (image) await writeFile(path.join(staging, 'capture.jpg'), image, { mode: 0o600 });
+      await writeFile(path.join(staging, 'step.json'), JSON.stringify(entry), { mode: 0o600 });
+      await rename(staging, destination);
+      const names = await readdir(directory);
+      const expired = names.filter(name => DEBUG_ID.test(name)).sort().reverse().slice(DEBUG_LIMIT);
+      const abandoned = names.filter(name => name.startsWith('.') && DEBUG_ID.test(name.slice(1))
+        && Number(name.slice(1, 14)) < Date.now() - 3600000);
+      expired.push(...abandoned);
+      await Promise.all(expired.map(name => rm(path.join(directory, name), { recursive: true, force: true })));
+      return { id, step: entry.step, at: entry.at };
+    } catch {
+      await rm(staging, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  record.begin = action => record(null, action, 'running');
+  return record;
+}
 const WINDOW_EXTENSION_MANIFEST = JSON.stringify({ manifest_version: 3, name: 'Gennie Web - ventana', version: '1.0', background: { service_worker: 'window.js' } });
 // La restauración nativa prevalece sobre --window-size. No accede a pestañas ni sitios.
 const WINDOW_EXTENSION_SCRIPT = `
@@ -895,6 +965,13 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       if (idleClosing) await idleClosing;
       if (idleError) { idleError = false; if (request?.method !== 'open') return { error: 'No se pudo cerrar o restaurar el navegador tras la inactividad.', code: 'idle_close_failed' }; }
       activeRequests++;
+      const operation = request?.method;
+      const recipe = operation === 'candidate' || operation === 'plugin_run';
+      const trace = request?.debug_enabled === true && DEBUG_TOOLS.has(operation)
+        && (!recipe || ['run', 'verify'].includes(request.action))
+        ? debugRecorder(path.join(path.dirname(profile), 'debug'), request) : null;
+      if (trace) request = { ...request, debug_capture: trace };
+      const activeStep = trace && !recipe ? await trace.begin(operation) : null;
       try {
         // La comprobación del encargo solo lee el catálogo publicado.
         if (request?.method === 'plugin_run' && request.action === 'inspect_read') {
@@ -905,11 +982,28 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
           const prepared = await plugins.dispatch({ ...request, operation: request.action, action: 'preflight' });
           if (prepared.status !== 'ready') return prepared;
         }
-        if (request?.scope && !(request.method === 'plugin_run' && request.action === 'preflight')) return await executeScoped(request, signal);
-        if (['open', 'background', 'task_page'].includes(request?.method)) return await withLifecycle(() => execute(request, signal));
-        return await execute(request, signal);
+        const scoped = request?.scope && !(request.method === 'plugin_run' && request.action === 'preflight');
+        const response = scoped ? await executeScoped(request, signal)
+          : ['open', 'background', 'task_page'].includes(request?.method)
+            ? await withLifecycle(() => execute(request, signal)) : await execute(request, signal);
+        if (trace) {
+          const reason = response.code || response.diagnostic?.code
+            || (recipe && !['ok', 'already_satisfied'].includes(response.status) ? response.status : null);
+          const pageId = response.page_id || request.page_id || scopes.get(request.scope)?.selected;
+          const page = recipe ? null : pages.get(pageId)?.page || (!scoped && !request.background_scope ? selected?.page : null);
+          await trace(page, recipe ? request.action : operation, signal?.aborted ? 'cancelled' : reason ? 'failed' : 'ok', reason, activeStep, response.diagnostic);
+        }
+        return response;
       }
-      catch (error) { return { error: errorMessage(error), code: error.code || (error.name === 'TimeoutError' ? 'timeout' : 'playwright_error') }; }
+      catch (error) {
+        const code = error.code || (error.name === 'TimeoutError' ? 'timeout' : 'playwright_error');
+        if (trace) {
+          const pageId = request.page_id || scopes.get(request.scope)?.selected;
+          const page = recipe ? null : pages.get(pageId)?.page || (!request.scope && !request.background_scope ? selected?.page : null);
+          await trace(page, operation, signal?.aborted ? 'cancelled' : 'failed', code, activeStep);
+        }
+        return { error: errorMessage(error), code };
+      }
       finally { activeRequests--; if (!activeRequests) scheduleIdle(); }
     },
     close,

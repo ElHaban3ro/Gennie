@@ -66,6 +66,12 @@ Cuando la persona pide continuar pero el efecto histórico no puede determinarse
 
 Si una prueba del candidato queda incierta, el constructor continúa investigando alternativas independientes controladas antes de solicitar intervención; un intento activo de otra operación y los intentos de otros plugins no provocan esta pausa. La ficha de un candidato aún no publicado carga el diario aunque no haya metadatos iniciales. Un trabajo cancelado con resultados pendientes permanece visible para permitir su revisión. La revisión conserva su carácter humano y no repite la operación. Al quedar resueltos todos los pendientes del plugin, el constructor reanuda automáticamente ese trabajo si mantiene los permisos y no hay instrucciones con recepción incierta; una resolución unknown conserva la cuarentena del programa original. También reconcilia revisiones ya registradas al arrancar.
 
+## Comprobación desde el chat y el constructor
+
+`browser_web_review` permite al bot consultar un recibo exacto por plugin, ID y revisión. `plugin_candidate_review` ofrece la misma comprobación al constructor, restringida al candidato de su trabajo. Si sigue disponible la misma revisión, la respuesta identifica el transporte y si el flujo declaraba lectura, usaba arranque web y permitía un POST de interacción. Esos metadatos describen la receta. El recibo conserva el fallo observado y no permite deducir qué solicitudes salieron.
+
+Cuando el intento tiene evidencia previa de archivo en Gmail, las herramientas reutilizan la comprobación de cuenta, conversación y estado de lectura para registrar un efecto confirmado sin repetir la acción. Los demás casos conservan el estado incierto y permiten investigar con observaciones independientes. Si el usuario pide expresamente continuar, el bot puede cerrar el intento como desconocido desde el mismo chat. El diario conserva la cuarentena y el constructor puede retomar una vía de lectura controlada.
+
 ## Eliminación confirmada con resultado pendiente — 31 de octubre de 2026
 
 La eliminación confirmada cancela los trabajos y cierra los intentos inciertos como desconocidos, sin atribuir applied/not_applied ni volver a ejecutar. El diario y la cuarentena de la función se conservan. Al iniciar una construcción, el host también recupera los intentos de plugins eliminados anteriormente, tras comprobar dos veces su marca de eliminación bajo exclusión del navegador; no trata como eliminado un plugin ausente sin marca o uno que fue recreado.

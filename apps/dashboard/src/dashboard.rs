@@ -5,7 +5,7 @@ mod logos;
 
 use access::Access;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Request, State},
     http::{StatusCode, Uri, header},
@@ -170,10 +170,20 @@ async fn local_request(State(state): State<Server>, mut request: Request, next: 
     response
 }
 
-async fn command(State(state): State<Server>, body: Bytes) -> Response {
+async fn command(
+    State(state): State<Server>,
+    Extension(session): Extension<gennie_auth::Session>,
+    body: Bytes,
+) -> Response {
     let Ok(command) = serde_json::from_slice(&body) else {
         return error(StatusCode::BAD_REQUEST, "La operación web no es válida.");
     };
+    if matches!(&command, bridge::Command::BrowserDebug { .. }) && !session.account.is_admin {
+        return error(
+            StatusCode::FORBIDDEN,
+            "El diagnóstico del navegador requiere una cuenta de administrador.",
+        );
+    }
     if let bridge::Command::SourceLogo { source } = command {
         return Json(json!({"data": logos::resolve(source).await})).into_response();
     }

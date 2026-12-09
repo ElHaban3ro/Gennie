@@ -16,6 +16,10 @@ Ejecuta `cargo run --locked` y abre el enlace que imprime la terminal. El servid
 
 **Abrir Gennie Web** está en la barra superior cuando el navegador está habilitado. Su tooltip indica en qué equipo se abre la ventana.
 
+En **Ajustes → Integraciones → Diagnóstico de Gennie Web**, **Capturar pasos** activa el registro en las siguientes operaciones. La lista se actualiza mientras está abierta y permite seleccionar un paso para ver su captura, fecha y código de fallo. **Solo fallos** filtra los pasos. En el Telegram de origen, se puede pedir a Gennie la captura registrada de un fallo.
+
+En **Plugins**, la ficha de un plugin web muestra su actividad de Playwright. Al abrir una fila de **Construcciones** se muestran los pasos de ese trabajo. La vista sigue el último paso mientras está abierta, incluso si aún está en curso. Al seleccionar un paso anterior, **Seguir el último paso** vuelve a la vista en directo.
+
 Los avisos generales aparecen en una tarjeta arriba a la derecha. Se cierran a los ocho segundos o al pulsar **Cerrar aviso**.
 
 En las listas, un clic en la fila abre su ficha cuando está disponible. El botón de **tres puntos** y el **clic derecho** sobre la fila abren el mismo menú de acciones. Acciones únicas como **Citar mensaje** conservan su botón directo y también están disponibles con clic derecho.

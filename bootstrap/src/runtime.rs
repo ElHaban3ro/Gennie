@@ -44,6 +44,10 @@ pub(crate) enum Operation {
     },
     Connect,
     OpenBrowser,
+    BrowserDebug(
+        BrowserDebugRequest,
+        Sender<std::result::Result<serde_json::Value, String>>,
+    ),
     Rename(String, String),
     Delete(String),
     DeleteAll,
@@ -116,6 +120,12 @@ pub(crate) fn start(
                     }
                     Ok((Operation::Memory(model, reply), _)) => {
                         let _ = reply.send(backend.model_memory(model));
+                    }
+                    Ok((Operation::BrowserDebug(request, reply), _)) => {
+                        let _ = reply.send(
+                            browser_debug_response(&backend.browser, request)
+                                .map_err(|error| error.to_string()),
+                        );
                     }
                     Ok((Operation::EmployeeRequest(request, reply), _)) => {
                         let result = backend
@@ -403,6 +413,50 @@ pub(crate) fn employee_request(request: String) -> std::result::Result<String, S
     result
         .recv()
         .map_err(|_| "El backend dejó de responder".to_string())?
+}
+
+pub(crate) fn browser_debug(
+    request: BrowserDebugRequest,
+) -> std::result::Result<serde_json::Value, String> {
+    let sender = HANDLE
+        .lock()
+        .map_err(|_| "Estado inválido")?
+        .as_ref()
+        .ok_or("El backend no está iniciado")?
+        .sender
+        .clone();
+    let (reply, result) = mpsc::channel();
+    let (unused, _) = mpsc::channel();
+    sender
+        .try_send((Operation::BrowserDebug(request, reply), unused))
+        .map_err(|_| "El backend está ocupado o se está cerrando")?;
+    result
+        .recv()
+        .map_err(|_| "El backend dejó de responder".to_owned())?
+}
+
+fn browser_debug_response(
+    browser: &gennie_browser::Controller,
+    request: BrowserDebugRequest,
+) -> Result<serde_json::Value> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use serde_json::json;
+    Ok(match request {
+        BrowserDebugRequest::Set { enabled } => {
+            browser.set_debug_enabled(enabled)?;
+            json!({"enabled":enabled})
+        }
+        BrowserDebugRequest::List {
+            failures,
+            plugin,
+            job,
+        } => {
+            json!({"enabled":browser.debug_enabled()?,"steps":browser.debug_steps(None, failures, plugin.as_deref(), job)?})
+        }
+        BrowserDebugRequest::Image { id } => {
+            json!({"image": STANDARD.encode(browser.debug_image(&id)?)})
+        }
+    })
 }
 
 pub(crate) fn model_memory(model: LocalModel) -> std::result::Result<Option<u64>, String> {
@@ -2078,6 +2132,7 @@ impl Backend {
             | Operation::Memory(..)
             | Operation::ProposalRequest(..)
             | Operation::EmployeeRequest(..)
+            | Operation::BrowserDebug(..)
             | Operation::ReadAssistantAvatar(..) => unreachable!(),
         }
         Ok(())

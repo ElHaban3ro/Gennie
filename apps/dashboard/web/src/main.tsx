@@ -304,11 +304,11 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
               <div className="subtle border-t px-4 py-2 text-xs">{filtered.length} de {snapshot.assignments.length} encargos</div>
             </Card>}
             {page === "plugins" && (snapshot.plugins_available
-              ? <Plugins browserEnabled={snapshot.browser_available} busy={busy} onBrowser={browser} activeChat={assistant?.active_id ?? null} />
+              ? <Plugins browserEnabled={snapshot.browser_available} diagnosticsAllowed={session.is_admin} busy={busy} onBrowser={browser} activeChat={assistant?.active_id ?? null} />
               : <Card className="surface"><Empty icon={Boxes} title="Plugins desactivados"
                 action={<Button size="sm" variant="outline" onClick={() => navigate("settings")}><Settings2 /> Abrir Ajustes</Button>} /></Card>)}
             {page === "employees" && <Employees assistants={snapshot.assistant_chats} />}
-            {page === "settings" && <Settings snapshot={snapshot} busy={busy} onAction={action} />}
+            {page === "settings" && <Settings snapshot={snapshot} diagnosticsAllowed={session.is_admin} busy={busy} onAction={action} />}
             <AssignmentDetails item={selectedAssignment} zone={snapshot.timezone} onClose={() => setDetail(null)}>
               {selectedAssignment && <>
                 <AssignmentRecords key={selectedAssignment.id} item={selectedAssignment} />

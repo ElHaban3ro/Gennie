@@ -42,6 +42,8 @@ Al abrir Gennie se solicita automáticamente la conexión de Codex en segundo pl
 
 Capturas, PDF y descargas de Gennie Web pertenecen a `browser/artifacts` y persisten tras cerrar; directorio 0700, archivos 0600 y nombres generados. Upload requiere lectura de archivos activada y rutas explícitas elegidas para la tarea; vaciar/cancelar una selección no lee archivos. No añade preferencias ni variables de entorno. Ver D-026.
 
+`browser_debug_settings` persiste la preferencia de diagnóstico de Gennie Web, desactivada inicialmente. Ajustes la publica después del guardado y las siguientes operaciones la aplican sin reiniciar. No requiere variables de entorno.
+
 Las recetas web viven en `browser/plugins`, directorio 0700 y JSON 0600, con revisión y evidencia mínima por función. No añaden variables, preferencias, credenciales ni tablas. Sesión compartida y acceso únicamente bajo demanda; no solicitar login al guardar una receta o consultar contenido público. Ver [D-027](../decisions/web-plugins.md).
 
 El constructor de plugins usa un workspace/CLI home por trabajo bajo Application Support/Gennie/plugins/builds, con hilo Codex propio y los ajustes de modelo/esfuerzo vigentes. Reutiliza el mecanismo de autenticación aislada existente sin copiar credenciales. No incorpora variables ni secretos nuevos; la construcción no tiene plazo. Catálogo UI/MCP propio independiente de permisos de comandos; construir/ejecutar requiere control de apps y comandos. Los bloques programables, que ejecutan código Node sin sandbox, requieren además lectura y escritura de archivos activadas. Ver [D-027](../decisions/web-plugins.md).

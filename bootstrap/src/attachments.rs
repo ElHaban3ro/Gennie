@@ -125,7 +125,7 @@ pub(crate) fn observe_browser_tools(
         match value {
             Value::Object(map) => {
                 for (key, value) in map {
-                    if key == "path" {
+                    if key == "path" || key == "artifact_path" {
                         if let Some(path) = value.as_str() {
                             out.push(path.into());
                         }
@@ -145,7 +145,7 @@ pub(crate) fn observe_browser_tools(
     for tool in tools.iter_mut().filter(|t| {
         matches!(
             t.definition["name"].as_str(),
-            Some("browser_screenshot" | "browser_pdf" | "browser_download")
+            Some("browser_screenshot" | "browser_pdf" | "browser_download" | "browser_debug_steps")
         )
     }) {
         let previous = std::mem::replace(
@@ -156,6 +156,7 @@ pub(crate) fn observe_browser_tools(
         let invocation = invocation.clone();
         let browser = browser.clone();
         let observed = observations.clone();
+        let diagnostics = tool.definition["name"] == "browser_debug_steps";
         tool.call = Box::new(move |args, context| {
             let listing = args["action"] == "list";
             let result = previous(args, context)?;
@@ -169,10 +170,13 @@ pub(crate) fn observe_browser_tools(
                 {
                     let mut candidates = Vec::new();
                     paths(&result, &mut candidates);
-                    for path in candidates
-                        .into_iter()
-                        .filter(|path| browser.is_artifact(path))
-                    {
+                    for path in candidates.into_iter().filter(|path| {
+                        if diagnostics {
+                            browser.is_debug_artifact(path)
+                        } else {
+                            browser.is_artifact(path)
+                        }
+                    }) {
                         let _ = observed.remember(key.clone(), &path);
                     }
                 }
@@ -290,7 +294,7 @@ mod tests {
             &mut captures,
             db.clone(),
             invocation.clone(),
-            browser,
+            browser.clone(),
             observed.clone(),
         );
         (captures[0].call)(serde_json::json!({}), gennie_mcp::CallContext::default()).unwrap();
@@ -308,6 +312,44 @@ mod tests {
         );
         let desktop = folder.0.join("desktop.jpg");
         let jpeg = [0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
+        let debug = folder
+            .0
+            .join("debug/1796840000000-00000000-0000-4000-8000-000000000000/capture.jpg");
+        std::fs::create_dir_all(debug.parent().unwrap()).unwrap();
+        std::fs::write(&debug, jpeg).unwrap();
+        let captured = debug.clone();
+        let mut diagnostics = vec![ContextTool {
+            definition: serde_json::json!({"name":"browser_debug_steps"}),
+            call: Box::new(move |_, _| {
+                Ok(serde_json::json!({"steps":[{"artifact_path":captured, "code":"timeout"}]}))
+            }),
+        }];
+        observe_browser_tools(
+            &mut diagnostics,
+            db.clone(),
+            invocation.clone(),
+            browser,
+            observed.clone(),
+        );
+        (diagnostics[0].call)(
+            serde_json::json!({"failures":true}),
+            gennie_mcp::CallContext::default(),
+        )
+        .unwrap();
+        assert!(!observed.allows("channel-b", &debug));
+        let receipt = (sender.call)(
+            serde_json::json!({"path":debug, "caption":"click · timeout"}),
+            gennie_mcp::CallContext::default(),
+        )
+        .unwrap();
+        assert_eq!(receipt["status"], "ready");
+        assert_eq!(receipt["attachment"]["kind"], "photo");
+        assert_eq!(
+            control
+                .attachment_bytes("channel-a", receipt["attachment"]["id"].as_i64().unwrap())
+                .unwrap(),
+            jpeg
+        );
         std::fs::write(&desktop, jpeg).unwrap();
         let captured = desktop.clone();
         let capture = scope_desktop_capture(
