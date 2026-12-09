@@ -2,6 +2,7 @@ mod access;
 mod auth;
 mod bridge;
 mod logos;
+mod voice;
 
 use access::Access;
 use axum::{
@@ -35,6 +36,7 @@ struct Server {
     origin: String,
     access: Access,
     auth: gennie_auth::Auth,
+    voice_relay: Option<std::sync::Arc<api::TelegramVoiceRelay>>,
     auth_work: std::sync::Arc<tokio::sync::Semaphore>,
     commands: mpsc::Sender<Option<Work>>,
     history: mpsc::Sender<Option<Work>>,
@@ -91,7 +93,7 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
         }
         Ok::<_, String>(())
     });
-    let auth = startup
+    let (auth, voice_relay) = startup
         .await
         .map_err(|_| "El coordinador no pudo arrancar")??;
     let (history, mut reads) = mpsc::channel::<Option<Work>>(8);
@@ -108,6 +110,7 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
         origin,
         access,
         auth,
+        voice_relay: voice_relay.clone(),
         auth_work: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
         commands: commands.clone(),
         history: history.clone(),
@@ -117,6 +120,7 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
     let result = tokio::select! {
         result = async { axum::serve(listener, router).await } => result.map_err(|error| error.to_string()),
         result = stop => result,
+        result = voice::clean_sessions(voice_relay) => match result {},
     };
     let _ = history.send(None).await;
     let history_result = history_worker.await;
@@ -131,6 +135,7 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
 fn router(state: Server) -> Router {
     Router::new()
         .merge(auth::routes())
+        .merge(voice::routes())
         .route(
             "/api/command",
             post(command).layer(DefaultBodyLimit::max(MAX_REQUEST_BYTES)),
@@ -141,6 +146,11 @@ fn router(state: Server) -> Router {
 }
 
 async fn local_request(State(state): State<Server>, mut request: Request, next: Next) -> Response {
+    let policy = if voice::is_route(request.method(), request.uri().path()) {
+        voice::POLICY
+    } else {
+        POLICY
+    };
     let mut response = match auth::check_request(
         &state,
         request.method(),
@@ -158,7 +168,7 @@ async fn local_request(State(state): State<Server>, mut request: Request, next: 
         Err(response) => response,
     };
     for (name, value) in [
-        ("content-security-policy", POLICY),
+        ("content-security-policy", policy),
         ("x-content-type-options", "nosniff"),
         ("referrer-policy", "no-referrer"),
         ("cache-control", "no-store"),

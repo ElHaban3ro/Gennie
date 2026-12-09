@@ -76,6 +76,8 @@ D-047: llm::turn posee identidades/contextos de Speak; bootstrap coordina stop_r
 
 ## Telegram como entrada al mismo Gennie
 
+Para voz integrada, Dashboard posee las rutas HTTP y Telegram posee la señalización SDP en memoria. Bootstrap entrega la misma instancia al dashboard y al worker del bot. La interfaz HTTP expone únicamente las operaciones de la Mini App. El worker intercambia las del host en memoria.
+
 Telegram conserva transporte, aprobación, rutas y diario de envíos propios. Bootstrap adapta su entrada al mismo servicio conversacional de LLM y sus avisos a la API pública de Presence, sin dependencias Rust entre esas apps ni SQL cruzado. Presence 0021 conserva los hilos por canal; Telegram 0002 conserva rutas y cursores. Su dependencia opcional de lifecycle con llm permite cerrar el canal antes del proveedor.
 
 Telegram 0003 distingue el ingreso `processed` de cada salida enviada, conserva identidad de mensaje/fragmento y permite que una salida pase delante de su ingreso aún en proceso. Presence expone los mensajes completos del canal; no leer sus tablas desde Telegram ni generar de nuevo la petición para recuperar una entrega.

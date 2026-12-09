@@ -68,6 +68,7 @@ struct Handle {
     sender: SyncSender<(Operation, Reply)>,
     thread: JoinHandle<()>,
     db: Database,
+    voice_relay: Option<Arc<gennie_telegram::live_relay::Relay>>,
 }
 static PLUGINS: Mutex<Option<gennie_plugins::Controller>> = Mutex::new(None);
 static EXECUTIONS: Mutex<Option<gennie_assignments::execution::Controller>> = Mutex::new(None);
@@ -107,7 +108,11 @@ pub(crate) fn start(
                 *slot = backend.execution_control.clone();
             }
             backend.publish();
-            let _ = ready_tx.send(Ok((backend.snapshot.clone(), backend.state.db.clone())));
+            let _ = ready_tx.send(Ok((
+                backend.snapshot.clone(),
+                backend.state.db.clone(),
+                backend.voice_relay.clone(),
+            )));
             loop {
                 match commands.recv_timeout(Duration::from_millis(25)) {
                     Ok((Operation::Stop, reply)) => {
@@ -193,8 +198,13 @@ pub(crate) fn start(
         .recv()
         .map_err(|_| "El backend terminó durante el arranque")?
     {
-        Ok((snapshot, db)) => {
-            *guard = Some(Handle { sender, thread, db });
+        Ok((snapshot, db, voice_relay)) => {
+            *guard = Some(Handle {
+                sender,
+                thread,
+                db,
+                voice_relay,
+            });
             Ok(snapshot)
         }
         Err(e) => {
@@ -226,6 +236,17 @@ pub(crate) fn web_auth() -> std::result::Result<gennie_auth::Auth, String> {
         .db
         .clone();
     gennie_auth::Auth::open(db).map_err(|error| error.to_string())
+}
+
+pub(crate) fn web_voice_relay()
+-> std::result::Result<Option<Arc<gennie_telegram::live_relay::Relay>>, String> {
+    Ok(HANDLE
+        .lock()
+        .map_err(|_| "Estado inválido")?
+        .as_ref()
+        .ok_or("El backend no está iniciado")?
+        .voice_relay
+        .clone())
 }
 
 pub(crate) fn read_chat_page(
@@ -662,6 +683,7 @@ fn configure_browser_permissions(
 }
 
 struct Backend {
+    voice_relay: Option<Arc<gennie_telegram::live_relay::Relay>>,
     executions: Option<gennie_assignments::execution::Runner>,
     execution_control: Option<gennie_assignments::execution::Controller>,
     guide: gennie_proactivity::Controller,
@@ -861,6 +883,8 @@ impl Backend {
         } else {
             (None, None)
         };
+        let voice_relay = (!host_microphone && live_url.is_some() && live_secret.is_none())
+            .then(|| Arc::new(gennie_telegram::live_relay::Relay::default()));
         let telegram = Arc::new(
             gennie_telegram::Telegram::new(secrets.telegram_bot_token, |_, _, _, _| {
                 Err("La integración conversacional de Telegram no está disponible".into())
@@ -935,25 +959,31 @@ impl Backend {
                     .synthesize_voice_note(text, spoken, stop)
             })?
             .with_attachment_storage(state.config.database_path.with_extension("telegram-files"))?
-            .with_live(live_url, live_secret, move |request, offer, stop, peer| {
-                if !telegram_live_ready.load(std::sync::atomic::Ordering::Acquire) {
-                    return Err("La conversación de Gennie todavía no está disponible".into());
-                }
-                let settings = telegram_settings(&telegram_live_db, request.profile_id.as_deref())?;
-                telegram_live_llm.live_in_channel_for(
-                    (
-                        &request.channel_key,
-                        request
-                            .profile_id
-                            .as_deref()
-                            .unwrap_or(assistants::DEFAULT_ASSISTANT_ID),
-                    ),
-                    offer,
-                    &settings,
-                    stop,
-                    &mut |answer| peer(answer),
-                )
-            })?,
+            .with_live(
+                live_url,
+                live_secret,
+                voice_relay.clone(),
+                move |request, offer, stop, peer| {
+                    if !telegram_live_ready.load(std::sync::atomic::Ordering::Acquire) {
+                        return Err("La conversación de Gennie todavía no está disponible".into());
+                    }
+                    let settings =
+                        telegram_settings(&telegram_live_db, request.profile_id.as_deref())?;
+                    telegram_live_llm.live_in_channel_for(
+                        (
+                            &request.channel_key,
+                            request
+                                .profile_id
+                                .as_deref()
+                                .unwrap_or(assistants::DEFAULT_ASSISTANT_ID),
+                        ),
+                        offer,
+                        &settings,
+                        stop,
+                        &mut |answer| peer(answer),
+                    )
+                },
+            )?,
         );
         let telegram_control = telegram.controller(state.db.clone());
         modules.push(telegram);
@@ -1197,6 +1227,7 @@ impl Backend {
         };
         let local_live = host_microphone && active.contains("live");
         let mut backend = Self {
+            voice_relay,
             executions: None,
             execution_control: None,
             plugins,

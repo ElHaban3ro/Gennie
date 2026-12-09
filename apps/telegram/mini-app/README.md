@@ -2,7 +2,15 @@
 
 La Mini App usa el micrófono y el altavoz del dispositivo. El audio viaja por WebRTC a OpenAI con el GPT Live de la sesión ChatGPT de Codex en Gennie. El servicio HTTPS intercambia SDP y verifica la firma de Telegram con su clave pública. La negociación ICE consulta el servidor STUN configurado en `voice.mjs`.
 
-## Configuración
+## Voz integrada en el dashboard Rust
+
+El mismo ejecutable de Gennie sirve la pantalla en `/voice/` y la señalización en `/voice/peer`. El dashboard mantiene su listener de loopback. Abre `http://127.0.0.1:4173/voice` con el dashboard en ejecución para ver la pantalla. Para iniciar una llamada, abre la Mini App desde Telegram.
+
+La configuración integrada usa `GENNIE_TELEGRAM_LIVE_URL=https://dashboard.gennie.io/voice` como ejemplo y deja `GENNIE_TELEGRAM_LIVE_SECRET` vacío. Habilita Telegram y Live en modo Codex. `/live` construye las invitaciones sobre esta URL. Antes de cambiar el menú **Live Mode** del bot, queda configurar y validar el proxy HTTPS y el origen externo en la entrada al dashboard.
+
+El worker del bot intercambia SDP con el dashboard en memoria. La identidad y aprobación de Telegram siguen siendo necesarias y el audio viaja por WebRTC entre el dispositivo y OpenAI. No hay segundo proceso de señalización en esta configuración.
+
+## Compatibilidad con la instalación separada
 
 1. En el host que servirá la Mini App, inicia `server.mjs` con Node.js 22 o posterior. Configura `GENNIE_TELEGRAM_LIVE_SECRET` con un valor aleatorio (por ejemplo, generado por `openssl rand -hex 32`). El proceso escucha en loopback y usa `PORT=8787` por defecto. Usa un proxy HTTPS que publique ese origen y desactiva el registro de cadenas de consulta y cuerpos. El relay necesita una sola instancia, ya que las sesiones viven en memoria.
 2. En la configuración local de Gennie, apunta `GENNIE_TELEGRAM_LIVE_URL` al origen HTTPS y configura el mismo `GENNIE_TELEGRAM_LIVE_SECRET`. Mantén la sesión de ChatGPT activa en el Codex CLI y usa el bot privado que Gennie ya tiene configurado.
@@ -12,7 +20,7 @@ La invitación caduca en tres minutos y se puede usar una sola vez. La sesión d
 
 Al pulsar **Iniciar voz**, la Mini App reproduce un tono local mientras conecta. El tono se corta al conectar, finalizar o fallar y funciona según las capacidades de audio de Telegram en el dispositivo.
 
-## Acceso
+## Acceso por el servicio separado
 
 La página pública solo muestra la interfaz. Telegram entrega datos firmados del bot, el usuario y la apertura de la Mini App. S1-2 verifica su vigencia y consume la firma de una sola vez. Gennie mantiene consultas HTTPS salientes al servidor, obtiene la solicitud, vuelve a comprobar la firma y consulta la aprobación en su SQLite. El menú no genera un mensaje para el chat y utiliza su conversación privada general.
 
@@ -20,7 +28,7 @@ El secreto del cliente de señalización queda en Gennie y en el servidor. El to
 
 ## Verificación local
 
-Ejecuta `node --test apps/telegram/mini-app/server.test.mjs` desde la raíz. La prueba usa un puerto libre de loopback y una firma Ed25519 de prueba. El recorrido con Telegram, micrófono, salida de audio e interrupción requiere un dispositivo y el origen HTTPS configurado.
+Ejecuta `cargo test -p gennie -p gennie-telegram --locked` para comprobar el listener del dashboard y el intercambio SDP en el relay Rust con firmas Ed25519 de prueba. Ejecuta `node --test apps/telegram/mini-app/server.test.mjs` para el relay separado. El recorrido con un cliente real de Telegram, micrófono, salida de audio e interrupción requiere un dispositivo y el origen HTTPS configurado.
 
 ## Instalación en S1-2
 

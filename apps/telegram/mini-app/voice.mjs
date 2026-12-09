@@ -1,5 +1,7 @@
 const telegram = window.Telegram?.WebApp
-const id = new URL(location.href).searchParams.get('session')
+const page = new URL(location.href)
+const id = page.searchParams.get('session')
+const signaling = new URL(page.pathname === '/' ? 'api/peer' : 'peer', page)
 const audio = document.getElementById('audio')
 const start = document.getElementById('start')
 const end = document.getElementById('end')
@@ -58,14 +60,14 @@ function startRingback() {
 }
 
 async function post(body, keepalive = false) {
-  const response = await fetch('/api/peer', {
+  const response = await fetch(signaling, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(6500),
     keepalive,
   })
-  if (response.status === 503) throw new Error('Gennie aún no está disponible. Abre Gennie en el Mac y vuelve a abrir Live Mode.')
+  if (response.status === 503) throw new Error('Gennie aún no está disponible. Abre Gennie y vuelve a abrir Live Mode.')
   if (response.status === 409) throw new Error('Ya hay una llamada en curso para esta cuenta.')
   if (!response.ok) throw new Error('Telegram no pudo validar esta sesión. Vuelve a abrir Live Mode desde el chat del bot.')
   return response.json()

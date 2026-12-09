@@ -281,7 +281,13 @@ impl From<Cursor> for ChatCursor {
     }
 }
 
-pub(super) fn initialize() -> Result<gennie_auth::Auth, String> {
+pub(super) fn initialize() -> Result<
+    (
+        gennie_auth::Auth,
+        Option<std::sync::Arc<api::TelegramVoiceRelay>>,
+    ),
+    String,
+> {
     let env = std::env::var("GENNIE_ENV").unwrap_or_else(|_| {
         if Path::new(".env").is_file() {
             ".env".into()
@@ -299,7 +305,7 @@ pub(super) fn initialize() -> Result<gennie_auth::Auth, String> {
         env!("CARGO_PKG_VERSION")
     );
     api::initialize_web(env, helper)?;
-    api::web_auth().inspect_err(|_| {
+    (|| Ok((api::web_auth()?, api::web_voice_relay()?)))().inspect_err(|_| {
         let _ = api::shutdown();
     })
 }

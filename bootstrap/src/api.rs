@@ -262,6 +262,13 @@ pub fn initialize(env_file: String, helper_path: String) -> Result<Snapshot, Str
 pub fn initialize_web(env_file: String, helper_path: String) -> Result<Snapshot, String> {
     runtime::start(env_file, helper_path, false)
 }
+pub use gennie_telegram::live_relay::{
+    PeerAction as TelegramVoiceAction, Relay as TelegramVoiceRelay,
+    RelayError as TelegramVoiceError,
+};
+pub fn web_voice_relay() -> Result<Option<Arc<TelegramVoiceRelay>>, String> {
+    runtime::web_voice_relay()
+}
 /// Compone el acceso del dashboard con la misma conexión del coordinador.
 pub fn web_auth() -> Result<gennie_auth::Auth, String> {
     runtime::web_auth()

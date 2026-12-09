@@ -54,9 +54,10 @@ pub(super) async fn check_request(
             "La petición debe provenir del dashboard local.",
         ));
     }
-    if safe
-        && (matches!(path, "/" | "/index.html")
-            || (path.starts_with("/assets/") && embedded_asset(&path[1..]).is_some()))
+    if super::voice::is_route(method, path)
+        || (safe
+            && (matches!(path, "/" | "/index.html")
+                || (path.starts_with("/assets/") && embedded_asset(&path[1..]).is_some())))
     {
         return Ok(None);
     }

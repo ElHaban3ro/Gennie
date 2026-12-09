@@ -6,6 +6,7 @@ pub mod channels;
 mod formatting;
 mod live;
 mod live_identity;
+pub mod live_relay;
 mod store;
 pub mod tools;
 

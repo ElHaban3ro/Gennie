@@ -72,6 +72,6 @@ La [sonda posterior del proveedor](../verification/provider-chat-probe.md) verif
 
 Las delegaciones liberan el turno conversacional después del aviso inicial. El constructor mantiene su hilo; el worker de delegaciones del bot completa en una sesión técnica acotada la vinculación/programación autorizadas al publicar. Telegram selecciona inicio, respuestas solicitadas y cierre, conservando los avances como evidencia interna. Ver [verificación](../verification/background-conversation.md).
 
-La [Mini App de Telegram](../decisions/telegram.md#hablar-en-vivo-desde-la-mini-app) añade un servicio de señalización HTTPS separado y opcional. Gennie se conecta por HTTPS saliente y negocia con su sesión existente de Codex. El audio WebRTC viaja del cliente a OpenAI.
+El dashboard sirve la [Mini App de Telegram](../decisions/telegram.md#hablar-en-vivo-desde-la-mini-app) en `/voice/`. En el modo integrado, Telegram intercambia SDP en memoria con el mismo ejecutable. La configuración anterior conserva el relay por HTTPS. Gennie negocia con su sesión existente de Codex y el audio WebRTC viaja del cliente a OpenAI.
 
 Telegram posee archivos y recibos de adjuntos (0007) y sus herramientas MCP contextuales. Bootstrap inyecta origen/permisos y la evidencia de artifacts observados en ese chat; Presence solo resuelve el hilo. La entrada separa el texto visible del contexto de archivos y las imágenes nativas enviadas al proveedor. Los originales quedan en almacenamiento privado del canal, fuera de SQLite/Presence; audios con ASR local y sin envío binario al modelo.

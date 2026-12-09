@@ -1,5 +1,6 @@
-//! Señalización HTTPS saliente para el par WebRTC de la Mini App.
+//! Integración del worker de Telegram con el par WebRTC de la Mini App.
 use super::*;
+use crate::live_relay::Relay;
 use reqwest::{Url, blocking::Client};
 use serde_json::{Value, json};
 use std::{
@@ -28,10 +29,14 @@ pub(crate) struct MenuOffer {
 
 pub(crate) struct Integration {
     url: Url,
-    secret: String,
-    client: Client,
+    transport: Transport,
     connect: Box<Connect>,
     menu_identity: Mutex<crate::live_identity::MenuIdentity>,
+}
+
+enum Transport {
+    Local(Arc<Relay>),
+    Https { secret: String, client: Client },
 }
 
 impl Telegram {
@@ -39,55 +44,68 @@ impl Telegram {
         mut self,
         url: Option<String>,
         secret: Option<String>,
+        relay: Option<Arc<Relay>>,
         connect: impl Fn(&channels::Request, &str, Arc<AtomicBool>, &mut Peer<'_>) -> Result<()>
         + Send
         + Sync
         + 'static,
     ) -> Result<Self> {
-        let (url, secret) = match (url, secret) {
-            (None, None) => return Ok(self),
-            (Some(url), Some(secret)) => (url, secret),
-            _ => {
-                return Err(
-                    "Configura la URL y el secreto del servicio GPT Live para Telegram".into(),
-                );
-            }
+        let Some(url) = url else {
+            return if secret.is_none() {
+                Ok(self)
+            } else {
+                Err("Configura la URL de GPT Live para Telegram".into())
+            };
         };
-        let url = Url::parse(&url).map_err(|_| "URL de GPT Live inválida")?;
+        let mut url = Url::parse(&url).map_err(|_| "URL de GPT Live inválida")?;
         if url.scheme() != "https"
             || url.host_str().is_none()
             || !url.username().is_empty()
             || url.password().is_some()
-            || url.path() != "/"
             || url.query().is_some()
             || url.fragment().is_some()
         {
-            return Err("Configura el origen HTTPS del servicio GPT Live".into());
-        }
-        if !(32..=128).contains(&secret.len())
-            || !secret
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
-        {
             return Err(
-                "El secreto del servicio GPT Live debe tener entre 32 y 128 caracteres válidos"
-                    .into(),
+                "Configura una URL HTTPS de GPT Live sin credenciales ni parámetros".into(),
             );
         }
-        let client = Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(4))
-            .build()
-            .map_err(|_| "No se pudo preparar la señalización de GPT Live")?;
+        let transport = if let Some(secret) = secret {
+            if url.path() != "/" {
+                return Err("Configura el origen HTTPS del servicio separado de GPT Live".into());
+            }
+            if !(32..=128).contains(&secret.len())
+                || !secret
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            {
+                return Err(
+                    "El secreto del servicio GPT Live debe tener entre 32 y 128 caracteres válidos"
+                        .into(),
+                );
+            }
+            let client = Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(4))
+                .build()
+                .map_err(|_| "No se pudo preparar la señalización de GPT Live")?;
+            Transport::Https { secret, client }
+        } else {
+            if !matches!(url.path(), "/voice" | "/voice/") {
+                return Err("Configura la URL HTTPS del dashboard con la ruta /voice".into());
+            }
+            url.set_path("/voice/");
+            Transport::Local(
+                relay.ok_or("La voz integrada requiere iniciar el dashboard de Gennie")?,
+            )
+        };
         let integration = self
             .integration
             .as_mut()
             .ok_or("Configura primero la conversación de Telegram")?;
         Arc::make_mut(integration).live = Some(Arc::new(Integration {
             url,
-            secret,
-            client,
+            transport,
             connect: Box::new(connect),
             menu_identity: Mutex::default(),
         }));
@@ -97,10 +115,17 @@ impl Telegram {
 
 impl Integration {
     fn post(&self, body: Value) -> Result<Value> {
-        let response = self
-            .client
+        let (secret, client) = match &self.transport {
+            Transport::Local(relay) => {
+                return relay
+                    .host(body)
+                    .map_err(|_| "Falló la señalización de GPT Live".into());
+            }
+            Transport::Https { secret, client } => (secret, client),
+        };
+        let response = client
             .post(self.url.join("/api/host")?)
-            .bearer_auth(&self.secret)
+            .bearer_auth(secret)
             .header("Content-Type", "application/json")
             .body(serde_json::to_vec(&body)?)
             .send()
@@ -277,7 +302,7 @@ fn invitation_id(id: &str) -> Result<&str> {
     }
 }
 
-fn valid_sdp(sdp: &str) -> bool {
+pub(crate) fn valid_sdp(sdp: &str) -> bool {
     sdp.len() <= SDP_LIMIT
         && sdp.starts_with("v=0")
         && sdp.lines().any(|line| line.starts_with("m=audio "))

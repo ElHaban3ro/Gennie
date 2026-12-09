@@ -75,4 +75,4 @@ En clientes nativos, GPT Live reutiliza `microphone_name` de Dictado al iniciar 
 
 LLM 0016 conserva el perfil y materializa la instrucción de delegar en segundo plano sin esperar desde el chat. La finalización usa el modelo/esfuerzo del bot existente bajo un contrato técnico de herramientas acotadas; no hay un modelo nuevo que configurar. Plugins 0011 no concede finalización automática a trabajos manuales o históricos al migrar.
 
-Para GPT Live en Telegram, `GENNIE_TELEGRAM_LIVE_URL` y `GENNIE_TELEGRAM_LIVE_SECRET` se configuran juntos. La URL identifica el origen HTTPS del servicio separado. El secreto autentica al cliente saliente de Telegram, permanece en Secrets y no se entrega a Codex. Ver [operación](../../apps/telegram/mini-app/README.md).
+Para GPT Live integrado en Telegram, `GENNIE_TELEGRAM_LIVE_URL` identifica la página HTTPS del dashboard en `/voice` y `GENNIE_TELEGRAM_LIVE_SECRET` queda vacío. El relay separado requiere el origen HTTPS raíz y el secreto que autentica al cliente saliente. El secreto permanece en Secrets. Ver [operación](../../apps/telegram/mini-app/README.md).

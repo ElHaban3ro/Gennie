@@ -10,6 +10,8 @@ Bootstrap entrega la conexión SQLite existente a `gennie-auth`. La migración `
 |---|---|
 | `GET` / `HEAD` en `/` y `/index.html` | Público. Entrega el HTML de la aplicación que carga el formulario de ingreso. |
 | `GET` / `HEAD` en archivos existentes de `/assets/` | Público. JavaScript, CSS y fuentes compiladas del dashboard. |
+| `GET` / `HEAD` en `/voice`, `/voice/` y sus tres recursos embebidos | Público. Sirve la interfaz de la Mini App con una política de contenido propia. |
+| `POST /voice/peer` | Origen web exacto y relay integrado habilitado. La oferta exige identidad firmada de Telegram y las operaciones posteriores, la credencial de la llamada. |
 | `POST /api/auth/login` | Público para presentar credenciales. Verifica origen, cuerpo JSON y límite de intentos. |
 | `POST /api/auth/session`, `/api/auth/password`, `/api/auth/logout` | Sesión válida, incluida la sesión restringida de primer ingreso. |
 | `POST /api/auth/profile` | Sesión válida con contraseña cambiada. Edita la cuenta de esa sesión. |

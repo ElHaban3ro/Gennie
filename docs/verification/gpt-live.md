@@ -99,3 +99,9 @@ Se comprobó con la Bot API que el botón de menú configurado apunta a `https:/
 La solicitud real del menú llegó al Mac, superó la aprobación local y dejó el marcador de apertura en el historial. GPT Live rechazó en una sonda reproducible un mensaje extenso en `realtimeStartInstructions` después del ACK de `thread/realtime/start`. La corrección deja el perfil completo en el hilo de Codex y usa un mensaje breve para la transición a voz, sin cambiar el modelo o registro MCP.
 
 La regresión Rust del par remoto falló con el mensaje duplicado y pasó tras la corrección. En Chromium con el app-server de Gennie (0.174.0-alpha.17), un perfil sintético de 53.100 caracteres en el hilo y el mensaje breve de voz permitieron obtener respuesta SDP, audio recibido y transcripciones de usuario y asistente a partir de voz sintética. El binario corregido quedó compilado. Esta prueba no usó el micrófono ni el navegador integrado del iPhone.
+
+## Señalización integrada en Rust — 9 de diciembre de 2026
+
+Las pruebas de Telegram usan firmas Ed25519 de prueba y comprueban el intercambio de SDP desde el menú y por invitación, la identidad del bot y del destinatario, el rechazo de repeticiones y de credenciales incorrectas, el cierre y la expiración. La prueba HTTP del dashboard verifica los recursos de `/voice/`, las restricciones de Host y Origin, el tamaño del cuerpo y el aislamiento de las operaciones del host.
+
+Chromium headless abrió `/voice/` en el ejecutable de Gennie con SQLite temporal. Con el SDK de Telegram simulado y el micrófono sintético, generó una oferta SDP real y la envió al relay Rust. El entorno sin bot devolvió 503 y el navegador liberó la captura. Por separado, la prueba Python negoció dos pares WebRTC locales y recibió audio sintético. Quedan pendientes la llamada desde Telegram con firma real, el proveedor y el HTTPS público.
