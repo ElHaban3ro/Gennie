@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useId, useRef, useState } from "react"
 import { Bug, Camera, CircleAlert, CircleCheck, CircleDot, CircleMinus, Radio } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
-import { CheckboxField } from "@/components/ui/checkbox"
+import { Label } from "@/components/ui/label"
+import { Select } from "@/components/ui/select"
 import { request } from "./bridge"
 
 type Step = {
@@ -38,7 +39,14 @@ const statuses = {
   cancelled: { label: "Cancelado", icon: CircleMinus, color: "subtle" },
 }
 
+const modes = [
+  { value: "off", label: "Desactivada" },
+  { value: "all", label: "Todos los pasos" },
+  { value: "failures", label: "Solo fallos" },
+]
+
 export function BrowserDebug({ plugin, job }: { plugin?: string; job?: number }) {
+  const modeId = useId()
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [saving, setSaving] = useState(false)
   const [failures, setFailures] = useState(false)
@@ -46,6 +54,7 @@ export function BrowserDebug({ plugin, job }: { plugin?: string; job?: number })
   const [selection, setSelection] = useState<string | null>(null)
   const [preview, setPreview] = useState<{ id: string; image?: string; error?: string }>()
   const [error, setError] = useState("")
+  const [saveError, setSaveError] = useState("")
   const timeline = useRef<HTMLOListElement>(null)
 
   const latest = steps[0]
@@ -67,7 +76,14 @@ export function BrowserDebug({ plugin, job }: { plugin?: string; job?: number })
         )
         if (controller.signal.aborted) return
         setEnabled(result.enabled)
-        setSteps(result.steps)
+        if (!result.enabled && failures) {
+          setSteps([])
+          setSelection(null)
+          setPreview(undefined)
+          setFailures(false)
+        } else {
+          setSteps(result.steps)
+        }
         setError("")
       } catch (failure) {
         if (controller.signal.aborted) return
@@ -96,32 +112,57 @@ export function BrowserDebug({ plugin, job }: { plugin?: string; job?: number })
     if (selection === null && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight
   }, [latest?.id, selection])
 
-  async function change(value: boolean) {
-    setSaving(true)
-    try {
-      const result = await request<{ enabled: boolean }>({ action: "browser_debug", request: { action: "set", enabled: value } })
-      setEnabled(result.enabled)
-    } catch (failure) {
-      setError((failure as Error).message)
-    } finally {
-      setSaving(false)
+  async function change(mode: string) {
+    if (enabled === null || saving) return
+    setSaveError("")
+    const nextEnabled = mode !== "off"
+    const nextFailures = mode === "failures"
+
+    if (nextEnabled !== enabled) {
+      setSaving(true)
+      try {
+        const result = await request<{ enabled: boolean }>({
+          action: "browser_debug", request: { action: "set", enabled: nextEnabled },
+        })
+        setEnabled(result.enabled)
+        if (result.enabled !== nextEnabled) return
+      } catch (failure) {
+        setSaveError((failure as Error).message)
+        return
+      } finally {
+        setSaving(false)
+      }
+    }
+
+    if (nextFailures !== failures) {
+      setSelection(null)
+      setSteps([])
+      setPreview(undefined)
+      setFailures(nextFailures)
     }
   }
 
   return <Card className="surface min-w-0">
     <header className="surface-header flex-wrap gap-2">
       <h2 className="section-title"><Bug size={15} className="subtle" /> {plugin ? "Actividad de Playwright" : "Diagnóstico de Gennie Web"}</h2>
-      {enabled && <span className="inline-flex items-center gap-1.5 text-xs text-primary"><Radio size={14} /> {failures ? "Solo fallos" : selection ? "En revisión" : "En directo"}</span>}
+      {enabled && (!failures || selection) && <span className="inline-flex items-center gap-1.5 text-xs text-primary"><Radio size={14} /> {selection ? "En revisión" : "En directo"}</span>}
     </header>
     <div className="grid gap-3 px-3 py-3 sm:px-4">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        <CheckboxField label="Capturar pasos" checked={enabled === true} disabled={enabled === null || saving}
-          onCheckedChange={value => void change(value)} />
-        <CheckboxField label="Solo fallos" checked={failures} onCheckedChange={value => { setSelection(null); setFailures(value) }} />
+        <div className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2 sm:w-auto">
+          <Label htmlFor={modeId} className="text-muted-foreground">Captura</Label>
+          <Select id={modeId} className="w-full sm:w-44"
+            value={enabled === null ? "loading" : !enabled ? "off" : failures ? "failures" : "all"}
+            options={enabled === null ? [{ value: "loading", label: "Consultando estado…" }] : modes}
+            disabled={enabled === null || saving}
+            aria-describedby={failures ? `${modeId}-hint` : undefined}
+            onValueChange={mode => void change(mode)} />
+        </div>
         {selection && <Button size="sm" variant="outline" className="ml-auto" onClick={() => setSelection(null)}><Radio /> Seguir el último paso</Button>}
       </div>
+      {failures && <p id={`${modeId}-hint`} className="subtle text-xs">Se guardan todos los pasos. Aquí solo se muestran los fallos.</p>}
       {!plugin && <p className="subtle text-xs">Conserva hasta 120 pasos con capturas locales. Pueden mostrar información de las páginas visitadas.</p>}
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {(saveError || error) && <p role="alert" className="text-sm text-destructive">{saveError || error}</p>}
       {!steps.length && <p className="subtle rounded-md border border-dashed px-3 py-5 text-sm">{failures
         ? "Todavía no hay fallos registrados."
         : enabled ? "Esperando el siguiente paso del navegador." : "Activa la captura para seguir las próximas operaciones."}</p>}
