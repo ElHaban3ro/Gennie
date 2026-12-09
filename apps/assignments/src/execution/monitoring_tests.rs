@@ -2,6 +2,9 @@ use super::*;
 use observations::{Batch, Coverage, Identity, Observation};
 use std::{collections::BTreeMap, path::PathBuf, time::Instant};
 
+#[path = "proactivity_simulation.rs"]
+mod proactivity_simulation;
+
 fn activate(c: &Controller, reference: &Reference, condition: Value, share: &[&str]) -> Value {
     activate_conditions(c, reference, vec![condition], share)
 }
