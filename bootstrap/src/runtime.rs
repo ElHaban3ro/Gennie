@@ -20,11 +20,6 @@ pub(crate) enum Operation {
     TelegramProfile(i64, i64, Option<String>),
     Live(bool),
     Select(Option<String>),
-    ReadChatPage(
-        Option<String>,
-        Option<ChatCursor>,
-        Sender<std::result::Result<ChatPage, String>>,
-    ),
     EmployeeRequest(String, Sender<std::result::Result<String, String>>),
     ProposalRequest(String, Sender<std::result::Result<String, String>>),
     RenameAssistant(String),
@@ -68,6 +63,7 @@ pub(crate) enum Operation {
 struct Handle {
     sender: SyncSender<(Operation, Reply)>,
     thread: JoinHandle<()>,
+    db: Database,
 }
 static PLUGINS: Mutex<Option<gennie_plugins::Controller>> = Mutex::new(None);
 static EXECUTIONS: Mutex<Option<gennie_assignments::execution::Controller>> = Mutex::new(None);
@@ -107,7 +103,7 @@ pub(crate) fn start(
                 *slot = backend.execution_control.clone();
             }
             backend.publish();
-            let _ = ready_tx.send(Ok(backend.snapshot.clone()));
+            let _ = ready_tx.send(Ok((backend.snapshot.clone(), backend.state.db.clone())));
             loop {
                 match commands.recv_timeout(Duration::from_millis(25)) {
                     Ok((Operation::Stop, reply)) => {
@@ -135,13 +131,6 @@ pub(crate) fn start(
                             .proposal_request(&request)
                             .map_err(|e| e.to_string());
                         let _ = reply.send(result);
-                    }
-                    Ok((Operation::ReadChatPage(assistant, before, reply), _)) => {
-                        let result = match assistant {
-                            Some(id) => assistant_chat_page(&backend.state.db, &id, before),
-                            None => chat_page(&backend.state.db, before),
-                        };
-                        let _ = reply.send(result.map_err(|e| e.to_string()));
                     }
                     Ok((Operation::ReadAssistantAvatar(assistant, revision, reply), _)) => {
                         let result = revision
@@ -194,8 +183,8 @@ pub(crate) fn start(
         .recv()
         .map_err(|_| "El backend terminó durante el arranque")?
     {
-        Ok(snapshot) => {
-            *guard = Some(Handle { sender, thread });
+        Ok((snapshot, db)) => {
+            *guard = Some(Handle { sender, thread, db });
             Ok(snapshot)
         }
         Err(e) => {
@@ -222,19 +211,18 @@ pub(crate) fn read_chat_page(
     assistant: Option<String>,
     before: Option<ChatCursor>,
 ) -> std::result::Result<ChatPage, String> {
-    let sender = HANDLE
+    let db = HANDLE
         .lock()
         .map_err(|_| "Estado inválido")?
         .as_ref()
         .ok_or("El backend no está iniciado")?
-        .sender
+        .db
         .clone();
-    let (reply, result) = mpsc::channel();
-    let (unused, _) = mpsc::channel();
-    sender
-        .try_send((Operation::ReadChatPage(assistant, before, reply), unused))
-        .map_err(|_| "El backend está ocupado o se está cerrando")?;
-    result.recv().map_err(|_| "El backend dejó de responder")?
+    match assistant.as_deref() {
+        Some(id) => assistant_chat_page(&db, id, before),
+        None => chat_page(&db, before),
+    }
+    .map_err(|error| error.to_string())
 }
 
 pub(crate) fn read_assistant_avatar(
@@ -2047,7 +2035,6 @@ impl Backend {
                 .retry_keys(),
             Operation::Stop
             | Operation::Memory(..)
-            | Operation::ReadChatPage(..)
             | Operation::ProposalRequest(..)
             | Operation::EmployeeRequest(..)
             | Operation::ReadAssistantAvatar(..) => unreachable!(),

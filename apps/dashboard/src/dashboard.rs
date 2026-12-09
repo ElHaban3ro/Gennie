@@ -34,6 +34,7 @@ struct Server {
     origin: String,
     access: Access,
     commands: mpsc::Sender<Option<Work>>,
+    history: mpsc::Sender<Option<Work>>,
 }
 
 pub(super) fn run(port: u16, require_token: bool) -> Result<(), String> {
@@ -88,12 +89,21 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
     startup
         .await
         .map_err(|_| "El coordinador no pudo arrancar")??;
+    let (history, mut reads) = mpsc::channel::<Option<Work>>(8);
+    let history_worker = tokio::task::spawn_blocking(move || {
+        while let Some(Some(work)) = reads.blocking_recv() {
+            if !work.reply.is_closed() {
+                let _ = work.reply.send(bridge::dispatch(work.command));
+            }
+        }
+    });
     eprintln!("Abre Gennie en {}", access.location(&origin));
     let state = Server {
         authority,
         origin,
         access,
         commands: commands.clone(),
+        history: history.clone(),
     };
     let router = Router::new()
         .route(
@@ -103,15 +113,18 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
         .fallback(get(asset_response))
         .layer(middleware::from_fn_with_state(state.clone(), local_request))
         .with_state(state);
-    // Al cerrar el listener se descartan conexiones inactivas y el worker termina sus operaciones.
+    // Al cerrar el listener se drenan las lecturas antes de que el worker cierre SQLite.
     let result = tokio::select! {
         result = async { axum::serve(listener, router).await } => result.map_err(|error| error.to_string()),
         result = stop => result,
     };
+    let _ = history.send(None).await;
+    let history_result = history_worker.await;
     let _ = commands.send(None).await;
     worker
         .await
         .map_err(|_| "El worker web terminó inesperadamente")??;
+    history_result.map_err(|_| "El lector web del historial terminó inesperadamente")?;
     result
 }
 
@@ -177,11 +190,12 @@ async fn command(State(state): State<Server>, body: Bytes) -> Response {
         };
     }
     let (reply, response) = oneshot::channel();
-    if state
-        .commands
-        .try_send(Some(Work { command, reply }))
-        .is_err()
-    {
+    let queue = if matches!(command, bridge::Command::History { .. }) {
+        &state.history
+    } else {
+        &state.commands
+    };
+    if queue.try_send(Some(Work { command, reply })).is_err() {
         return error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Gennie está ocupado o se está cerrando.",
