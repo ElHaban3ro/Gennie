@@ -36,6 +36,8 @@ Las [condiciones de vencimiento](assignment-execution.md#vencimientos-locales) p
 
 Encargos conserva el hecho y su clave. El buzón durable revalida el origen y la vigencia antes del turno y al guardar el mensaje. LLM confirma juntos el recibo, el estado en Encargos y el mensaje de Presence. Fallos, interrupciones o falta de redacción dejan el hallazgo en Actividad. Los textos fijos históricos solo se consultan para recuperar recibos de mensajes ya entregados. Los avisos antiguos sin entrega quedan registrados en Actividad.
 
+Si una lectura detecta a la vez un vencimiento y una oportunidad sobre el mismo elemento, un encargo que autoriza ambos avisos en modo pregunta puede enviar un solo mensaje con el plazo y una oferta de ayuda concreta. La oportunidad espera el resultado de esa entrega. Si el mensaje se confirma, el detalle registra que quedó cubierta por el aviso de vencimiento. Si falla la entrega, el escalamiento puede continuar por su ruta. Las oportunidades de otras tareas se procesan independientemente.
+
 La incorporación al contexto del proveedor se hace con el siguiente envío explícito según D-033.
 
 ## Escalamiento de una novedad
