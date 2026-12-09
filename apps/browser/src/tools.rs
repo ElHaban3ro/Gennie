@@ -93,6 +93,7 @@ fn workflow_schema() -> Value {
             "startup":enumeration(&["strict","browser"]),
             "origins":{"type":"array","maxItems":16,"items":string(500)},
             "requests":{"type":"array","maxItems":40,"items":request},
+            "tracking":object_schema(json!({"collection":string(64),"key":string(64),"identity":enumeration(&["stable","visible"])}), &["collection","key","identity"]),
             "timeout_ms":integer(100,120000),
             "steps":{"type":"array","minItems":1,"maxItems":100,"items":step}
         }),
@@ -733,11 +734,12 @@ mod workflow_schema_tests {
                 "workflow":{
                     "startup":"browser","origins":["https://cdn.example.com"],
                     "requests":[{"origin":"https://example.com","path":"/lookup","phase":"interaction"}],
+                    "tracking":{"collection":"rows","key":"title","identity":"visible"},
                     "ready":{"state":"attached","selector":{"css":"nav","frame":"iframe#content"}},
                     "steps":[{"action":"for_each","selector":"nav button","limit":20,"steps":[
                         {"action":"click","selector":{"role":"button","name":{"item":true}}},
                         {"action":"wait","condition":{"selector":"main h2","text":{"item":true}}},
-                        {"action":"read","name":"rows","selector":"main li"}
+                        {"action":"read","name":"rows","selector":"main li","fields":{"title":":scope"}}
                     ]}]
                 }
             }]

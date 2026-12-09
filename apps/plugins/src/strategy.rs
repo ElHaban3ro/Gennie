@@ -20,6 +20,7 @@ enum OutcomeStatus {
     AlreadySatisfied,
     NotRequired,
     Unclear,
+    AwaitingObservations,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -238,6 +239,12 @@ impl BuildStrategy {
                 "Falta un impedimento concreto y estructurado. Si queda implementar o comprobar una capacidad, continúa. Usa blocker con kind, evidence y next_step solo para proponer una detención real.",
             );
         };
+        if blocker.outcome_status == Some(OutcomeStatus::AwaitingObservations) {
+            self.proposal = None;
+            return BlockDecision::Continue(
+                "Las observaciones futuras no bloquean la construcción. Si la fuente ya devuelve el estado actual completo, incluye workflow.tracking para comparar lecturas y solicita publicar la función verificada. Aclara que la antigüedad se medirá desde la primera observación.",
+            );
+        }
         if matches!(
             blocker.kind,
             BlockKind::WorkRemaining | BlockKind::RecoverableFailure
@@ -471,7 +478,7 @@ pub(crate) fn report_definition() -> Value {
                         },
                         "outcome_status": {
                             "type":"string",
-                            "enum":["unmet","already_satisfied","not_required","unclear"]
+                            "enum":["unmet","already_satisfied","not_required","unclear","awaiting_observations"]
                         },
                         "evidence": {
                             "type": "string",

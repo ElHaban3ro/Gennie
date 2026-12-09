@@ -52,7 +52,7 @@ function condition(value, parameters, item) {
 
 export function validateWorkflow(manifest, fn) {
   const flow = fn.workflow, parameters = fn.parameters, readOnly = fn.read_only === true;
-  fields(flow, ['ready', 'login', 'timeout_ms', 'origins', 'startup', 'requests', 'steps', 'confirm'], ['ready', 'steps']);
+  fields(flow, ['ready', 'login', 'timeout_ms', 'origins', 'startup', 'requests', 'steps', 'confirm', 'tracking'], ['ready', 'steps']);
   condition(flow.ready, parameters, false);
   if (flow.startup !== undefined && !['strict', 'browser'].includes(flow.startup)) invalid();
   if (flow.login !== undefined) locator(flow.login, parameters, false);
@@ -85,6 +85,13 @@ export function validateWorkflow(manifest, fn) {
     for_each: ['selector', 'limit', 'steps'],
     repeat: ['condition', 'limit', 'steps'],
   };
+  const tracking = flow.tracking;
+  let tracksCollection = false;
+  if (tracking !== undefined) {
+    fields(tracking, ['collection', 'key', 'identity'], ['collection', 'key', 'identity']);
+    if (!readOnly || !id(tracking.collection) || !id(tracking.key)
+        || !['stable', 'visible'].includes(tracking.identity)) invalid();
+  }
   const visit = (steps, depth, item) => {
     if (depth > 5 || !Array.isArray(steps) || !steps.length || steps.length > 100) invalid();
     for (const step of steps) {
@@ -113,20 +120,24 @@ export function validateWorkflow(manifest, fn) {
           if (!Object.keys(step.fields).length || Object.keys(step.fields).length > 20
             || Object.entries(step.fields).some(([key, selector]) => !id(key) || !text(selector))) invalid();
         }
+        if (step.name === tracking?.collection) {
+          if (!Object.hasOwn(step.fields ?? {}, tracking.key)) invalid();
+          tracksCollection = true;
+        }
       }
       if (['when', 'for_each', 'repeat'].includes(step.action)) visit(step.steps, depth + 1, item || step.action === 'for_each');
       if (step.otherwise !== undefined) visit(step.otherwise, depth + 1, item);
     }
   };
   visit(flow.steps, 0, false);
+  if (tracking && !tracksCollection) invalid();
   if (readOnly && flow.confirm !== undefined) invalid();
   if (!readOnly && flow.confirm === undefined) invalid();
   if (flow.confirm !== undefined) condition(flow.confirm, parameters, false);
 }
 
 export function guardedWorkflowSteps(fn) {
-  return fn.workflow !== undefined && fn.read_only === true
-    && !fn.workflow.requests?.some(request => request.phase === 'interaction');
+  return fn.workflow !== undefined && fn.read_only === true;
 }
 
 export async function executeWorkflow(context, target, manifest, fn, args, signal, interaction) {
@@ -136,10 +147,14 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
   const timeout = flow.timeout_ms ?? 15000;
   let page, phase = 'prepare', number = 0, inputStarted = false, dialogPolicy, truncated = false;
   let stepAction, stepStage, stepPosition = [];
+  let closing = false, interactionPostStarted = false;
   const roots = [manifest.origin, ...(flow.origins ?? [])];
   const fail = code => { throw Object.assign(new Error(code), { code }); };
   const ensureActive = () => { if (signal?.aborted) fail('cancelled'); };
-  const close = async () => { await Promise.allSettled([...tabs.values()].map(tab => tab.close())); };
+  const close = async () => {
+    closing = true;
+    await Promise.allSettled([...tabs.values()].map(tab => tab.close()));
+  };
   const cancel = () => { void close(); };
   signal?.addEventListener('abort', cancel, { once: true });
   const value = (ref, item) => typeof ref === 'string' ? ref : ref.item ? item.label : String(args[ref.input] ?? '');
@@ -189,6 +204,7 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
     // Solo se navega desde las operaciones del ejecutor. Se cierran las ventanas inesperadas.
     tab.on('popup', popup => { void popup.close().catch(() => {}); });
     await tab.route('**/*', async route => {
+      if (closing) return route.abort().catch(() => {});
       const request = route.request(), url = new URL(request.url()), method = request.method();
       const startup = startupTabs.has(tab);
       const declared = roots.includes(url.origin);
@@ -206,8 +222,14 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
         && ['xhr', 'fetch'].includes(request.resourceType());
       const allowed = declared && (!navigation || url.origin === manifest.origin || subframe)
         && (safeMethod || knownRead || browserStartup || (!readOnly && !startup));
-      if (allowed) await route.continue();
-      else {
+      if (allowed) {
+        if (!startup && knownRead) {
+          // A partir de aquí la solicitud pudo salir, incluso si el transporte falla.
+          interactionPostStarted = true;
+          interaction.started = true;
+        }
+        await route.continue();
+      } else {
         if (blocked.length < 20) {
           const pathname = url.pathname.split('/').map(part => /^[a-zA-Z_-][a-zA-Z0-9_.-]{0,39}$/.test(part) ? part : (part ? ':segment' : '')).join('/');
           if (!blocked.some(entry => entry.origin === url.origin && entry.path === pathname && entry.method === method)) {
@@ -342,6 +364,7 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
       }
     }
   };
+  let failure;
   try {
     ensureActive();
     page = await register('main');
@@ -350,14 +373,12 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
     await run(flow.steps);
     if (flow.confirm) { phase = 'verify'; await wait(flow.confirm); }
     ensureActive();
-    return { status: 'ok', data: flow.confirm ? { ...data, confirmed: true } : data, truncated };
+    return { status: 'ok', data: flow.confirm ? { ...data, confirmed: true } : data, truncated,
+      ...(flow.tracking ? { tracking: flow.tracking } : {}) };
   } catch (error) {
     const cause = signal?.aborted ? 'cancelled' : error.name === 'TimeoutError' ? 'timeout' : error.code ?? 'execution_failed';
-    return {
+    failure = {
       status: readOnly || !inputStarted ? cause : 'result_uncertain',
-      ...(inputStarted ? {} : { input_started: false }),
-      ...(guardedWorkflowSteps(fn) && ['action', 'read'].includes(phase) && cause !== 'cancelled'
-        ? { guarded_steps_failure: true } : {}),
       diagnostic: { code: cause === 'timeout' ? 'timeout' : 'program_error', phase: phase === 'startup' ? 'prepare' : phase, step_index: number,
         ...(stepAction ? { step_action: stepAction, step_position: stepPosition } : {}),
         ...(stepStage ? { step_stage: stepStage } : {}), ...(blocked.length ? { blocked_requests: blocked } : {}) },
@@ -367,4 +388,9 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
     signal?.removeEventListener('abort', cancel);
     await close();
   }
+  if (!inputStarted && !interactionPostStarted) failure.input_started = false;
+  if (readOnly && !interactionPostStarted && !signal?.aborted && ['action', 'read'].includes(phase)) {
+    failure.guarded_steps_failure = true;
+  }
+  return failure;
 }

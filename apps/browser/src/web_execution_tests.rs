@@ -756,6 +756,7 @@ fn guarded_workflow_timeout_after_input_remains_repairable_only_with_a_receipt()
         let result = controller.automate(request()).unwrap();
         assert_eq!(result["executed"], true);
         assert_eq!(result["review_required"], expected_review);
+        assert_eq!(result["guarded_steps_failure"] == true, !expected_review);
         assert_eq!(
             controller.web_attempts("fixture", None).unwrap()["total"],
             i64::from(expected_review)

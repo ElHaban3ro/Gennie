@@ -7,6 +7,7 @@ import { homedir, tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { createWebPlugins, validateWebPlugin } from '../src/plugins.mjs';
+import { executeWorkflow, guardedWorkflowSteps } from '../src/workflow.mjs';
 
 const runtime = join(homedir(), 'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
 const fn = (steps, extra) => ({ name: 'read_all', description: 'Consulta las vistas',
@@ -24,6 +25,66 @@ test('workflow rechaza escrituras en consulta, destinos ajenos y variables sin c
   ]) {
     assert.throws(() => validateWebPlugin(manifest('https://example.com', [fn([step])])), /invalid_workflow/);
   }
+});
+
+test('tracking usa un campo de la colección declarada y admite una lectura vacía', async () => {
+  const origin = 'https://example.com';
+  const recipe = fn([{ action: 'read', name: 'rows', selector: 'li', fields: { title: ':scope' } }], {
+    tracking: { collection: 'rows', key: 'title', identity: 'visible' },
+  });
+  const plugin = manifest(origin, [recipe]);
+  assert.doesNotThrow(() => validateWebPlugin(plugin));
+  const wrongKey = structuredClone(plugin);
+  wrongKey.functions[0].workflow.tracking.key = 'unknown';
+  assert.throws(() => validateWebPlugin(wrongKey), /invalid_workflow/);
+
+  const page = {
+    on() {}, route: async () => {}, goto: async () => {}, close: async () => {},
+    url: () => origin + recipe.path,
+    locator() {
+      return { first() { return this; }, waitFor: async () => {}, evaluateAll: async (extract, spec) => extract([], spec) };
+    },
+  };
+  const result = await executeWorkflow({ newPage: async () => page }, page.url(), plugin, recipe, {}, undefined, {});
+  assert.equal(result.status, 'ok');
+  assert.deepEqual(result.data.rows, []);
+  assert.deepEqual(result.tracking, recipe.workflow.tracking);
+});
+
+test('un POST permitido después de la carga solo afecta la revisión si se intentó enviar', async () => {
+  const origin = 'https://example.com';
+  const recipe = fn([
+    { action: 'click', selector: 'button' },
+    { action: 'read', name: 'identity', selector: '.missing', ready: { selector: '.missing' } },
+  ], { startup: 'browser', requests: [{ origin, path: '/query', phase: 'interaction' }] });
+  validateWebPlugin(manifest(origin, [recipe]));
+  for (const path of ['/blocked', '/query']) {
+    const continued = [];
+    let route;
+    const post = path => route({
+      request: () => ({ url: () => origin + path, method: () => 'POST', resourceType: () => 'fetch', isNavigationRequest: () => false }),
+      continue: async () => { continued.push(path); },
+      abort: async () => {},
+    });
+    const page = {
+      on() {}, route: async (_, handle) => { route = handle; }, close: async () => {},
+      url: () => origin + recipe.path, goto: async () => { await post('/startup'); },
+      locator(selector) {
+        return {
+          first() { return this; }, count: async () => 1, click: () => post(path),
+          async waitFor() {
+            if (selector === '.missing') throw Object.assign(new Error('selector de prueba'), { name: 'TimeoutError' });
+          },
+        };
+      },
+    };
+    const result = await executeWorkflow({ newPage: async () => page }, page.url(), manifest(origin, [recipe]), recipe, {}, undefined, {});
+    assert.equal(result.status, 'timeout');
+    assert.equal(result.diagnostic.phase, 'read');
+    assert.deepEqual(continued, path === '/query' ? ['/startup', '/query'] : ['/startup']);
+    assert.equal(result.guarded_steps_failure === true, path === '/blocked');
+  }
+  assert.equal(guardedWorkflowSteps(recipe), true);
 });
 
 test('workflow restaura una sesión de Chromium, carga por POST y conserva vistas vacías', {

@@ -2,6 +2,7 @@
 pub mod chat;
 pub mod notices;
 mod store;
+mod tracking;
 use crate::{
     Route, Status, Store,
     proposals::{Baseline, Reference},
@@ -604,7 +605,8 @@ impl Controller {
                 if matches!(policy.target, Target::Web { .. })
                     && value["executed"] == true
                     && value["review_required"] == false
-                    && value["attempt"]["observation_only"] == true
+                    && (value["attempt"]["observation_only"] == true
+                        || value["guarded_steps_failure"] == true)
                     && value["attempt"]["state"] == "completed"
                     && value["web_attempt_id"].as_i64().is_some_and(|id| {
                         id > 0 && value["attempt"]["id"].as_i64() == Some(id)

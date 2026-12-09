@@ -374,23 +374,27 @@ fn changed_document_identity_or_authorization_prevents_dispatch() {
 }
 #[test]
 fn controlled_read_failure_is_recorded_without_requiring_effect_review() {
-    let (controller, clock, runtime, reference) = setup();
-    let policy = controller
-        .configure(configuration(reference.clone()))
-        .unwrap();
-    *runtime.response.lock().unwrap() = Some(
-        json!({"status":"timeout","review_required":false,"executed":true,"web_attempt_id":7,"attempt":{"observation_only":true,"state":"completed","id":7}}),
-    );
-    clock.fetch_add(60, Ordering::SeqCst);
-    assert!(controller.step().unwrap());
-    let page = runs(&controller, policy["id"].as_str().unwrap());
-    assert_eq!(page["runs"][0]["state"], "rejected");
-    assert_eq!(page["runs"][0]["code"], "controlled_read_failed");
-    assert_eq!(
-        policies(&controller, reference.id)["policies"][0]["state"],
-        "active"
-    );
-    assert!(!controller.step().unwrap());
+    for observation_only in [true, false] {
+        let (controller, clock, runtime, reference) = setup();
+        let policy = controller
+            .configure(configuration(reference.clone()))
+            .unwrap();
+        let mut response = json!({"status":"timeout","review_required":false,"executed":true,"web_attempt_id":7,"attempt":{"observation_only":observation_only,"state":"completed","id":7}});
+        if !observation_only {
+            response["guarded_steps_failure"] = json!(true);
+        }
+        *runtime.response.lock().unwrap() = Some(response);
+        clock.fetch_add(60, Ordering::SeqCst);
+        assert!(controller.step().unwrap());
+        let page = runs(&controller, policy["id"].as_str().unwrap());
+        assert_eq!(page["runs"][0]["state"], "rejected");
+        assert_eq!(page["runs"][0]["code"], "controlled_read_failed");
+        assert_eq!(
+            policies(&controller, reference.id)["policies"][0]["state"],
+            "active"
+        );
+        assert!(!controller.step().unwrap());
+    }
 }
 
 #[test]
@@ -1059,5 +1063,70 @@ fn preparation_delivers_contextual_history_to_its_bot_without_remote_guide() {
             .store
             .contextual_notice_permitted(notice.run_id, &destination)
             .unwrap()
+    );
+}
+
+#[test]
+fn preparation_tracks_empty_baseline_changes_and_inactivity_from_complete_reads() {
+    let (controller, clock, runtime, reference) = setup();
+    let mut row = controller.0.store.get(reference.id).unwrap();
+    row.document.follow_up = Some(crate::FollowUpPolicy {
+        scope: "Listas de prueba".into(),
+        signals: vec!["Cambios en elementos".into()],
+        decision_guidance: "Usa las observaciones guardadas".into(),
+        action_scope: None,
+    });
+    let row = controller
+        .0
+        .store
+        .update(row.id, row.revision, row.document)
+        .unwrap();
+    let mut config = configuration(reference);
+    config.assignment.revision = row.revision;
+    config.delivery = Some(runtime.notice_origin(None).unwrap());
+    controller.configure_from_chat(config).unwrap();
+
+    let observe = |rows: Value, truncated: bool| -> Value {
+        *runtime.response.lock().unwrap() = Some(json!({
+            "status":"ok", "truncated":truncated,
+            "tracking":{"collection":"tasks", "key":"title", "identity":"visible"},
+            "data":{"tasks":[{"item":"Bandeja", "data":rows}]}
+        }));
+        clock.fetch_add(60, Ordering::SeqCst);
+        assert!(controller.step().unwrap());
+        let notice = controller.0.store.next_execution_notice().unwrap().unwrap();
+        controller.0.store.accept_execution_notice(&notice).unwrap();
+        let data: Value = serde_json::from_str(&notice.observation.unwrap()).unwrap();
+        data["follow_up_comparison"].clone()
+    };
+    assert_eq!(observe(json!([]), false)["baseline"], true);
+    let first =
+        json!([{"title":"Una tarea", "notes":null}, {"title":"Duplicada"}, {"title":"Duplicada"}]);
+    let appeared = observe(first.clone(), false);
+    assert_eq!(appeared["items"][0]["state"], "appeared");
+    assert_eq!(appeared["ambiguous"][0]["key"], "Duplicada");
+    assert!(observe(json!([]), true).is_null());
+    let unchanged = observe(first, false);
+    assert_eq!(unchanged["items"][0]["state"], "unchanged");
+    assert_eq!(
+        unchanged["items"][0]["unchanged_since"],
+        appeared["items"][0]["unchanged_since"]
+    );
+    let changed = observe(
+        json!([{"title":"Una tarea", "notes":"Descripción"}, {"title":"Duplicada"}]),
+        false,
+    );
+    assert_eq!(changed["items"][0]["state"], "baseline");
+    assert_eq!(changed["items"][1]["state"], "changed");
+    assert_ne!(
+        changed["items"][1]["unchanged_since"],
+        appeared["items"][0]["unchanged_since"]
+    );
+    assert_eq!(
+        observe(json!([]), false)["absent"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
     );
 }

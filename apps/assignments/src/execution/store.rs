@@ -294,14 +294,25 @@ impl Store {
         run_id: i64,
         state: &str,
         code: &str,
-        output: Option<Value>,
+        mut output: Option<Value>,
         pause: bool,
     ) -> Result<()> {
-        let encoded = output.map(|v| serde_json::to_string(&v)).transpose()?;
-        let omitted = encoded.as_ref().is_some_and(|s| s.len() > 128 * 1024);
         self.db.with_connection(|c| {
             let tx=c.transaction()?;
-            let id:String=tx.query_row("SELECT policy_id FROM assignment_execution_runs WHERE id=?1",[run_id],|r|r.get(0))?;
+            let (id,revision,at):(String,u32,String)=tx.query_row("SELECT policy_id,policy_revision,coalesce(started_at,scheduled_at) FROM assignment_execution_runs WHERE id=?1",[run_id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+            if state == "succeeded"
+                && let Some(value) = output.as_mut().filter(|v| v["tracking"].is_object())
+            {
+                let policy = version(&tx, &id, revision)?;
+                if matches!(policy.target, Target::Web { .. })
+                    && policy.trigger == Trigger::Preparation
+                    && (policy.contextual_notice || policy.contextual_follow_up())
+                {
+                    tracking::enrich(&tx, &id, revision, run_id, &at, value)?;
+                }
+            }
+            let encoded = output.map(|v| serde_json::to_string(&v)).transpose()?;
+            let omitted = encoded.as_ref().is_some_and(|s| s.len() > 128 * 1024);
             if tx.execute("UPDATE assignment_execution_runs SET state=?2,code=?3,output=?4,output_omitted=?5,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND state IN ('reserved','running')",params![run_id,state,code,if omitted{None}else{encoded},omitted])?!=1{return Err("El intento ya terminó o cambió de estado".into());}
             if pause {tx.execute("UPDATE assignment_execution_policies SET enabled=0,state=?2,next_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![id,if state=="uncertain"{"review_required"}else{"paused"}])?;}
             notices::queue(&tx,run_id)?;

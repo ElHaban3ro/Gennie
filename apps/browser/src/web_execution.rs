@@ -337,6 +337,11 @@ impl Controller {
             attempt["state"] = json!("uncertain");
             value["status"] = json!("result_uncertain");
         }
+        if guarded_failure && !uncertain {
+            value["guarded_steps_failure"] = json!(true);
+        } else if let Some(result) = value.as_object_mut() {
+            result.remove("guarded_steps_failure");
+        }
         value["executed"] = json!(!not_started);
         value["review_required"] = json!(uncertain);
         value["web_attempt_id"] = attempt["id"].clone();
