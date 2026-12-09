@@ -26,12 +26,14 @@ pub struct Notice {
     pub created_at: String,
 }
 type Reply = dyn Fn(&Request, Arc<AtomicBool>) -> Result<String> + Send + Sync;
+type Synthesize = dyn Fn(&str, &AtomicBool) -> Result<Option<Vec<u8>>> + Send + Sync;
 type Notices = dyn Fn(&str, i64) -> Result<Vec<Notice>> + Send + Sync;
 #[derive(Clone)]
 pub(crate) struct Integration {
     pub reply: Arc<Reply>,
     pub notices: Arc<Notices>,
     pub transcribe: Option<Arc<audio::Transcribe>>,
+    pub synthesize: Option<Arc<Synthesize>>,
     pub live: Option<Arc<super::live::Integration>>,
     pub media_root: Option<std::path::PathBuf>,
 }
@@ -183,6 +185,17 @@ impl Telegram {
         Arc::make_mut(integration).transcribe = Some(Arc::new(transcribe));
         Ok(self)
     }
+    pub fn with_voice_replies(
+        mut self,
+        synthesize: impl Fn(&str, &AtomicBool) -> Result<Option<Vec<u8>>> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let integration = self
+            .integration
+            .as_mut()
+            .ok_or("Configura primero la integración conversacional de Telegram")?;
+        Arc::make_mut(integration).synthesize = Some(Arc::new(synthesize));
+        Ok(self)
+    }
     pub fn with_integration(
         mut self,
         reply: impl Fn(&Request, Arc<AtomicBool>) -> Result<String> + Send + Sync + 'static,
@@ -192,6 +205,7 @@ impl Telegram {
             reply: Arc::new(reply),
             notices: Arc::new(notices),
             transcribe: None,
+            synthesize: None,
             live: None,
             media_root: None,
         }));
@@ -245,27 +259,46 @@ impl Store {
             let mut q=c.prepare("SELECT r.channel_key,r.last_source_id FROM telegram_channel_routes r JOIN telegram_users u ON u.bot_id=r.bot_id AND u.user_id=r.user_id WHERE r.bot_id=?1 AND u.access='approved'")?;
             Ok(q.query_map([bot],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?)
         })?;
-        for (key, after) in routes {
-            for notice in (integration.notices)(&key, after)? {
-                if notice.id <= after || notice.text.trim().is_empty() {
-                    return Err("Aviso de canal inválido".into());
+        for (key, mut after) in routes {
+            // Confirma las salidas de la ruta actual antes de que otro ingreso la actualice.
+            loop {
+                let batch = (integration.notices)(&key, after)?;
+                if batch.is_empty() {
+                    break;
                 }
-                let chunks = formatting::Message::render(&notice.text).parts(4000);
-                self.0.with_connection(|c| {
-                    let tx=c.transaction()?;
-                    let legacy_sent:bool=if notice.is_response {
-                        tx.query_row("SELECT EXISTS(SELECT 1 FROM telegram_channel_routes r JOIN telegram_updates q ON q.bot_id=r.bot_id AND q.user_id=r.user_id AND q.chat_id=r.chat_id AND q.topic_id=r.topic_id WHERE r.channel_key=?1 AND ?2<=r.legacy_inline_before AND q.update_id>0 AND q.state IN ('ready','sending','sent','uncertain','failed') AND q.remember=1 AND q.created_at<=?2 AND instr(q.reply,?3)>0)",params![key,notice.created_at,notice.text],|r|r.get(0))?
-                    } else {false};
-                    for (part,message) in chunks.iter().enumerate().filter(|_|!legacy_sent) {
-                        let formatted=serde_json::to_string(message)?;
-                        let next:i64=tx.query_row("SELECT min(coalesce((SELECT min(update_id) FROM telegram_updates WHERE bot_id=?1),0),0)",[bot],|r|r.get(0))?;
-                        let update=next.checked_sub(1).ok_or("Referencia de salida agotada")?;
-                        tx.execute("INSERT OR IGNORE INTO telegram_updates(bot_id,update_id,user_id,chat_id,topic_id,reply_to_message_id,reply,state,source_message_id,source_part,formatted_reply) SELECT r.bot_id,?2,r.user_id,r.chat_id,r.topic_id,r.reply_to_message_id,?3,'ready',?4,?5,?6 FROM telegram_channel_routes r JOIN telegram_users u ON u.bot_id=r.bot_id AND u.user_id=r.user_id WHERE r.channel_key=?1 AND u.access='approved'",params![key,update,message.text,notice.id,i64::try_from(part)?,formatted])?;
+                for notice in batch {
+                    if notice.id <= after || notice.text.trim().is_empty() {
+                        return Err("Aviso de canal inválido".into());
                     }
-                    tx.execute("UPDATE telegram_updates SET delivery_selected=1 WHERE bot_id=?1 AND source_message_id=?2 AND state='ready'",params![bot,notice.id])?;
-                    tx.execute("UPDATE telegram_channel_routes SET last_source_id=max(last_source_id,?2) WHERE channel_key=?1",params![key,notice.id])?;
-                    tx.commit()?;Ok(())
-                })?;
+                    let chunks = formatting::Message::render(&notice.text).parts(4000);
+                    self.0.with_connection(|c| {
+                        let tx=c.transaction()?;
+                        let legacy_sent:bool=if notice.is_response {
+                            tx.query_row("SELECT EXISTS(SELECT 1 FROM telegram_channel_routes r JOIN telegram_updates q ON q.bot_id=r.bot_id AND q.user_id=r.user_id AND q.chat_id=r.chat_id AND q.topic_id=r.topic_id WHERE r.channel_key=?1 AND ?2<=r.legacy_inline_before AND q.update_id>0 AND q.state IN ('ready','sending','sent','uncertain','failed') AND q.remember=1 AND q.created_at<=?2 AND instr(q.reply,?3)>0)",params![key,notice.created_at,notice.text],|r|r.get(0))?
+                        } else {false};
+                        for (part,message) in chunks.iter().enumerate().filter(|_|!legacy_sent) {
+                            let formatted=serde_json::to_string(message)?;
+                            let next:i64=tx.query_row("SELECT min(coalesce((SELECT min(update_id) FROM telegram_updates WHERE bot_id=?1),0),0)",[bot],|r|r.get(0))?;
+                            let update=next.checked_sub(1).ok_or("Referencia de salida agotada")?;
+                            tx.execute("INSERT OR IGNORE INTO telegram_updates(bot_id,update_id,user_id,chat_id,topic_id,reply_to_message_id,reply,state,source_message_id,source_part,formatted_reply,voice_reply)
+                             SELECT r.bot_id,?2,r.user_id,r.chat_id,r.topic_id,r.reply_to_message_id,?3,'ready',?4,?5,?6,
+                                ?7 AND EXISTS(SELECT 1 FROM telegram_updates i
+                                    WHERE i.bot_id=r.bot_id AND i.user_id=r.user_id AND i.chat_id=r.chat_id
+                                      AND i.topic_id=r.topic_id AND i.message_id=r.reply_to_message_id
+                                      AND i.update_id>0 AND i.voice_reply=1 AND i.state IN ('processing','processed','failed'))
+                                   AND NOT EXISTS(SELECT 1 FROM telegram_updates a
+                                    WHERE a.bot_id=r.bot_id AND a.user_id=r.user_id AND a.chat_id=r.chat_id
+                                      AND a.topic_id=r.topic_id AND a.reply_to_message_id=r.reply_to_message_id
+                                      AND a.attachment_id IS NOT NULL)
+                             FROM telegram_channel_routes r JOIN telegram_users u ON u.bot_id=r.bot_id AND u.user_id=r.user_id
+                             WHERE r.channel_key=?1 AND u.access='approved'",params![key,update,message.text,notice.id,i64::try_from(part)?,formatted,notice.is_response])?;
+                        }
+                        tx.execute("UPDATE telegram_updates SET delivery_selected=1 WHERE bot_id=?1 AND source_message_id=?2 AND state='ready'",params![bot,notice.id])?;
+                        tx.execute("UPDATE telegram_channel_routes SET last_source_id=max(last_source_id,?2) WHERE channel_key=?1",params![key,notice.id])?;
+                        tx.commit()?;Ok(())
+                    })?;
+                    after = notice.id;
+                }
             }
         }
         Ok(())

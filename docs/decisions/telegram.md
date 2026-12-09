@@ -63,6 +63,12 @@ La verificación separa transporte/conversación simulados de decodificación re
 
 Resultados y límites de aceptación local: [verificación de audio de Telegram](../verification/telegram-audio.md).
 
+## Respuestas de voz
+
+Con Narración habilitada, la respuesta final a una nota de voz o archivo de audio se envía como nota de voz al chat y tema de origen. Se conserva el texto completo en el historial. Los mensajes que llegan por escrito y los avisos asíncronos se entregan por texto. Los adjuntos salen por sus formatos originales, con una confirmación escrita cuando corresponde.
+
+Telegram 0008 conserva en el diario la modalidad de la entrada transcrita y la de su salida. El worker solicita al proveedor de voz configurado que sintetice el texto confirmado y FFmpeg lo codifica como Ogg Opus en memoria para [sendVoice](https://core.telegram.org/bots/api#sendvoice). No se reproduce en el dispositivo de Gennie. Si la voz está apagada, no está disponible, vence el plazo de síntesis o Telegram rechaza el audio de forma explícita, se envía el texto formateado. Los envíos inciertos conservan su estado en el diario para evitar duplicados.
+
 ## Hablar en vivo desde la Mini App
 
 El menú **Live Mode** del chat privado abre la Mini App directamente. El botón **Iniciar voz** solicita una sesión para la identidad firmada por Telegram. `/live` sigue disponible como invitación de un solo uso que vence en tres minutos y conserva el tema desde el que se pidió. Al pulsar **Iniciar voz**, la Mini App pide el micrófono y negocia WebRTC con `gpt-live-1-codex` por el `codex app-server` de Gennie, autenticado con la sesión existente de ChatGPT. El navegador captura y reproduce el audio. El proceso Python de escritorio no participa.

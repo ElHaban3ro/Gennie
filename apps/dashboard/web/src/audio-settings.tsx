@@ -21,8 +21,11 @@ export function VoiceForm({ settings, snapshot, busy, onAction }: {
   return <Card className="surface">
     <div className="surface-header"><h2 className="section-title">Narración</h2><Status label={status} tone={tone} /></div>
     <form className="grid gap-x-4 gap-y-4 p-4 sm:grid-cols-2 sm:p-5" onSubmit={event => { event.preventDefault(); void onAction({ action: "save_voice", settings: draft }) }}>
-      <div className="sm:col-span-2"><CheckboxField label="Habilitar narración" checked={draft.enabled} disabled={busy || pending}
-        onCheckedChange={enabled => setDraft({ ...draft, enabled })} /></div>
+      <div className="grid gap-2 sm:col-span-2">
+        <CheckboxField label="Habilitar narración" checked={draft.enabled} disabled={busy || pending}
+          onCheckedChange={enabled => setDraft({ ...draft, enabled })} />
+        <p className="subtle text-xs">Usa la voz seleccionada en Live local y para responder a tus audios de Telegram. Los chats escritos siguen en texto.</p>
+      </div>
       <div className="grid gap-2">
         <Label htmlFor="voice-provider">Proveedor</Label>
         <Select id="voice-provider" value={draft.provider} disabled={busy || pending}

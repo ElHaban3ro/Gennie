@@ -629,6 +629,7 @@ struct Backend {
     snapshot: Snapshot,
     narration: gennie_tts::narration::Narration,
     speech_queue: std::collections::VecDeque<(String, bool)>,
+    narrate_turn: bool,
     voice_rewrite: bool,
     voice_suppressed: bool,
     revision: Arc<std::sync::atomic::AtomicU64>,
@@ -781,6 +782,7 @@ impl Backend {
         let telegram_llm = llm.clone();
         let telegram_notices_db = state.db.clone();
         let telegram_transcription = transcription.clone();
+        let telegram_voice = tts.clone();
         let telegram_audio_db = state.db.clone();
         let telegram_live_db = state.db.clone();
         let telegram_live_llm = llm.clone();
@@ -836,6 +838,11 @@ impl Backend {
             )
             .with_audio_transcription(move |bytes, stop| {
                 telegram_transcription.transcribe_audio(&telegram_audio_db, bytes, stop)
+            })?
+            .with_voice_replies(move |text, stop| {
+                telegram_voice
+                    .controller()?
+                    .synthesize_voice_note(text, stop)
             })?
             .with_attachment_storage(state.config.database_path.with_extension("telegram-files"))?
             .with_live(live_url, live_secret, move |request, offer, stop, peer| {
@@ -1122,6 +1129,7 @@ impl Backend {
             revision,
             narration: Default::default(),
             speech_queue: Default::default(),
+            narrate_turn: false,
             voice_rewrite: false,
             voice_suppressed: false,
             observed: 0,
@@ -1622,7 +1630,7 @@ impl Backend {
         Ok(serde_json::to_string(&result)?)
     }
     fn submit_message(&mut self, text: String, reply_to: Option<i64>) -> Result<()> {
-        self.submit_for(None, text, reply_to)
+        self.submit_for(None, text, reply_to, false)
     }
 
     fn submit_for(
@@ -1630,6 +1638,7 @@ impl Backend {
         assistant: Option<String>,
         text: String,
         reply_to: Option<i64>,
+        narrate: bool,
     ) -> Result<()> {
         if text.trim().is_empty() {
             return Err("Escribe un mensaje".into());
@@ -1641,12 +1650,13 @@ impl Backend {
         if self.snapshot.turn.is_some() {
             return Err("Gennie aún está terminando la respuesta".into());
         }
-        let expressive = self.voice.as_ref().is_some_and(|voice| {
-            let settings = voice.settings();
-            settings.enabled
-                && settings.provider == "inworld"
-                && settings.inworld_model == "inworld-tts-2"
-        });
+        let expressive = narrate
+            && self.voice.as_ref().is_some_and(|voice| {
+                let settings = voice.settings();
+                settings.enabled
+                    && settings.provider == "inworld"
+                    && settings.inworld_model == "inworld-tts-2"
+            });
         let id = controller.speak_for_assistant(
             assistant.clone(),
             &text,
@@ -1655,6 +1665,7 @@ impl Backend {
         )?;
         self.snapshot.reply_assistant_id =
             Some(assistant.unwrap_or_else(|| assistants::DEFAULT_ASSISTANT_ID.into()));
+        self.narrate_turn = narrate;
         self.voice_rewrite = expressive;
         self.voice_suppressed = false;
         self.snapshot.turn = Some(TurnProgress {
@@ -1707,7 +1718,7 @@ impl Backend {
                 {
                     self.speech_queue.clear();
                     self.narration.clear();
-                    self.voice_suppressed = true;
+                    self.narrate_turn = false;
                     self.snapshot.connection = status.into();
                 }
             }
@@ -1822,6 +1833,7 @@ impl Backend {
                     Some(assistant),
                     text,
                     quote.map(|id| id.parse()).transpose()?,
+                    false,
                 )?;
             }
             operation @ (Operation::NewChat | Operation::NewAssistantChat(_)) => {
@@ -2103,7 +2115,7 @@ impl Backend {
             SpeechEvent::Connected => self.snapshot.connection = "Conectado".into(),
             SpeechEvent::Delta(text) => {
                 self.snapshot.reply.push_str(&text);
-                if !self.voice_rewrite && !self.voice_suppressed {
+                if self.narrate_turn && !self.voice_rewrite && !self.voice_suppressed {
                     self.speech_queue.extend(
                         self.narration
                             .push(&text)
@@ -2114,7 +2126,7 @@ impl Backend {
             }
             SpeechEvent::Complete(text) => {
                 self.last_completed = Some(text.clone());
-                if !self.voice_rewrite && !self.voice_suppressed {
+                if self.narrate_turn && !self.voice_rewrite && !self.voice_suppressed {
                     if self.snapshot.reply.is_empty() {
                         self.speech_queue.push_back((text, false));
                     } else if let Some(last) = self.narration.finish() {
@@ -2125,7 +2137,7 @@ impl Backend {
                 self.snapshot.reply_interruption = None;
             }
             SpeechEvent::Spoken { text, adapted } => {
-                if self.voice_suppressed {
+                if !self.narrate_turn || self.voice_suppressed {
                     return refresh;
                 }
                 if !adapted {
@@ -2198,24 +2210,6 @@ impl Backend {
         }
         refresh
     }
-    fn observe_delegation_message(
-        &mut self,
-        origin: &gennie_llm::delegation::Origin,
-        text: String,
-    ) {
-        if self.voice_suppressed
-            || self.snapshot.selected_id.as_deref() != Some(&origin.conversation_id.to_string())
-        {
-            return;
-        }
-        let active = history::active_conversation(&self.state.db).ok().flatten();
-        let current = gennie_presence::delegation::origin(&self.state.db, origin.conversation_id)
-            .ok()
-            .flatten();
-        if active == Some(origin.conversation_id) && current.as_ref() == Some(origin) {
-            self.speech_queue.push_back((text, false));
-        }
-    }
     fn observe_dictation_event(
         &mut self,
         event: gennie_transcription::Event,
@@ -2280,7 +2274,7 @@ impl Backend {
             }
         }
         for text in dictated {
-            if let Err(error) = self.submit_message(text, None) {
+            if let Err(error) = self.submit_for(None, text, None, self.live.narrates_locally()) {
                 errors.push((error.to_string(), false));
             }
         }
@@ -2299,9 +2293,7 @@ impl Backend {
                     Disconnected(_) => {
                         self.snapshot.connection = "Sin conectar".into();
                     }
-                    DelegationMessage { origin, text } => {
-                        self.observe_delegation_message(&origin, text)
-                    }
+                    DelegationMessage { .. } => {}
                     Speech { id, event } => {
                         refresh_history |= self.observe_speech(&id, event, &mut errors);
                     }

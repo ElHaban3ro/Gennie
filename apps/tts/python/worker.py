@@ -1,10 +1,13 @@
-"""Kokoro local. Una línea JSON por solicitud y respuesta; texto solo en memoria."""
+"""Voz de Gennie. Una línea JSON por solicitud y respuesta."""
+import base64
 import itertools
 import os
 import urllib.request
 import json
 import re
+import subprocess
 import sys
+import time
 import urllib.error
 
 
@@ -68,18 +71,44 @@ def text_chunks(text):
         yield " ".join(chunk)
 
 
+def kokoro_chunks(model, text, voice, speed):
+    for phrase in text_chunks(text):
+        yield from model.generate_stream(phrase, voice=voice, speed=speed)
+
+
 def speak(model, text, voice, speed):
     from kokoro_mlx.playback import play_stream
 
-    audio_chunks = (
-        audio
-        for phrase in text_chunks(text)
-        for audio in model.generate_stream(phrase, voice=voice, speed=speed)
-    )
+    audio_chunks = kokoro_chunks(model, text, voice, speed)
     first = next(audio_chunks, None)
     if first is not None:
         # Abrir la salida después del primer fragmento evita arrancar con silencio.
         play_stream(itertools.chain((first,), audio_chunks))
+
+
+def kokoro_pcm(chunks):
+    import numpy as np
+
+    for chunk in chunks:
+        yield (np.clip(chunk, -1, 1) * 32767).astype("<i2").tobytes()
+
+
+def encode_voice_note(chunks, sample_rate):
+    pcm = bytearray()
+    limit = time.monotonic() + 45
+    for chunk in chunks:
+        if time.monotonic() >= limit or len(pcm) + len(chunk) > sample_rate * 2 * 300:
+            raise ValueError("La nota de voz supera el límite de síntesis")
+        pcm.extend(chunk)
+    if not pcm:
+        raise ValueError("El proveedor no devolvió audio")
+    ogg = subprocess.run(
+        ["ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error",
+         "-f", "s16le", "-ar", str(sample_rate), "-ac", "1", "-i", "pipe:0",
+         "-c:a", "libopus", "-b:a", "32k", "-f", "ogg", "pipe:1"],
+        input=pcm, capture_output=True, check=True, timeout=10,
+    ).stdout
+    return base64.b64encode(ogg).decode("ascii")
 
 
 class Inworld:
@@ -124,28 +153,36 @@ class Inworld:
             self.speak_chunk(chunk)
 
     def speak_chunk(self, text):
-        import base64
         import sounddevice as sd
+
+        with sd.RawOutputStream(samplerate=INWORLD_SAMPLE_RATE, channels=1, dtype="int16") as output:
+            for audio in self.pcm_chunk(text):
+                output.write(audio)
+
+    def pcm(self, text):
+        for chunk in inworld_chunks(text):
+            yield from self.pcm_chunk(chunk)
+
+    def pcm_chunk(self, text):
         if len(text.encode("utf-16-le")) > 4000:
             raise ValueError("Texto demasiado largo para Inworld")
         self.ws.send(json.dumps({"contextId": "gennie", "sendText": {"text": text}}))
         self.ws.send(json.dumps({"contextId": "gennie", "flushContext": {}}))
-        wrote = False
-        with sd.RawOutputStream(samplerate=INWORLD_SAMPLE_RATE, channels=1, dtype="int16") as output:
-            while True:
-                result = self.receive()
-                chunk = result.get("audioChunk", {}).get("audioContent")
-                if chunk:
-                    audio = base64.b64decode(chunk, validate=True)
-                    if len(audio) % 2:
-                        raise ValueError("Audio PCM incompleto")
-                    output.write(audio)
-                    wrote = True
-                if "flushCompleted" in result:
-                    break
-                if "contextClosed" in result:
-                    raise RuntimeError("Conexión de voz cerrada")
-        if not wrote:
+        received = False
+        while True:
+            result = self.receive()
+            chunk = result.get("audioChunk", {}).get("audioContent")
+            if chunk:
+                audio = base64.b64decode(chunk, validate=True)
+                if len(audio) % 2:
+                    raise ValueError("Audio PCM incompleto")
+                received = True
+                yield audio
+            if "flushCompleted" in result:
+                break
+            if "contextClosed" in result:
+                raise RuntimeError("Conexión de voz cerrada")
+        if not received:
             raise RuntimeError("Inworld no devolvió audio")
 
     def close(self):
@@ -172,9 +209,13 @@ def main():
                         remote.close()
                     remote = Inworld(request)
                     send({"event": "loaded"})
-                if request.get("command") != "load":
-                    remote.speak(request["text"])
-                send({"ok": True})
+                if request.get("voice_note"):
+                    ogg = encode_voice_note(remote.pcm(request["text"]), INWORLD_SAMPLE_RATE)
+                    send({"ok": True, "ogg": ogg})
+                else:
+                    if request.get("command") != "load":
+                        remote.speak(request["text"])
+                    send({"ok": True})
                 continue
             if model is None:
                 from kokoro_mlx import KokoroTTS
@@ -187,8 +228,13 @@ def main():
             if voice not in model.list_voices():
                 send({"ok": False, "error": "La voz seleccionada no existe en el modelo instalado"})
                 continue
-            speak(model, request["text"], voice, request["speed"])
-            send({"ok": True})
+            if request.get("voice_note"):
+                chunks = kokoro_chunks(model, request["text"], voice, request["speed"])
+                ogg = encode_voice_note(kokoro_pcm(chunks), model.SAMPLE_RATE)
+                send({"ok": True, "ogg": ogg})
+            else:
+                speak(model, request["text"], voice, request["speed"])
+                send({"ok": True})
         except urllib.error.HTTPError as exc:
             # No reenviar el cuerpo, que puede contener texto o datos del proveedor.
             send({"ok": False, "error": f"Inworld respondió HTTP {exc.code}"})

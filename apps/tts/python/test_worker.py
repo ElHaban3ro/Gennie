@@ -63,6 +63,59 @@ class StreamingTest(unittest.TestCase):
         self.assertEqual([line.strip() for line in output.getvalue().splitlines()], ['{"event": "loaded"}', '{"ok": true}', '{"ok": true}'])
         speak.assert_called_once()
 
+    def test_voice_note_returns_encoded_audio_without_playback(self):
+        for provider, rate in [("kokoro", 24000), ("inworld", 48000)]:
+            with self.subTest(provider=provider):
+                class Model:
+                    SAMPLE_RATE = 24000
+
+                    def list_voices(self):
+                        return ["sample"]
+
+                    def generate_stream(self, text, *, voice, speed):
+                        yield b"audio"
+
+                    def close(self):
+                        pass
+
+                class Remote:
+                    def __init__(self, request):
+                        self.config = self.options(request)
+
+                    @staticmethod
+                    def options(request):
+                        return request["voice"]
+
+                    def pcm(self, text):
+                        yield b"audio"
+
+                    def close(self):
+                        pass
+
+                def encode(chunks, sample_rate):
+                    self.assertEqual(list(chunks), [b"audio"])
+                    self.assertEqual(sample_rate, rate)
+                    return "fixture_ogg"
+
+                kokoro = types.ModuleType("kokoro_mlx")
+                kokoro.KokoroTTS = types.SimpleNamespace(from_pretrained=Model)
+                request = io.StringIO(
+                    f'{{"provider":"{provider}","text":"Hola","voice":"sample","speed":1.0,"voice_note":true}}\n'
+                )
+                output = io.StringIO()
+                with (
+                    patch.object(sys, "stdin", request),
+                    patch.object(sys, "stdout", output),
+                    patch.dict(sys.modules, {"kokoro_mlx": kokoro}),
+                    patch.object(worker, "Inworld", Remote),
+                    patch.object(worker, "kokoro_pcm", side_effect=lambda chunks: chunks),
+                    patch.object(worker, "encode_voice_note", side_effect=encode),
+                    patch.object(worker, "speak") as playback,
+                ):
+                    worker.main()
+                playback.assert_not_called()
+                self.assertEqual(output.getvalue().splitlines()[-1], '{"ok": true, "ogg": "fixture_ogg"}')
+
     def test_inworld_reuses_connection_and_streams_audio(self):
         import json
         import base64

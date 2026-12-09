@@ -1,4 +1,5 @@
 //! Cliente saliente de Telegram. Los errores de HTTP se traducen sin copiar URL o token.
+use crate::attachments::Kind as AttachmentKind;
 use crate::{audio::Audio, formatting::Entity};
 use gennie_core::Result;
 use reqwest::blocking::Client;
@@ -95,6 +96,9 @@ pub(crate) trait Transport {
         _: &Destination,
         _: &crate::attachments::Attachment,
     ) -> std::result::Result<i64, Error> {
+        Err(Error::Rejected)
+    }
+    fn send_voice(&self, _: &Destination, _: &[u8]) -> std::result::Result<i64, Error> {
         Err(Error::Rejected)
     }
     fn audio_download(&self) -> Option<std::sync::Arc<crate::audio::Download>> {
@@ -194,7 +198,23 @@ impl Transport for Api {
         destination: &Destination,
         attachment: &crate::attachments::Attachment,
     ) -> std::result::Result<i64, Error> {
-        self.upload(destination, attachment)
+        let bytes = attachment.read_verified().map_err(|_| Error::Rejected)?;
+        self.upload(
+            destination,
+            (attachment.kind, &attachment.name, &attachment.caption),
+            &bytes,
+        )
+    }
+    fn send_voice(
+        &self,
+        destination: &Destination,
+        bytes: &[u8],
+    ) -> std::result::Result<i64, Error> {
+        self.upload(
+            destination,
+            (AttachmentKind::Voice, "respuesta.ogg", ""),
+            bytes,
+        )
     }
     fn audio_download(&self) -> Option<std::sync::Arc<crate::audio::Download>> {
         let api = self.clone();
@@ -325,12 +345,12 @@ impl Api {
     fn upload(
         &self,
         destination: &Destination,
-        attachment: &crate::attachments::Attachment,
+        media: (AttachmentKind, &str, &str),
+        bytes: &[u8],
     ) -> std::result::Result<i64, Error> {
-        let bytes = attachment.read_verified().map_err(|_| Error::Rejected)?;
-        let (method, _) = attachment.kind.method();
+        let (method, _) = media.0.method();
         let (body, boundary) =
-            upload_body(destination, attachment, &bytes).map_err(|_| Error::Rejected)?;
+            upload_body(destination, media, bytes).map_err(|_| Error::Rejected)?;
         let response = self
             .client
             .post(format!(
@@ -357,7 +377,7 @@ impl Api {
 }
 fn upload_body(
     destination: &Destination,
-    attachment: &crate::attachments::Attachment,
+    media: (AttachmentKind, &str, &str),
     bytes: &[u8],
 ) -> Result<(Vec<u8>, String)> {
     let stamp = std::time::SystemTime::now()
@@ -365,14 +385,14 @@ fn upload_body(
         .as_nanos();
     upload_body_with_seed(
         destination,
-        attachment,
+        media,
         bytes,
         &format!("gennie_{}_{stamp}", std::process::id()),
     )
 }
 fn upload_body_with_seed(
     destination: &Destination,
-    attachment: &crate::attachments::Attachment,
+    media: (AttachmentKind, &str, &str),
     bytes: &[u8],
     seed: &str,
 ) -> Result<(Vec<u8>, String)> {
@@ -381,8 +401,9 @@ fn upload_body_with_seed(
         .as_object()
         .ok_or("Destino inválido")?
         .clone();
-    if !attachment.caption.is_empty() {
-        let formatted = crate::formatting::Message::render(&attachment.caption).bounded();
+    let (kind, filename, caption) = media;
+    if !caption.is_empty() {
+        let formatted = crate::formatting::Message::render(caption).bounded();
         if formatted.text.encode_utf16().count() > 1024 {
             return Err("El pie formateado supera el límite".into());
         }
@@ -392,7 +413,7 @@ fn upload_body_with_seed(
             serde_json::json!(formatted.entities),
         );
     }
-    let name = crate::attachments::safe_name(&attachment.name);
+    let name = crate::attachments::safe_name(filename);
     let serialized = serde_json::to_string(&fields)?;
     let boundary = (0..32)
         .map(|index| {
@@ -422,7 +443,7 @@ fn upload_body_with_seed(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"{key}\"\r\n\r\n{text}\r\n"
         )?;
     }
-    let (_, field) = attachment.kind.method();
+    let (_, field) = kind.method();
     write!(
         body,
         "--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n"
@@ -488,7 +509,12 @@ mod tests {
                 },
                 digest: crate::attachments::digest(data),
             };
-            let (body, boundary) = upload_body(&destination, &attachment, data).unwrap();
+            let (body, boundary) = upload_body(
+                &destination,
+                (kind, &attachment.name, &attachment.caption),
+                data,
+            )
+            .unwrap();
             let text = String::from_utf8_lossy(&body);
             assert!(text.contains(&format!(
                 "name=\"{field}\"; filename=\"foto_Injected: value.png\""
@@ -528,8 +554,13 @@ mod tests {
                 caption: caption.into(),
                 digest: crate::attachments::digest(b"data"),
             };
-            let (body, boundary) =
-                upload_body_with_seed(&destination, &attachment, b"data", "gennie_test").unwrap();
+            let (body, boundary) = upload_body_with_seed(
+                &destination,
+                (attachment.kind, name, caption),
+                b"data",
+                "gennie_test",
+            )
+            .unwrap();
             assert_eq!(boundary, "gennie_test_1");
             assert!(body.ends_with(b"--gennie_test_1--\r\n"));
         }

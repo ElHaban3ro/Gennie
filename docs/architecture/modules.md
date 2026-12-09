@@ -33,7 +33,7 @@ Presence mantiene las migraciones históricas y catálogo `presence_conversation
 
 El dashboard ejecuta operaciones asíncronas de `bootstrap/src/api.rs` y lee el estado publicado. `runtime.rs` posee controladores y workers, y cierra recursos antes de SQLite.
 
-Dictado envía frases finalizadas al modo de conversación de llm. La selección de historial es de lectura y no reactiva un hilo. Renombrar/eliminar son locales; Codex conserva sus hilos. La narración usa texto de respuesta y cola acotada, sin persistir audio. [Historial](../decisions/chat-history.md), [conversación](../decisions/llm-conversation.md), [voz](../decisions/tts.md).
+Dictado envía frases finalizadas al modo de conversación de llm. La selección de historial es de lectura y no reactiva un hilo. Renombrar/eliminar son locales; Codex conserva sus hilos. La narración local lee las respuestas al dictado de Live. Telegram sintetiza y entrega notas de voz para las respuestas a audios. Ambos usan la cola acotada de TTS, con audio transitorio. [Historial](../decisions/chat-history.md), [conversación](../decisions/llm-conversation.md), [voz](../decisions/tts.md).
 
 La interfaz flotante y el escritorio y sus sondas visuales se retiraron. La documentación de esa etapa registra evidencia histórica.
 

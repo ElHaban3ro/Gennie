@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64.workspace = true
 pulldown-cmark.workspace = true
 gennie-configs.workspace = true
 gennie-core.workspace = true

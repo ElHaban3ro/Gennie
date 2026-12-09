@@ -37,6 +37,9 @@ impl Controller {
     pub fn owns_audio(&self) -> bool {
         self.active && self.mode == LiveMode::Codex
     }
+    pub fn narrates_locally(&self) -> bool {
+        self.active && self.mode == LiveMode::Local
+    }
     pub fn start(
         &mut self,
         busy: bool,

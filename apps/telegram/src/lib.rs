@@ -164,7 +164,7 @@ impl AppModule for Telegram {
     }
 
     fn optional_dependencies(&self) -> &'static [&'static str] {
-        &["llm", "transcription"]
+        &["llm", "transcription", "tts"]
     }
     fn migrations(&self) -> &'static [Migration] {
         &[
@@ -195,6 +195,10 @@ impl AppModule for Telegram {
             Migration {
                 version: 7,
                 sql: include_str!("../migrations/0007_attachments.sql"),
+            },
+            Migration {
+                version: 8,
+                sql: include_str!("../migrations/0008_voice_replies.sql"),
             },
         ]
     }
@@ -527,7 +531,30 @@ fn step_integrated(
         let result = if let Some(id) = job.attachment_id {
             api.send_attachment(&job.destination(), &store.attachment_for_delivery(id)?)
         } else {
-            api.send(&job.destination(), &message.text, &message.entities)
+            let voice = if job.voice_reply
+                && let Some(synthesize) = integration.and_then(|i| i.synthesize.as_ref())
+            {
+                synthesize(&message.text, stop).ok().flatten()
+            } else {
+                None
+            };
+            if stop.load(Ordering::Acquire) || !store.delivery_allowed(job.id)? {
+                store.defer(job.id, 0)?;
+                return Ok(true);
+            }
+            let voice_result = voice
+                .as_deref()
+                .map(|bytes| api.send_voice(&job.destination(), bytes));
+            match voice_result {
+                None | Some(Err(Error::Rejected)) => {
+                    if stop.load(Ordering::Acquire) || !store.delivery_allowed(job.id)? {
+                        store.defer(job.id, 0)?;
+                        return Ok(true);
+                    }
+                    api.send(&job.destination(), &message.text, &message.entities)
+                }
+                Some(result) => result,
+            }
         };
         match result {
             Ok(message_id) => store.sent(job.id, message_id)?,

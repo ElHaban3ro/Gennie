@@ -28,6 +28,7 @@ pub(crate) struct Job {
     pub audio_input: Option<String>,
     pub media_input: Option<String>,
     pub attachment_id: Option<i64>,
+    pub voice_reply: bool,
 }
 impl Job {
     pub fn destination(&self) -> Destination {
@@ -168,7 +169,7 @@ impl Store {
             let tx=db.transaction()?;
             let mut job = {
                 let mut stmt=tx.prepare(&format!(
-                    "SELECT q.id,q.user_id,q.chat_id,q.topic_id,coalesce(q.message_id,q.reply_to_message_id),q.{column},u.profile_id,q.formatted_reply,q.audio_input,q.media_input,q.attachment_id FROM telegram_updates q
+                    "SELECT q.id,q.user_id,q.chat_id,q.topic_id,coalesce(q.message_id,q.reply_to_message_id),q.{column},u.profile_id,q.formatted_reply,q.audio_input,q.media_input,q.attachment_id,q.voice_reply FROM telegram_updates q
                      JOIN telegram_users u ON u.bot_id=q.bot_id AND u.user_id=q.user_id AND u.access='approved'
                      WHERE q.bot_id=? AND q.state=? AND q.available_at<=unixepoch() AND q.delivery_selected=1
                      AND NOT EXISTS (SELECT 1 FROM telegram_updates p WHERE p.bot_id=q.bot_id
@@ -177,7 +178,7 @@ impl Store {
                      ORDER BY q.id LIMIT 1"
                 ))?;
                 let mut rows=stmt.query_map(params![bot,from], |row|Ok(Job {
-                    id:row.get(0)?,user_id:row.get(1)?,chat_id:row.get(2)?,topic_id:row.get(3)?,message_id:row.get(4)?,text:row.get(5)?,profile_id:row.get(6)?,formatted_reply:row.get(7)?,audio_input:row.get(8)?,media_input:row.get(9)?,attachment_id:row.get(10)?,
+                    id:row.get(0)?,user_id:row.get(1)?,chat_id:row.get(2)?,topic_id:row.get(3)?,message_id:row.get(4)?,text:row.get(5)?,profile_id:row.get(6)?,formatted_reply:row.get(7)?,audio_input:row.get(8)?,media_input:row.get(9)?,attachment_id:row.get(10)?,voice_reply:row.get(11)?,
                 }))?;
                 rows.next().transpose()?
             };
@@ -253,6 +254,16 @@ impl Store {
         })
     }
 
+    pub fn delivery_allowed(&self, id: i64) -> Result<bool> {
+        self.0.with_connection(|db| {
+            Ok(db.query_row(
+                "SELECT retry_allowed FROM telegram_updates WHERE id=?1 AND state='sending'",
+                [id],
+                |row| row.get(0),
+            )?)
+        })
+    }
+
     pub fn defer(&self, id: i64, seconds: u64) -> Result<()> {
         self.0.with_connection(|db| {
             db.execute("UPDATE telegram_updates SET state=CASE retry_allowed WHEN 1 THEN 'ready' ELSE 'ignored' END,available_at=unixepoch()+? WHERE id=? AND state='sending'",params![seconds.min(86_400) as i64,id])?;
@@ -275,7 +286,7 @@ impl Store {
     }
     pub(crate) fn save_transcript(&self, bot: i64, user: i64, id: i64, text: &str) -> Result<()> {
         self.0.with_connection(|db| {
-            if db.execute("UPDATE telegram_updates SET input=?1,audio_input=NULL WHERE id=?2 AND bot_id=?3 AND user_id=?4 AND state='processing' AND EXISTS(SELECT 1 FROM telegram_users WHERE bot_id=?3 AND user_id=?4 AND access='approved')",params![text,id,bot,user])? != 1 { return Err("El audio ya no está autorizado".into()); }
+            if db.execute("UPDATE telegram_updates SET input=?1,audio_input=NULL,voice_reply=1 WHERE id=?2 AND bot_id=?3 AND user_id=?4 AND state='processing' AND EXISTS(SELECT 1 FROM telegram_users WHERE bot_id=?3 AND user_id=?4 AND access='approved')",params![text,id,bot,user])? != 1 { return Err("El audio ya no está autorizado".into()); }
             Ok(())
         })
     }

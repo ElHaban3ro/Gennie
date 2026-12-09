@@ -82,4 +82,6 @@ Telegram 0003 distingue el ingreso `processed` de cada salida enviada, conserva 
 
 La continuación tras publicación se compone en bootstrap/completions.rs con APIs de Plugins, Assignments y Presence. LLM define CompletionFactory/CompletionTools y ejecuta la sesión técnica en su worker de delegaciones, sin nuevas dependencias entre apps ni otro ejecutor. Plugins 0011 conserva procedencia de chat. Presence 0022 registra cierre de turno y estado de aviso. Telegram 0004 revalida la selección anterior de salidas. Presence 0023 habilita la entrega de los nuevos mensajes conversacionales completos al confirmar cada ítem.
 
+Bootstrap inyecta la síntesis de notas de voz desde TTS. Telegram declara una dependencia opcional de lifecycle para cerrar el canal antes del sintetizador, sin dependencia Rust entre ambos módulos.
+
 Telegram posee su catálogo y herramientas MCP de archivos; bootstrap inyecta origen/permisos/evidencia de artifacts mediante callbacks públicos. No importar Presence, LLM o Browser desde Telegram en producción ni consultar sus tablas. Las dependencias de esos módulos utilizadas por las sondas son únicamente de desarrollo. Presence expone la resolución pública de hilo a canal y conserva su restricción única; los recibos de archivos pertenecen a Telegram.

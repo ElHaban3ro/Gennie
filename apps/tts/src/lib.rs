@@ -1,5 +1,6 @@
 mod answer;
 pub mod narration;
+use base64::Engine;
 use gennie_configs::{VoiceMode, voice as settings};
 
 use gennie_core::{AppModule, AppState, Migration, Result};
@@ -79,6 +80,11 @@ enum CommandMessage {
     Preload(u64),
     Speak(u64, u64, String),
     Preview(u64, u64, Settings),
+    VoiceNote {
+        text: String,
+        cancelled: Arc<AtomicBool>,
+        result: SyncSender<Result<Option<Vec<u8>>>>,
+    },
     Save(Settings),
     Shutdown,
 }
@@ -121,6 +127,7 @@ impl ModelStatus {
 #[derive(Serialize)]
 struct SpeakRequest<'a> {
     text: &'a str,
+    voice_note: bool,
     voice: &'a str,
     speed: f32,
     provider: &'a str,
@@ -133,6 +140,7 @@ struct SpeakRequest<'a> {
 struct SpeakResponse {
     event: Option<String>,
     ok: Option<bool>,
+    ogg: Option<String>,
     error: Option<String>,
 }
 struct Process {
@@ -324,7 +332,7 @@ impl AppModule for TtsModule {
                                 &worker_model_status,
                                 &worker_generation,
                                 request_generation,
-                                (&text, &current),
+                                (&text, &current, false),
                                 inworld_api_key.as_deref(),
                             );
                             if worker_generation.load(Ordering::SeqCst) != request_generation {
@@ -333,7 +341,7 @@ impl AppModule for TtsModule {
                                 continue;
                             }
                             match result {
-                                Ok(()) => {
+                                Ok(_) => {
                                     idle_since = Some(Instant::now());
                                     let _ = event_sender.send(Event::Finished(id));
                                 }
@@ -371,7 +379,7 @@ impl AppModule for TtsModule {
                                 &worker_model_status,
                                 &worker_generation,
                                 request_generation,
-                                ("Hola, soy Gennie. Así suena mi voz.", &settings),
+                                ("Hola, soy Gennie. Así suena mi voz.", &settings, false),
                                 inworld_api_key.as_deref(),
                             );
                             if worker_generation.load(Ordering::SeqCst) != request_generation {
@@ -380,7 +388,7 @@ impl AppModule for TtsModule {
                                 continue;
                             }
                             match result {
-                                Ok(()) => {
+                                Ok(_) => {
                                     idle_since = Some(Instant::now());
                                     let _ = event_sender.send(Event::Finished(id));
                                 }
@@ -396,6 +404,52 @@ impl AppModule for TtsModule {
                                     let _ = event_sender.send(Event::Failed(id, error.to_string()));
                                 }
                             }
+                        }
+                        CommandMessage::VoiceNote {
+                            text,
+                            cancelled,
+                            result,
+                        } => {
+                            let outcome = (|| {
+                                if cancelled.load(Ordering::Acquire) {
+                                    return Ok(None);
+                                }
+                                let current = worker_settings
+                                    .lock()
+                                    .map_err(|_| "Ajustes TTS no disponibles")?
+                                    .clone();
+                                if !current.enabled {
+                                    return Ok(None);
+                                }
+                                // La cancelación de reproducción local pertenece a otro canal.
+                                let generation = AtomicU64::new(0);
+                                let response = speak(
+                                    &mut process,
+                                    &worker_child,
+                                    &worker_model_status,
+                                    &generation,
+                                    0,
+                                    (&text, &current, true),
+                                    inworld_api_key.as_deref(),
+                                );
+                                let audio = match response {
+                                    Ok(audio) => {
+                                        idle_since = Some(Instant::now());
+                                        audio
+                                    }
+                                    Err(error) => {
+                                        close_process(
+                                            &mut process,
+                                            &worker_child,
+                                            &worker_model_status,
+                                        );
+                                        idle_since = None;
+                                        return Err(error);
+                                    }
+                                };
+                                decode_voice_note(audio).map(Some)
+                            })();
+                            let _ = result.send(outcome);
                         }
                         CommandMessage::Save(next) => match settings::save(&db, &next) {
                             Ok(()) => {
@@ -593,6 +647,36 @@ impl Controller {
             .map_err(|_| "Cola de voz ocupada")?;
         Ok(Some(id))
     }
+    pub fn synthesize_voice_note(
+        &self,
+        raw: &str,
+        stopping: &AtomicBool,
+    ) -> Result<Option<Vec<u8>>> {
+        let text = speech_text(raw);
+        if text.is_empty() || !self.settings().enabled || stopping.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let (result, receiver) = mpsc::sync_channel(1);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.sender
+            .try_send(CommandMessage::VoiceNote {
+                text,
+                cancelled: cancelled.clone(),
+                result,
+            })
+            .map_err(|_| "Cola de voz ocupada")?;
+        let limit = Instant::now() + Duration::from_secs(60);
+        while !stopping.load(Ordering::Acquire) && Instant::now() < limit {
+            match receiver.recv_timeout(Duration::from_millis(100)) {
+                Ok(result) => return result,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Err("TTS no disponible".into()),
+            }
+        }
+        cancelled.store(true, Ordering::Release);
+        Err("La síntesis de la nota de voz no terminó a tiempo".into())
+    }
+
     pub fn preload(&self) -> Result<()> {
         if !self.settings().enabled
             || matches!(
@@ -662,10 +746,10 @@ fn speak(
     model_status: &AtomicU8,
     generation: &AtomicU64,
     request_generation: u64,
-    request: (&str, &Settings),
+    request: (&str, &Settings, bool),
     inworld_api_key: Option<&str>,
-) -> Result<()> {
-    let (text, settings) = request;
+) -> Result<Option<String>> {
+    let (text, settings, voice_note) = request;
     if settings.mode().ok() == Some(VoiceMode::Inworld) && inworld_api_key.is_none() {
         return Err("Falta INWORLD_API_KEY para usar Inworld".into());
     }
@@ -682,6 +766,7 @@ fn speak(
         &mut process.stdin,
         &SpeakRequest {
             text,
+            voice_note,
             voice: if settings.mode().ok() == Some(VoiceMode::Inworld) {
                 &settings.inworld_voice
             } else {
@@ -743,6 +828,7 @@ fn preload(
         generation,
         request_generation,
     )
+    .map(|_| ())
 }
 
 fn ensure_process(
@@ -816,7 +902,7 @@ fn read_speak_response(
     model_status: &AtomicU8,
     generation: &AtomicU64,
     request_generation: u64,
-) -> Result<()> {
+) -> Result<Option<String>> {
     loop {
         let mut response = String::new();
         if reader.read_line(&mut response)? == 0 {
@@ -839,7 +925,7 @@ fn read_speak_response(
             continue;
         }
         return match response.ok {
-            Some(true) => Ok(()),
+            Some(true) => Ok(response.ogg),
             Some(false) => Err(format!(
                 "Voz: {}",
                 response
@@ -851,6 +937,15 @@ fn read_speak_response(
         };
     }
 }
+fn decode_voice_note(encoded: Option<String>) -> Result<Vec<u8>> {
+    let audio = base64::engine::general_purpose::STANDARD
+        .decode(encoded.ok_or("El proveedor no devolvió una nota de voz")?)?;
+    if !audio.starts_with(b"OggS") {
+        return Err("El proveedor devolvió una nota de voz inválida".into());
+    }
+    Ok(audio)
+}
+
 fn close_process(
     process: &mut Option<Process>,
     child: &Arc<Mutex<Option<Child>>>,

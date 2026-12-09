@@ -35,6 +35,7 @@ fn concise_upgrade_revalidates_backlog_without_sending_progress_or_replaying_unc
     db.migrate("telegram", module.migrations()).unwrap();
     assert!(store.claim(BOT, true).unwrap().is_none());
     let source = channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: None,
@@ -110,6 +111,7 @@ fn upgrade_preserves_uncertain_deliveries_and_does_not_replay_inline_answers() {
         audio_input: None,
         media_input: None,
         attachment_id: None,
+        voice_reply: false,
     };
     let request = store.channel_request(BOT, &job).unwrap();
     // Fixture del escritor antiguo: todavía no existe formatted_reply.
@@ -141,6 +143,7 @@ fn upgrade_preserves_uncertain_deliveries_and_does_not_replay_inline_answers() {
         .unwrap();
     let key = request.channel_key;
     let source = channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: None,
@@ -444,6 +447,7 @@ fn integrated_channel_dispatches_literal_requests_and_routes_durable_reports() {
     let alice = requests[0].channel_key.clone();
     let report = "🙂".repeat(6000);
     let source = channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: None,
@@ -477,6 +481,7 @@ fn integrated_channel_dispatches_literal_requests_and_routes_durable_reports() {
     drop(sent);
     store.access(BOT, ALICE, Access::Blocked).unwrap();
     let checked = channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: None,
@@ -621,6 +626,23 @@ impl Transport for FakeTelegram {
             a.kind,
             a.name.clone(),
             a.read_verified().unwrap(),
+        ));
+        if let Some(error) = self.failure.borrow_mut().take() {
+            return Err(error);
+        }
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        Ok(id)
+    }
+
+    fn send_voice(&self, d: &Destination, audio: &[u8]) -> std::result::Result<i64, Error> {
+        self.uploads.borrow_mut().push((
+            d.chat_id,
+            d.message_thread_id,
+            d.reply_parameters.message_id,
+            attachments::Kind::Voice,
+            "respuesta.ogg".into(),
+            audio.to_vec(),
         ));
         if let Some(error) = self.failure.borrow_mut().take() {
             return Err(error);
@@ -975,6 +997,7 @@ fn formatted_reports_survive_reopen_with_styles_and_without_duplicate_delivery()
     let text = "🙂é".repeat(3000);
     let expected = text.clone();
     let source = channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: None,
@@ -1124,6 +1147,7 @@ fn voice_and_audio_use_the_same_channel_with_full_transcript_and_one_download() 
         let transcript = "Quiero revisar mis mensajes. ".repeat(40);
         let expected = format!("/new resume este audio\n\n{}", transcript.trim());
         let source = Arc::new(channels::Integration {
+            synthesize: None,
             live: None,
             media_root: None,
             transcribe: Some(Arc::new(move |bytes, _| {
@@ -1175,6 +1199,141 @@ fn voice_and_audio_use_the_same_channel_with_full_transcript_and_one_download() 
     }
 }
 #[test]
+fn voice_replies_follow_audio_origin_and_fall_back_only_when_safe() {
+    for (audio_origin, response, with_photo, synth_fails, upload_error) in [
+        (true, true, false, false, None),
+        (false, true, false, false, None),
+        (true, false, false, false, None),
+        (true, true, true, false, None),
+        (true, true, false, true, None),
+        (true, true, false, false, Some(Error::Rejected)),
+        (true, true, false, false, Some(Error::Uncertain)),
+    ] {
+        let store = setup(Database::memory().unwrap());
+        approve(&store);
+        let incoming = if audio_origin {
+            audio_update(10, ALICE, Some(9), true)
+        } else {
+            update(10, ALICE, Some(9), "Hola")
+        };
+        store.ingest(BOT, &[incoming]).unwrap();
+        let api = FakeTelegram {
+            download: Some(Arc::new(|_, _| Ok(b"audio".to_vec()))),
+            ..Default::default()
+        };
+        let synthesis_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = synthesis_calls.clone();
+        let source = Arc::new(channels::Integration {
+            synthesize: Some(Arc::new(move |text, _| {
+                assert_eq!(text, "Terminado");
+                calls.fetch_add(1, Ordering::AcqRel);
+                if synth_fails {
+                    Err("Voz no disponible".into())
+                } else {
+                    Ok(Some(b"OggS fixture".to_vec()))
+                }
+            })),
+            transcribe: Some(Arc::new(|_, _| Ok("Hola".into()))),
+            live: None,
+            media_root: None,
+            reply: Arc::new(|_, _| Ok("Terminado".into())),
+            notices: Arc::new(move |_, after| {
+                Ok((after < 2000)
+                    .then(|| channels::Notice {
+                        id: 2000,
+                        text: "**Terminado**".into(),
+                        is_response: response,
+                        created_at: String::new(),
+                    })
+                    .into_iter()
+                    .collect())
+            }),
+        });
+        finish_audio(&store, &api, source.clone());
+        if with_photo {
+            let root = std::env::temp_dir().join(format!(
+                "gennie-voice-photo-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos(),
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let photo = root.join("imagen.jpg");
+            std::fs::write(&photo, b"fixture").unwrap();
+            let module = Telegram::new(None, |_, _, _, _| unreachable!());
+            let controller = module.controller(store.0.clone());
+            controller
+                .attach_file(
+                    &format!("telegram:{BOT}:{ALICE}:{ALICE}:9:0"),
+                    &root.join("cache"),
+                    &photo,
+                    attachments::Kind::Photo,
+                    "",
+                    true,
+                )
+                .unwrap();
+            assert!(
+                step_integrated(
+                    &api,
+                    &store,
+                    &bot(),
+                    &Arc::new(AtomicBool::new(false)),
+                    &|_, _, _, _| unreachable!(),
+                    Some(&source),
+                    &mut None,
+                )
+                .unwrap()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            assert_eq!(api.uploads.borrow()[0].3, attachments::Kind::Photo);
+            api.uploads.borrow_mut().clear();
+        }
+        store.forward_notices(BOT, &source).unwrap();
+        store.forward_notices(BOT, &source).unwrap();
+        let rejected = upload_error == Some(Error::Rejected);
+        let uncertain = upload_error == Some(Error::Uncertain);
+        *api.failure.borrow_mut() = upload_error;
+        assert!(
+            step_integrated(
+                &api,
+                &store,
+                &bot(),
+                &Arc::new(AtomicBool::new(false)),
+                &|_, _, _, _| unreachable!(),
+                Some(&source),
+                &mut None,
+            )
+            .unwrap()
+        );
+        let attempted = audio_origin && response && !with_photo;
+        assert_eq!(
+            synthesis_calls.load(Ordering::Acquire),
+            usize::from(attempted)
+        );
+        if attempted && !synth_fails {
+            let uploads = api.uploads.borrow();
+            assert_eq!(uploads.len(), 1);
+            assert_eq!(
+                (uploads[0].0, uploads[0].1, uploads[0].2, uploads[0].3),
+                (ALICE, Some(9), 1010, attachments::Kind::Voice)
+            );
+        } else {
+            assert!(api.uploads.borrow().is_empty());
+        }
+        let text_expected = !attempted || synth_fails || rejected;
+        assert_eq!(api.sent.borrow().len(), usize::from(text_expected));
+        if text_expected {
+            assert_eq!(api.sent.borrow()[0].1, "Terminado");
+            assert_eq!(api.styles.borrow()[0][0].kind, formatting::Kind::Bold);
+        }
+        assert_eq!(store.uncertain(BOT).unwrap(), u32::from(uncertain));
+        assert!(store.claim(BOT, true).unwrap().is_none());
+    }
+}
+
+#[test]
 fn audio_limits_and_transcription_errors_respond_without_calling_the_bot() {
     for case in 0..5 {
         let store = setup(Database::memory().unwrap());
@@ -1209,6 +1368,7 @@ fn audio_limits_and_transcription_errors_respond_without_calling_the_bot() {
             ..Default::default()
         };
         let source = Arc::new(channels::Integration {
+            synthesize: None,
             live: None,
             media_root: None,
             transcribe: Some(Arc::new(move |_, _| match case {
@@ -1244,6 +1404,7 @@ fn revoked_audio_never_reaches_transcription_or_chat() {
         ..Default::default()
     };
     let source = Arc::new(channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: Some(Arc::new(|_, _| unreachable!())),
@@ -1287,6 +1448,7 @@ fn stopping_an_audio_generation_cancels_and_joins_the_transcriber() {
     let ended = Arc::new(AtomicBool::new(false));
     let finished = ended.clone();
     let source = Arc::new(channels::Integration {
+        synthesize: None,
         live: None,
         media_root: None,
         transcribe: Some(Arc::new(move |_, stop| {
@@ -1523,6 +1685,7 @@ fn photos_documents_videos_stickers_and_shared_data_reach_the_same_chat() {
         let requests = Arc::new(Mutex::new(vec![]));
         let captured = requests.clone();
         let source = Arc::new(channels::Integration {
+            synthesize: None,
             live: None,
             media_root: Some(root.join("cache")),
             transcribe: None,
@@ -1609,6 +1772,7 @@ fn an_album_is_one_turn_and_never_absorbs_another_users_files() {
     let received = Arc::new(Mutex::new(vec![]));
     let seen = received.clone();
     let source = Arc::new(channels::Integration {
+        synthesize: None,
         live: None,
         media_root: Some(root.join("cache")),
         transcribe: None,
@@ -1879,6 +2043,7 @@ fn original_voice_can_be_sent_back_without_a_remote_transcription() {
     let received = Arc::new(Mutex::new(vec![]));
     let captured = received.clone();
     let integration = Arc::new(channels::Integration {
+        synthesize: None,
         live: None,
         media_root: Some(root.join("cache")),
         transcribe: Some(Arc::new(|_, _| Ok("Texto reconocido localmente".into()))),
