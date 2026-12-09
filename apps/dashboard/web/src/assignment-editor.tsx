@@ -77,7 +77,7 @@ export function AssignmentEditor({ item, timezone, busy, onAction, onClose }: {
 type PolicyStatus = {
   id: string; revision: number; state: string; current: boolean; running: boolean
   last_review_at: string | null; next_at: string | null; block_reason: string | null
-  next_deadline?: { due_at: string; valid_until: string } | null
+  next_deadline?: { due_at: string; due_on?: string | null; valid_until: string } | null
   processing: string | null; guide_authorized?: boolean; guide_provider?: "jev" | "openai_decisions" | null
   configuration: { trigger: "delivery" | "preparation" }
 }
@@ -153,7 +153,9 @@ function PolicyStatusList({ list, timezone }: { list: PolicyList; timezone: stri
           {policy.guide_provider && <><dt>Permiso anterior</dt><dd>{policy.guide_provider === "openai_decisions" ? "OpenAI directo" : "OpenRouter"}</dd></>}
         </>}
         {policy.current && !runnerIssue && policy.next_deadline && <>
-          <dt>Próximo vencimiento observado</dt><dd>{date(policy.next_deadline.due_at, timezone)}</dd>
+          <dt>Próximo vencimiento observado</dt><dd>{policy.next_deadline.due_on
+            ? new Intl.DateTimeFormat("es", { dateStyle: "medium", timeZone: "UTC" }).format(new Date(policy.next_deadline.due_on))
+            : date(policy.next_deadline.due_at, timezone)}</dd>
         </>}
       </dl>
       {policy.block_reason && <p>{policy.block_reason}</p>}

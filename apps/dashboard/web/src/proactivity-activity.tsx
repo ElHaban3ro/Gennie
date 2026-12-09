@@ -65,7 +65,7 @@ const guideStates: Record<string, string> = {
 }
 const guideReceipts: Record<string, string> = {
   record: "Registrar la novedad",
-  notify_template: "Avisar con plantilla",
+  notify_template: "Avisar en el chat",
   escalate: "Escalar al Asistente",
   action_selected: "Ejecutar una acción autorizada",
   action_scope_proposed: "Proponer una ampliación de alcance",
