@@ -1,5 +1,5 @@
 import { ArrowUp, Ellipsis, MessageSquareText, Plus, RefreshCw, Reply, Search, Square, X } from "lucide-react"
-import { useEffect, useLayoutEffect, useRef, useState } from "react"
+import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react"
 import Markdown from "react-markdown"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -7,123 +7,202 @@ import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Textarea } from "@/components/ui/textarea"
 import { ActionMenu, RowActions, type RowAction } from "./row-actions"
+import { AssistantAvatar } from "./assistant-avatar"
 import { date, Empty, Status } from "./overview"
-import { type Conversation, type Cursor, type History, type Message, type DashboardAction, type Snapshot, request } from "./bridge"
+import { type AssistantChat, type Conversation, type History, type Message, type DashboardAction, type Snapshot, request } from "./bridge"
 
 type Draft = { text: string; quote: Message | null }
-type Awaiting = { key: string; text: string; sequence: number }
+type Awaiting = { assistant: string; text: string; sequence: number }
 const blank: Draft = { text: "", quote: null }
 
-export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conversationActions }: {
-  snapshot: Snapshot; visible: boolean; busy: boolean
+type ChatProps = {
+  snapshot: Snapshot; assistant: AssistantChat | undefined; visible: boolean; busy: boolean
   onAction: (command: DashboardAction) => Promise<Snapshot | null>
   onSelect: (id: string) => void; onNew: () => void; conversationActions: (chat: Conversation) => RowAction[]
-}) {
+}
+
+export function Chat({ snapshot, assistant, visible, busy, onAction, onSelect, onNew, conversationActions }: ChatProps) {
   const [filter, setFilter] = useState("")
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [awaiting, setAwaiting] = useState<Awaiting | null>(null)
-  const [latest, setLatest] = useState<History | null>(null)
-  const [older, setOlder] = useState<History | null>(null)
+  const [historyReset, setHistoryReset] = useState(0)
+
+  useEffect(() => {
+    if (!awaiting) return
+    if (snapshot.reply_assistant_id === awaiting.assistant && snapshot.acknowledgement !== awaiting.sequence &&
+        snapshot.acknowledged_text === awaiting.text) {
+      const { assistant, text } = awaiting
+      setDrafts(previous => previous[assistant]?.text === text ? { ...previous, [assistant]: blank } : previous)
+      setAwaiting(null)
+    } else if (!snapshot.turn) {
+      setAwaiting(null)
+    }
+  }, [awaiting, snapshot.reply_assistant_id, snapshot.acknowledgement, snapshot.acknowledged_text, snapshot.turn])
+
+  const filtered = snapshot.assistant_chats.filter(item => item.name.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
+  const canStart = !!assistant?.enabled && snapshot.chat_available && !busy && !snapshot.busy
+  async function send(draft: Draft) {
+    if (!assistant || !canStart || assistant.active_chat_deleted || awaiting || !draft.text.trim()) return false
+    const result = await onAction({ action: "send", assistant: assistant.id, text: draft.text, quote: draft.quote?.id ?? null, selected: assistant.active_id })
+    if (!result) return false
+    setAwaiting({ assistant: assistant.id, text: draft.text, sequence: snapshot.acknowledgement })
+    return true
+  }
+
+  return <div className="grid gap-4 lg:grid-cols-[230px_minmax(0,1fr)]">
+    <Card className="surface h-fit">
+      <div className="surface-header">
+        <h2 className="section-title">Asistentes</h2>
+        {!!snapshot.conversations.length && <ActionMenu label="Acciones del historial" icon={Ellipsis} iconOnly align="end" actions={[{
+          label: "Eliminar todo el historial", disabled: busy || snapshot.busy, confirm: {
+            description: "Se eliminarán los mensajes locales de todos los asistentes, incluidos los de Telegram. El historial del proveedor se administra por separado.",
+            run: async () => {
+              if (!await onAction({ action: "delete_all_chats", confirmed: true })) return false
+              setDrafts({})
+              setAwaiting(null)
+              setHistoryReset(value => value + 1)
+              return true
+            },
+          },
+        }]} />}
+      </div>
+      <div className="relative border-b p-3">
+        <Search size={14} className="subtle absolute top-5 left-5.5" />
+        <Input aria-label="Filtrar asistentes" className="h-8 pl-8 text-xs" placeholder="Filtrar asistentes…" value={filter} onChange={event => setFilter(event.target.value)} />
+      </div>
+      <div className="max-h-[55vh] overflow-y-auto p-1.5">
+        {!filtered.length && <p className="subtle px-3 py-4 text-xs">Sin coincidencias</p>}
+        {filtered.map(item =>
+          <Button key={item.id} variant={assistant?.id === item.id ? "secondary" : "ghost"} aria-pressed={assistant?.id === item.id}
+            onClick={() => onSelect(item.id)} className="h-auto min-h-12 w-full justify-start gap-2 px-2 text-left">
+            <AssistantAvatar assistant={item} />
+            <span className="min-w-0 flex-1">
+              <span className="block truncate">{item.name}</span>
+              {item.last_message && <span className="subtle block truncate text-xs font-normal">{item.last_message}</span>}
+            </span>
+          </Button>)}
+      </div>
+    </Card>
+
+    {assistant && <Timeline key={`${assistant.id}:${historyReset}`} snapshot={snapshot} assistant={assistant}
+      visible={visible} canStart={canStart} busy={busy || snapshot.busy} awaiting={!!awaiting} onNew={onNew}
+      draft={drafts[assistant.id] ?? blank} onEdit={draft => setDrafts(previous => ({ ...previous, [assistant.id]: draft }))}
+      onSend={send} conversationActions={conversationActions} />}
+  </div>
+}
+
+function mergeMessages(first: Message[], second: Message[]) {
+  return Array.from(new Map([...first, ...second].map(message => [message.id, message])).values())
+    .sort((a, b) => a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : a.id.length - b.id.length || a.id.localeCompare(b.id))
+}
+
+function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draft, onEdit, onSend, onNew, conversationActions }: {
+  snapshot: Snapshot; assistant: AssistantChat; visible: boolean; canStart: boolean
+  busy: boolean; awaiting: boolean; draft: Draft
+  onEdit: (draft: Draft) => void; onSend: (draft: Draft) => Promise<boolean>; onNew: () => void
+  conversationActions: ChatProps["conversationActions"]
+}) {
+  const [timeline, setTimeline] = useState<History | null>(null)
   const [reading, setReading] = useState(false)
   const [readerError, setReaderError] = useState("")
   const [stopping, setStopping] = useState(false)
   const [historyAttempt, setHistoryAttempt] = useState(0)
   const viewport = useRef<HTMLDivElement>(null)
   const composer = useRef<HTMLTextAreaElement>(null)
-  const stayAtBottom = useRef(true)
-  const beforePrepend = useRef<number | null>(null)
-  const chatEnabled = snapshot.chat_available
-  const selected = snapshot.selected_id
-  const active = selected === snapshot.active_id || (!snapshot.active_id && !selected)
-  const conversation = snapshot.conversations.find(chat => chat.id === selected)
-  const key = selected ?? "new"
-  const draft = drafts[key] ?? blank
-  const reply = active ? snapshot.reply : ""
-  const edit = (next: Draft) => setDrafts(previous => ({ ...previous, [key]: next }))
-
-  useEffect(() => {
-    setOlder(null)
-    setReading(false)
-    stayAtBottom.current = true
-    beforePrepend.current = null
-  }, [selected])
+  const reader = useRef<AbortController | null>(null)
+  const stickToBottom = useRef(true)
+  const previousSession = useRef(assistant.active_id)
+  const beforePrepend = useRef<{ height: number; top: number } | null>(null)
+  const sessionActions = new Map(snapshot.conversations.map(chat => [chat.id, chat]))
+  const messages = timeline?.messages.filter(message => sessionActions.has(message.conversation_id)) ?? []
+  const cursorVisible = messages.some(message => message.id === timeline?.before?.message_id)
+  const turn = snapshot.reply_assistant_id === assistant.id ? snapshot.turn : null
+  const reply = snapshot.reply_assistant_id === assistant.id ? snapshot.reply : ""
+  const emptySession = assistant.active_session_empty && !messages.some(message => message.conversation_id === assistant.active_id)
 
   useEffect(() => {
     if (!visible) return
-    if (!selected) {
-      setLatest(null)
-      setReaderError("")
-      return
-    }
-    let relevant = true
-    request<History>({ action: "history", before: null }).then(
-      history => {
-        if (relevant && history.selected === selected) {
-          setLatest(history)
-          setReaderError("")
-        }
+    const controller = new AbortController()
+    request<History>({ action: "history", assistant: assistant.id, before: null }, controller.signal).then(
+      head => {
+        if (controller.signal.aborted || head.assistant !== assistant.id) return
+        setTimeline(previous => {
+          if (!previous || !head.before) return head
+          const headIds = new Set(head.messages.map(message => message.id))
+          if (!previous.messages.some(message => headIds.has(message.id))) return head
+          return { ...head, before: previous.before, messages: mergeMessages(previous.messages, head.messages) }
+        })
+        setReaderError("")
       },
-      error => { if (relevant) setReaderError(String(error.message)) },
+      error => { if (!controller.signal.aborted) setReaderError(String(error.message)) },
     )
-    return () => { relevant = false }
-  }, [selected, snapshot.history_revision, historyAttempt, visible])
+    return () => controller.abort()
+  }, [assistant.id, snapshot.history_revision, historyAttempt, visible])
 
-  useEffect(() => {
-    if (!awaiting) return
-    if (snapshot.acknowledgement !== awaiting.sequence && snapshot.acknowledged_text === awaiting.text) {
-      const { key, text } = awaiting
-      setDrafts(previous => previous[key]?.text === text ? { ...previous, [key]: blank } : previous)
-      setAwaiting(null)
-    } else if (!snapshot.turn) {
-      setAwaiting(null)
-    }
-  }, [awaiting, snapshot.acknowledgement, snapshot.acknowledged_text, snapshot.turn])
+  useEffect(() => () => reader.current?.abort(), [])
 
   useLayoutEffect(() => {
     const area = viewport.current
     if (!visible || !area) return
-    if (beforePrepend.current !== null) {
-      area.scrollTop += area.scrollHeight - beforePrepend.current
+    if (assistant.active_id !== previousSession.current) {
+      if (assistant.active_id) {
+        stickToBottom.current = true
+        beforePrepend.current = null
+      }
+      previousSession.current = assistant.active_id
+    }
+    if (beforePrepend.current) {
+      const { height, top } = beforePrepend.current
+      area.scrollTop = top + area.scrollHeight - height
       beforePrepend.current = null
-    } else if (stayAtBottom.current) {
+    } else if (stickToBottom.current) {
       area.scrollTop = area.scrollHeight
     }
-  }, [latest, older, reply, visible])
+  }, [timeline, reply, assistant.active_id, emptySession, visible])
 
-  const current = latest?.selected === selected ? latest : null
-  const earlier = older?.selected === selected ? older : null
-  const history = Array.from(new Map([...(earlier?.messages ?? []), ...(current?.messages ?? [])].map(message => [message.id, message])).values())
-  const cursor = earlier ? earlier.before : current?.before
-
-  async function loadOlder(before: Cursor) {
-    setReading(true)
+  function reload() {
+    reader.current?.abort()
+    setTimeline(null)
     setReaderError("")
+    stickToBottom.current = true
+    setHistoryAttempt(n => n + 1)
+  }
+
+  async function loadOlder() {
+    const before = timeline?.before
+    if (!before || reader.current) return
+    const controller = new AbortController()
+    reader.current = controller
+    setReading(true)
     try {
-      const history = await request<History>({ action: "history", before })
-      if (history.selected !== selected) return
-      beforePrepend.current = viewport.current?.scrollHeight ?? null
-      setOlder({ ...history, messages: [...history.messages, ...(earlier?.messages ?? [])] })
+      const page = await request<History>({ action: "history", assistant: assistant.id, before }, controller.signal)
+      if (controller.signal.aborted || page.assistant !== assistant.id) return
+      const area = viewport.current
+      if (area) beforePrepend.current = { height: area.scrollHeight, top: area.scrollTop }
+      setTimeline(previous => previous ? { ...page, messages: mergeMessages(page.messages, previous.messages) } : previous)
+      setReaderError("")
     } catch (error) {
-      setReaderError((error as Error).message)
+      if (!controller.signal.aborted) setReaderError((error as Error).message)
     } finally {
-      setReading(false)
+      if (reader.current === controller) {
+        reader.current = null
+        setReading(false)
+      }
     }
   }
 
   async function submit() {
-    if (!active || snapshot.active_chat_deleted || busy || awaiting || snapshot.turn || !draft.text.trim()) return
-    const sequence = snapshot.acknowledgement
-    const result = await onAction({ action: "send", text: draft.text, quote: draft.quote?.id ?? null, selected })
-    if (result) {
-      stayAtBottom.current = true
-      setAwaiting({ key, text: draft.text, sequence })
+    if (await onSend(draft)) {
+      stickToBottom.current = true
+      const area = viewport.current
+      if (area) area.scrollTop = area.scrollHeight
     }
   }
 
-  async function stop(turn: string) {
+  async function stop(id: string) {
     setStopping(true)
     try {
-      await request({ action: "stop", turn })
+      await request({ action: "stop", turn: id })
     } catch (error) {
       setReaderError((error as Error).message)
     } finally {
@@ -131,90 +210,71 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
     }
   }
 
-  const filtered = snapshot.conversations.filter(chat => `${chat.title} ${chat.last_message ?? ""}`.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
-  return <div className="grid gap-4 lg:grid-cols-[230px_minmax(0,1fr)]">
-    <Card className="surface h-fit">
-      <div className="surface-header"><h2 className="section-title">Historial</h2>
-        <div className="flex items-center gap-1">
-          <Button variant="ghost" size="icon-sm" onClick={onNew} disabled={!chatEnabled || busy || !!snapshot.turn} aria-label="Nueva conversación"><Plus /></Button>
-          {!!snapshot.conversations.length && <ActionMenu label="Acciones del historial" icon={Ellipsis} iconOnly align="end" actions={[{
-            label: "Eliminar todos los chats", disabled: busy || snapshot.busy, confirm: {
-              description: "Se eliminará el historial local de las conversaciones de la lista, incluidas las de Telegram. El historial del proveedor se administra por separado.",
-              run: async () => {
-                if (!await onAction({ action: "delete_all_chats", confirmed: true })) return false
-                setDrafts({})
-                setAwaiting(null)
-                setLatest(null)
-                setOlder(null)
-                return true
-              },
-            },
-          }]} />}
-        </div>
-      </div>
-      <div className="relative border-b p-3">
-        <Search size={14} className="subtle absolute top-5 left-5.5" />
-        <Input aria-label="Filtrar conversaciones" className="h-8 pl-8 text-xs" placeholder="Filtrar chats…" value={filter} onChange={event => setFilter(event.target.value)} />
-      </div>
-      <div className="max-h-[55vh] overflow-y-auto p-1.5">
-        {!filtered.length && <p className="subtle px-3 py-4 text-xs">{filter ? "Sin coincidencias" : "El historial está vacío."}</p>}
-        {filtered.map(chat => <RowActions key={chat.id} label={chat.title || "Conversación"} actions={conversationActions(chat)}
-          onOpen={busy || reading ? undefined : () => onSelect(chat.id)}>{control =>
-          <div className="flex items-center gap-1">
-            <Button variant={selected === chat.id ? "secondary" : "ghost"} aria-pressed={selected === chat.id}
-              onClick={() => onSelect(chat.id)} disabled={busy || reading} className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-2 px-2.5 text-left">
-              <MessageSquareText className="subtle" />
-              <span className="min-w-0 flex-1"><span className="block truncate">{chat.title || "Conversación"}</span>
-                <span className="mono-data subtle block">{date(chat.updated_at, snapshot.timezone)}</span></span>
-              {chat.id === snapshot.active_id && <span className="size-1.5 shrink-0 rounded-full bg-[#518363]" title="Activa" />}
-            </Button>
-            {control}
-          </div>
-        }</RowActions>)}
-      </div>
-    </Card>
+  function divider(id: string, startedAt: string, external = false) {
+    const chat = sessionActions.get(id)
+    const label = chat?.title && chat.title !== "Nuevo chat" ? chat.title : null
+    return <RowActions label={chat?.title || "la sesión"} actions={chat ? conversationActions(chat) : []}>{control =>
+      <div className="my-1 flex items-center gap-2.5 text-xs text-muted-foreground">
+      <span className="h-px flex-1 bg-border" />
+      <span className="max-w-[65%] truncate">
+        <span className="font-medium">Nueva sesión</span>
+        <span className="mono-data ml-2">{date(startedAt, snapshot.timezone)}</span>
+        {external && <span className="ml-2">Telegram</span>}
+        {label && <span className="ml-2">{label}</span>}
+      </span>
+      {control}
+      <span className="h-px flex-1 bg-border" />
+    </div>}</RowActions>
+  }
 
-    <Card className="surface grid min-h-105 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-[calc(100dvh-174px)]">
-      <div className="surface-header">
-        <h2 className="section-title min-w-0 truncate">{conversation?.title || "Conversación"}</h2>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {selected && <Status label={active ? "Activa" : "Historial"} tone={active ? "good" : "neutral"} />}
-        </div>
+  return <Card className="surface grid h-[min(76dvh,42rem)] min-h-105 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-[calc(100dvh-174px)]">
+    <div className="surface-header">
+      <div className="flex min-w-0 items-center gap-2.5">
+        <AssistantAvatar assistant={assistant} />
+        <h2 className="section-title min-w-0 truncate">{assistant.name}</h2>
       </div>
-      <div ref={viewport} className="min-h-0 overflow-y-auto px-4 py-4" onScroll={event => {
-        const area = event.currentTarget
-        stayAtBottom.current = area.scrollHeight - area.scrollTop - area.clientHeight < 80
-      }}>
-        {readerError && <Alert variant="destructive" className="mb-3">
-          <AlertDescription>{readerError}<Button variant="outline" size="sm" onClick={() => setHistoryAttempt(n => n + 1)}><RefreshCw /> Recargar historial</Button></AlertDescription>
-        </Alert>}
-        {cursor && <div className="mb-4 flex justify-center">
-          <Button variant="outline" size="sm" disabled={reading} onClick={() => void loadOlder(cursor)}><ArrowUp /> {reading ? "Cargando…" : "Mensajes anteriores"}</Button>
-        </div>}
-        {!history.length && !reply && !readerError && <Empty icon={MessageSquareText}
-          title={selected && !current ? "Cargando conversación…" : active && chatEnabled ? "¿En qué trabajamos?" : "Sin mensajes"}
-          description={active && chatEnabled && (!selected || !!current) ? "Escribe un mensaje para empezar." : undefined} />}
-        <div className="mx-auto grid max-w-180 gap-4">
-          {history.map(message => <MessageRow key={message.id} message={message} snapshot={snapshot}
-            onQuote={active ? () => { edit({ ...draft, quote: message }); composer.current?.focus() } : undefined} />)}
-          {reply && <div className="message-content max-w-[88%] rounded-lg border bg-[#fafafa] p-3 leading-relaxed" aria-live="off"><SafeMarkdown text={reply} /></div>}
-        </div>
+      {!assistant.enabled && <Status label="Desactivado" tone="neutral" />}
+    </div>
+    <div ref={viewport} aria-label="Historial de mensajes" className="min-h-0 overflow-y-auto px-4 py-4 [overflow-anchor:none]" onScroll={event => {
+      const area = event.currentTarget
+      stickToBottom.current = area.scrollHeight - area.scrollTop - area.clientHeight < 80
+      if (!stickToBottom.current && area.scrollTop < 96 && cursorVisible && !readerError) void loadOlder()
+    }}>
+      {readerError && <Alert variant="destructive" className="mb-3">
+        <AlertDescription>{readerError}<Button variant="outline" size="sm" onClick={reload}><RefreshCw /> Recargar historial</Button></AlertDescription>
+      </Alert>}
+      {timeline?.before && <div className="mb-4 flex justify-center">
+        <Button variant="outline" size="sm" disabled={reading} onClick={() => cursorVisible ? void loadOlder() : reload()}>
+          <ArrowUp /> {reading ? "Cargando…" : cursorVisible ? "Mensajes anteriores" : "Recargar historial"}
+        </Button>
+      </div>}
+      {!messages.length && !reply && !readerError && <Empty icon={MessageSquareText}
+        title={timeline ? "El historial está vacío." : "Cargando historial…"}
+        description={timeline && canStart && !assistant.active_chat_deleted ? "Escribe un mensaje para empezar." : undefined} />}
+      <div className="mx-auto grid max-w-180 gap-4">
+        {messages.map(message => <Fragment key={message.id}>
+          {message.starts_session && divider(message.conversation_id, message.session_started_at, message.external_channel)}
+          <MessageRow message={message} assistant={assistant.name} zone={snapshot.timezone}
+            onQuote={snapshot.chat_available && assistant.enabled && !assistant.active_chat_deleted
+              ? () => { onEdit({ ...draft, quote: message }); composer.current?.focus() } : undefined} />
+        </Fragment>)}
+        {emptySession && assistant.active_id && assistant.active_session_started_at &&
+          divider(assistant.active_id, assistant.active_session_started_at)}
+        {reply && <div className="message-content max-w-[88%] rounded-lg border bg-[#fafafa] p-3 leading-relaxed" aria-live="off"><SafeMarkdown text={reply} /></div>}
       </div>
-      <div className="border-t bg-[#fafafa] p-3">
-        {snapshot.active_chat_deleted ? <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="subtle text-xs">Inicia un chat para abrir una sesión nueva.</span>
-          <Button variant="outline" size="sm" disabled={busy || !chatEnabled || snapshot.busy} onClick={onNew}><Plus /> Nueva conversación</Button>
-        </div> : !active ? <div className="subtle flex items-center justify-between gap-2 text-xs">
-          <span>Estás viendo el historial de una conversación anterior.</span>
-          {snapshot.active_id && <Button variant="outline" size="sm" disabled={busy} onClick={() => onSelect(snapshot.active_id!)}>Volver al chat activo</Button>}
-          {!snapshot.active_id && <Button variant="outline" size="sm" disabled={!chatEnabled || busy} onClick={onNew}><Plus /> Nueva conversación</Button>}
-        </div> : !chatEnabled ? <p className="subtle text-xs">El servicio de conversación está desactivado.</p> : <form className="grid gap-2" onSubmit={event => { event.preventDefault(); void submit() }}>
+    </div>
+    <div className="border-t bg-[#fafafa] p-3">
+      {!assistant.enabled || !snapshot.chat_available ? <p className="subtle text-xs">{assistant.enabled ? "El servicio de conversación está desactivado." : "Este asistente está desactivado."}</p>
+        : assistant.active_chat_deleted ? <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="subtle text-xs">Abre una sesión para volver a escribirle a {assistant.name}.</span>
+          <Button variant="outline" size="sm" disabled={busy} onClick={onNew}><Plus /> Nuevo chat</Button>
+        </div> : <form className="grid gap-2" onSubmit={event => { event.preventDefault(); void submit() }}>
           {draft.quote && <div className="subtle flex items-center gap-2 rounded border bg-white px-2 py-1 text-xs">
             <Reply size={14} /><span className="min-w-0 flex-1 truncate">{draft.quote.text}</span>
-            <Button variant="ghost" size="icon-xs" type="button" aria-label="Quitar cita" onClick={() => edit({ ...draft, quote: null })}><X /></Button>
+            <Button variant="ghost" size="icon-xs" type="button" aria-label="Quitar cita" onClick={() => onEdit({ ...draft, quote: null })}><X /></Button>
           </div>}
-          <Textarea ref={composer} value={draft.text} onChange={event => edit({ ...draft, text: event.target.value })}
-            aria-label="Mensaje" placeholder="Escribe un mensaje…" className="min-h-16 max-h-36 resize-y bg-white"
+          <Textarea ref={composer} value={draft.text} onChange={event => onEdit({ ...draft, text: event.target.value })}
+            aria-label="Mensaje" placeholder={`Escribe a ${assistant.name}…`} className="min-h-16 max-h-36 resize-y bg-white"
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
@@ -223,29 +283,26 @@ export function Chat({ snapshot, visible, busy, onAction, onSelect, onNew, conve
             }} />
           <div className="flex items-center justify-between gap-2">
             <span className="subtle text-xs">Mayús + Intro para una nueva línea</span>
-            {snapshot.turn ? <Button type="button" variant="outline" size="sm" disabled={stopping || snapshot.turn.stopping} onClick={() => void stop(snapshot.turn!.id)}>
-              <Square /> {snapshot.turn.stopping || stopping ? "Deteniendo…" : "Detener"}
-            </Button> : <Button size="sm" type="submit" disabled={busy || !!awaiting || !draft.text.trim()}><ArrowUp /> Enviar</Button>}
+            {turn ? <Button type="button" variant="outline" size="sm" disabled={stopping || turn.stopping} onClick={() => void stop(turn.id)}>
+              <Square /> {turn.stopping || stopping ? "Deteniendo…" : "Detener"}
+            </Button> : <Button size="sm" type="submit" disabled={!canStart || awaiting || !draft.text.trim()}><ArrowUp /> Enviar</Button>}
           </div>
         </form>}
-      </div>
-    </Card>
-
-  </div>
+    </div>
+  </Card>
 }
 
 function SafeMarkdown({ text }: { text: string }) {
   return <Markdown skipHtml disallowedElements={["img"]} components={{ a: ({ children }) => <span className="underline">{children}</span> }}>{text}</Markdown>
 }
 
-function MessageRow({ message, snapshot, onQuote }: { message: Message; snapshot: Snapshot; onQuote?: () => void }) {
+function MessageRow({ message, assistant, zone, onQuote }: { message: Message; assistant: string; zone: string; onQuote?: () => void }) {
   const user = message.speaker === "user"
-  const label = user ? "Tú" : message.speaker === "system" ? "Sistema" : snapshot.assistant || "Gennie"
+  const label = user ? "Tú" : message.speaker === "system" ? "Sistema" : assistant
   return <RowActions label="Mensaje" direct={{ icon: <Reply /> }}
     actions={onQuote ? [{ label: "Citar mensaje", run: onQuote }] : []}>{control =>
     <div className={`grid gap-1.5 ${user ? "justify-items-end" : "justify-items-start"}`}>
-      {message.starts_session && <div className="subtle mb-1 w-full border-b pb-2 text-center text-xs">Inicio de sesión</div>}
-      <div className="flex items-center gap-2 text-xs"><span className="font-medium">{label}</span><span className="mono-data subtle">{date(message.created_at, snapshot.timezone)}</span>
+      <div className="flex items-center gap-2 text-xs"><span className="font-medium">{label}</span><span className="mono-data subtle">{date(message.created_at, zone)}</span>
         {control}</div>
       <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "bg-[#eff5ff]" : "bg-[#fafafa]"}`}>
         {message.quote && <blockquote className="line-clamp-3">{message.quote.text}</blockquote>}

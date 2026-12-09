@@ -1,3 +1,4 @@
+import type { AssistantChat } from "./bridge"
 import { useEffect, useState } from "react"
 import { Boxes, CheckCircle2, ClipboardCheck, ClipboardList, Eye, Globe2, Hammer, History, EyeOff, Network, Pencil, Play, Plug, PlugZap, Plus, RefreshCw, RotateCcw, Save, Square, Unplug, UserPlus, Users, Wrench } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -345,7 +346,7 @@ const efforts = [
   { value: "max", label: "Máximo" }, { value: "ultra", label: "Ultra" },
 ]
 
-export function Employees({ avatarRevision }: { avatarRevision: string | null }) {
+export function Employees({ assistants }: { assistants: AssistantChat[] }) {
   const { data, error, loading, reload } = useCatalogue<EmployeeCatalogue>("employees")
   const [draft, setDraft] = useState<Employee | null>(null)
   const [creating, setCreating] = useState(false)
@@ -355,17 +356,19 @@ export function Employees({ avatarRevision }: { avatarRevision: string | null })
   const [savedAvatar, setSavedAvatar] = useState<string | null>(null)
   const [avatarError, setAvatarError] = useState("")
   const [readingAvatar, setReadingAvatar] = useState(false)
-  const isAssistant = draft?.id === "gennie"
+  const isAssistant = draft?.role === "bot" && !creating
+  const assistantId = isAssistant ? draft.id : null
+  const avatarRevision = assistants.find(item => item.id === assistantId)?.avatar_revision
   useEffect(() => {
     setSavedAvatar(null)
-    if (!isAssistant || !avatarRevision) return
+    if (!assistantId || !avatarRevision) return
     let current = true
-    request<string>({ action: "assistant_avatar", revision: avatarRevision }).then(
+    request<string>({ action: "assistant_avatar", assistant: assistantId, revision: avatarRevision }).then(
       image => { if (current) setSavedAvatar(`data:image/png;base64,${image}`) },
       error => { if (current) setAvatarError(error.message) },
     )
     return () => { current = false }
-  }, [isAssistant, avatarRevision])
+  }, [assistantId, avatarRevision])
 
   function edit(profile?: Employee) {
     setCreating(!profile)

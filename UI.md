@@ -5,7 +5,7 @@ Ejecuta `cargo run --locked` y abre el enlace que imprime la terminal. El servid
 ## Espacio de trabajo
 
 - **Resumen** muestra los encargos activos, las ejecuciones previstas, las conversaciones recientes y el estado de los servicios.
-- **Chats** muestra el historial y sus citas. **Intro** envía y **Mayús+Intro** añade una línea. **Detener** cancela la respuesta. Desde la misma sección puedes renombrar un chat, eliminarlo o borrar todo el historial local. El dashboard funciona sin acceso al micrófono del equipo.
+- **Chats** muestra una fila por empleado con rol de asistente. El lector reúne sus sesiones del dashboard y Telegram, abre en los mensajes recientes y carga los anteriores al subir. **Nuevo chat** abre un contexto del proveedor para el asistente seleccionado y marca **Nueva sesión** en su historial. **Intro** envía y **Mayús+Intro** añade una línea. **Detener** cancela la respuesta. Renombrar o eliminar una sesión se hace desde su separador. El dashboard funciona sin acceso al micrófono del equipo.
 - **Encargos** permite crear, editar y eliminar planes, consultar políticas y propuestas y preparar un plugin si el encargo tiene una aplicación web. La lista y la ficha identifican la fuente principal con su icono cuando está disponible.
 - **Plugins** permite administrar recetas publicadas, fuentes MCP y trabajos de construcción. Los plugins web muestran el logo del sitio en el catálogo y en su ficha. **Empleados** permite crear perfiles, editar modelos, esfuerzo, instrucciones y permisos, y retirar perfiles adicionales. El perfil de Gennie reúne también el nombre y la imagen del asistente principal.
 - **Ajustes** está al pie de la barra lateral y se divide en Narración, Integraciones, Telegram y Modelos y apariencia. Los cambios generales de integración se aplican al reiniciar.
@@ -16,9 +16,9 @@ Los avisos generales aparecen en una tarjeta arriba a la derecha. Se cierran a l
 
 En las listas, un clic en la fila abre su ficha cuando está disponible. El botón de **tres puntos** y el **clic derecho** sobre la fila abren el mismo menú de acciones. Acciones únicas como **Citar mensaje** conservan su botón directo y también están disponibles con clic derecho.
 
-Las fichas agrupan las acciones relacionadas en menús con nombre. Guardar, crear y las demás acciones principales siguen visibles. El borrado de todo el historial se encuentra en el menú de **Historial**.
+Las fichas agrupan las acciones relacionadas en menús con nombre. Guardar, crear y las demás acciones principales siguen visibles. El borrado de todo el historial se encuentra en el menú **Acciones del historial** de **Asistentes**.
 
-**⌘K** en macOS o **Ctrl+K** abre la búsqueda de secciones, encargos y chats.
+**⌘K** en macOS o **Ctrl+K** abre la búsqueda de secciones, asistentes y encargos.
 
 ## Integración
 

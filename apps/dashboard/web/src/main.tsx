@@ -47,6 +47,8 @@ function App() {
   const [pendingAction, setPendingAction] = useState<DashboardAction["action"] | null>(null)
   const busy = pendingAction !== null
   const openingBrowser = pendingAction === "open_browser"
+  const [assistantId, setAssistantId] = useState("gennie")
+  const assistant = snapshot?.assistant_chats.find(item => item.id === assistantId) ?? snapshot?.assistant_chats[0]
   const [palette, setPalette] = useState(false)
   const [rename, setRename] = useState<{ id: string; title: string } | null>(null)
   const [assignmentEdit, setAssignmentEdit] = useState<Assignment | "new" | null>(null)
@@ -137,12 +139,12 @@ function App() {
   }, [receiveSnapshot])
   const openChat = (id: string) => {
     navigate("chats")
-    void action({ action: "select_chat", id })
+    setAssistantId(id)
   }
   const newChat = useCallback(async () => {
     navigate("chats")
-    await action({ action: "new_chat" })
-  }, [action, navigate])
+    if (assistant?.enabled) await action({ action: "new_chat", assistant: assistant.id })
+  }, [action, assistant?.id, assistant?.enabled, navigate])
 
   useEffect(() => {
     const shortcuts = (event: KeyboardEvent) => {
@@ -253,7 +255,7 @@ function App() {
               </Tooltip.Portal>
             </Tooltip.Root>
           </Tooltip.Provider>}
-          <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || busy || !!snapshot.turn} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
+          <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || !assistant?.enabled || busy || snapshot.busy} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
         </div>
       </header>
       <main ref={main} className="min-h-0 flex-1 overflow-auto" id="main">
@@ -264,11 +266,11 @@ function App() {
           </div>
           {!snapshot && <div role="status" aria-label="Cargando Gennie" className="grid gap-5"><Skeleton className="h-24" /><Skeleton className="h-54" /><Skeleton className="h-40" /></div>}
           {snapshot && <>
-            {page === "overview" && <Overview assignmentActions={assignmentActions} conversationActions={conversationActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
+            {page === "overview" && <Overview assignmentActions={assignmentActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
               onAssignments={() => navigate("assignments")} onChats={() => navigate("chats")} onSettings={() => navigate("settings")}
-              onNew={() => void newChat()} onConnect={connect} />}
+              onConnect={connect} />}
             <section hidden={page !== "chats"} aria-label="Conversaciones">
-              <Chat conversationActions={conversationActions} snapshot={snapshot} visible={page === "chats"} busy={busy} onAction={action} onSelect={openChat} onNew={() => void newChat()} />
+              <Chat conversationActions={conversationActions} snapshot={snapshot} assistant={assistant} visible={page === "chats"} busy={busy} onAction={action} onSelect={openChat} onNew={() => void newChat()} />
             </section>
             {page === "assignments" && <Card className="surface">
               <div className="flex flex-wrap items-center gap-3 border-b px-3 py-2.5">
@@ -290,10 +292,10 @@ function App() {
               <div className="subtle border-t px-4 py-2 text-xs">{filtered.length} de {snapshot.assignments.length} encargos</div>
             </Card>}
             {page === "plugins" && (snapshot.plugins_available
-              ? <Plugins browserEnabled={snapshot.browser_available} busy={busy} onBrowser={browser} activeChat={snapshot.active_id} />
+              ? <Plugins browserEnabled={snapshot.browser_available} busy={busy} onBrowser={browser} activeChat={assistant?.active_id ?? null} />
               : <Card className="surface"><Empty icon={Boxes} title="Plugins desactivados"
                 action={<Button size="sm" variant="outline" onClick={() => navigate("settings")}><Settings2 /> Abrir Ajustes</Button>} /></Card>)}
-            {page === "employees" && <Employees avatarRevision={snapshot.avatar_revision} />}
+            {page === "employees" && <Employees assistants={snapshot.assistant_chats} />}
             {page === "settings" && <Settings snapshot={snapshot} busy={busy} onAction={action} />}
             <AssignmentDetails item={selectedAssignment} zone={snapshot.timezone} onClose={() => setDetail(null)}>
               {selectedAssignment && <>
@@ -335,7 +337,7 @@ function App() {
         aria-label="Cerrar aviso" onClick={() => setNotification(null)}><X /></Button>
     </Alert>}
     <CommandDialog open={palette} onOpenChange={open => { setPalette(open); if (!open) requestAnimationFrame(() => search.current?.focus()) }}
-      title="Buscar en Gennie" description="Abre una sección, conversación o encargo." showCloseButton={false}>
+      title="Buscar en Gennie" description="Abre una sección, un asistente o un encargo." showCloseButton={false}>
       <CommandInput placeholder="Buscar en Gennie…" aria-label="Buscar en Gennie" />
       <CommandList>
         <CommandEmpty>Sin resultados</CommandEmpty>
@@ -344,11 +346,11 @@ function App() {
             const Icon = pages[id].icon
             return <CommandItem key={id} value={pages[id].label} onSelect={() => navigate(id)}><Icon /> {pages[id].label}<ArrowUpRight className="subtle ml-auto" /></CommandItem>
           })}
-          {snapshot && <CommandItem disabled={!chatEnabled || busy || !!snapshot.turn} onSelect={() => void newChat()}><Plus /> Nuevo chat</CommandItem>}
+          {snapshot && <CommandItem disabled={!chatEnabled || !assistant?.enabled || busy || snapshot.busy} onSelect={() => void newChat()}><Plus /> Nuevo chat</CommandItem>}
         </CommandGroup>
-        {!!snapshot?.conversations.length && <CommandGroup heading="Conversaciones">
-          {snapshot.conversations.map(chat => <CommandItem key={chat.id} value={`${chat.title || "Conversación"} ${chat.id}`} disabled={busy} onSelect={() => openChat(chat.id)}>
-            <MessageSquareText /><span className="truncate">{chat.title || "Conversación"}</span></CommandItem>)}
+        {!!snapshot?.assistant_chats.length && <CommandGroup heading="Asistentes">
+          {snapshot.assistant_chats.map(item => <CommandItem key={item.id} value={`${item.name} ${item.id}`} onSelect={() => openChat(item.id)}>
+            <MessageSquareText /><span className="truncate">{item.name}</span></CommandItem>)}
         </CommandGroup>}
         {!!snapshot?.assignments.length && <CommandGroup heading="Encargos">
           {snapshot.assignments.map(item => <CommandItem key={item.id} value={`${item.title || "Encargo"} ${item.id}`} onSelect={() => { setPalette(false); showAssignment(item) }}>

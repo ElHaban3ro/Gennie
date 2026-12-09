@@ -78,9 +78,20 @@ db = sqlite3.connect(sys.argv[1])
 db.execute("UPDATE modules SET active=1 WHERE name IN ('transcription', 'live')")
 db.execute("UPDATE transcription_preferences SET enabled=1,microphone_name='Entrada ficticia desconectada'")
 db.execute("UPDATE system_modes SET live='local'")
-for title in ("Conversación de prueba A", "Conversación de prueba B"):
-    cur = db.execute("INSERT INTO presence_conversations(title) VALUES(?)", (title,))
-    db.execute("INSERT INTO presence_history(conversation_id,speaker,text) VALUES(?, 'user', 'Mensaje ficticio')", (cur.lastrowid,))
+db.execute("""INSERT INTO employees(id,name,role,provider,revision,enabled,model,effort,personality,instructions,read_files,write_files,run_commands,local_actions)
+              SELECT 'asistente_prueba','Asistente alterno',role,provider,1,1,model,effort,'','',0,0,0,0 FROM employees WHERE id='gennie'""")
+db.execute("INSERT INTO presence_history_scopes(id) VALUES('asistente_prueba')")
+for day, letter in enumerate("ABCD", 1):
+    date = f"2026-11-{day:02}T12:00:00.000Z"
+    cur = db.execute("INSERT INTO presence_conversations(title,created_at,updated_at) VALUES(?,?,?)", (f"Conversación de prueba {letter}", date, date))
+    for message in range(1, 9):
+        db.execute("INSERT INTO presence_history(conversation_id,speaker,text,created_at) VALUES(?, 'user', ?, ?)",
+                   (cur.lastrowid, f"Mensaje {letter}{message}", date))
+    if letter == "C":
+        db.execute("INSERT INTO presence_channel_conversations(channel_key,conversation_id) VALUES('telegram:ficticio',?)", (cur.lastrowid,))
+cur = db.execute("INSERT INTO presence_conversations(title) VALUES('Sesión del otro asistente')")
+db.execute("UPDATE presence_assistant_conversations SET assistant_id='asistente_prueba' WHERE conversation_id=?", (cur.lastrowid,))
+db.execute("INSERT INTO presence_history(conversation_id,speaker,text) VALUES(?,'user','Mensaje del alterno')", (cur.lastrowid,))
 db.commit()
 `);
   const url = await start();
@@ -96,7 +107,7 @@ db.commit()
   assert.equal((await command({ action: "snapshot" }, { ...headers, "Content-Type": "text/plain" })).status, 415);
   assert.equal((await command({ action: "snapshot" })).status, 200);
   assert.equal((await command({ action: "delete_all_chats", confirmed: false })).status, 422);
-  assert.equal((await command({ action: "snapshot" })).result.data.conversations.length, 2);
+  assert.equal((await command({ action: "snapshot" })).result.data.conversations.length, 5);
   const source = await command({ action: "plugin_change", change: {
     action: "mcp_save", expected_revision: 0,
     specification: { id: "fixture", name: "Fuente de prueba", connection: { type: "stdio", command: "/usr/bin/false", args: [], env_vars: [] }, timeout_seconds: 2 },
@@ -499,20 +510,69 @@ db.commit()
   await page.unroute(route, audioFixture);
 
   await nav.getByRole("button", { name: "Chats" }).click();
-  await page.getByText("Conversación de prueba A", { exact: true }).waitFor();
-  const chatA = page.getByText("Conversación de prueba A", { exact: true });
-  const selectedBeforeMenu = (await command({ action: "snapshot" })).result.data.selected_id;
-  await chatA.click({ button: "right" });
+  const chatPanel = page.getByRole("region", { name: "Conversaciones", exact: true });
+  const reader = chatPanel.getByLabel("Historial de mensajes", { exact: true });
+  const primary = chatPanel.getByRole("button", { name: /^Asistente ficticio/ });
+  const alternate = chatPanel.getByRole("button", { name: /^Asistente alterno/ });
+  await primary.waitFor();
+  await alternate.waitFor();
+  await reader.getByText("Mensaje D8", { exact: true }).waitFor();
+  assert.equal(await reader.getByText("Telegram", { exact: true }).count(), 1);
+  assert.equal(await reader.getByText("Mensaje A1", { exact: true }).count(), 0);
+  await reader.evaluate(area => { area.scrollTop = 0; });
+  await reader.getByText("Mensaje A1", { exact: true }).waitFor();
+  assert.ok(await reader.evaluate(area => area.scrollTop > 100), "Se conserva el punto de lectura al anteponer");
+  assert.equal(await reader.getByText("Mensaje B1", { exact: true }).count(), 1);
+  assert.equal(await reader.getByText("Mensaje del alterno", { exact: true }).count(), 0);
+  await alternate.click();
+  await reader.getByText("Mensaje del alterno", { exact: true }).waitFor();
+  assert.equal(await reader.getByText("Mensaje D8", { exact: true }).count(), 0);
+
+  const chatFixtureState = { ...(await command({ action: "snapshot" })).result.data, chat_available: true };
+  const alternateState = chatFixtureState.assistant_chats.find(item => item.id === "asistente_prueba");
+  const sent = [];
+  const simulatedId = "987654";
+  const chatFixture = async request => {
+    const body = request.request().postDataJSON();
+    if (body.action === "snapshot") return request.fulfill({ json: { data: chatFixtureState } });
+    if (body.action === "new_chat") {
+      assert.deepEqual(body, { action: "new_chat", assistant: alternateState.id });
+      Object.assign(alternateState, { active_id: simulatedId, active_session_empty: true, active_session_started_at: "2026-12-01T20:00:00.000Z" });
+      return request.fulfill({ json: { data: chatFixtureState } });
+    }
+    if (body.action === "send") {
+      sent.push(body);
+      Object.assign(chatFixtureState, { acknowledgement: chatFixtureState.acknowledgement + 1, acknowledged_text: body.text, reply_assistant_id: body.assistant });
+      return request.fulfill({ json: { data: chatFixtureState } });
+    }
+    return request.continue();
+  };
+  await page.route(route, chatFixture);
+  await newChat.click();
+  await reader.getByText("Nueva sesión", { exact: true }).nth(1).waitFor();
+  assert.equal(await alternate.count(), 1);
+  assert.equal(await reader.getByText("Mensaje del alterno", { exact: true }).count(), 1);
+  const composer = chatPanel.getByRole("textbox", { name: "Mensaje", exact: true });
+  await composer.fill("Mensaje de la sesión nueva");
+  await composer.press("Enter");
+  await page.waitForFunction(() => document.querySelector('textarea[aria-label="Mensaje"]')?.value === "");
+  assert.deepEqual(sent, [{ action: "send", assistant: alternateState.id, text: "Mensaje de la sesión nueva", quote: null, selected: simulatedId }]);
+  await page.unroute(route, chatFixture);
+
+  await primary.click();
+  await reader.getByText("Mensaje D8", { exact: true }).waitFor();
+  await reader.evaluate(area => { area.scrollTop = 0; });
+  await actionsButton("Conversación de prueba A").click();
   await menuItem("Renombrar").click();
   await dialog.getByRole("textbox", { name: "Nombre", exact: true }).fill("Conversación actualizada");
   await dialog.getByRole("button", { name: "Guardar", exact: true }).click();
   await page.getByText("Conversación actualizada", { exact: true }).waitFor();
-  assert.equal((await command({ action: "snapshot" })).result.data.selected_id, selectedBeforeMenu);
+  assert.equal(await primary.getAttribute("aria-pressed"), "true");
   await pick("Conversación actualizada", "Eliminar chat");
   await confirmDeletion();
   await actionsButton("Conversación de prueba B").waitFor();
   await page.getByRole("button", { name: "Acciones del historial", exact: true }).click();
-  await menuItem("Eliminar todos los chats").click();
+  await menuItem("Eliminar todo el historial").click();
   await confirmDeletion();
   await page.getByText("El historial está vacío.", { exact: true }).waitFor();
   await page.reload();

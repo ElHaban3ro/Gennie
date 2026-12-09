@@ -12,7 +12,8 @@ import {
   Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle,
 } from "@/components/ui/dialog"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
-import type { Assignment, Conversation, Snapshot } from "./bridge"
+import type { Assignment, AssistantChat, Snapshot } from "./bridge"
+import { AssistantAvatar } from "./assistant-avatar"
 
 import { AssignmentIcon, assignmentLogo, SourceLogo } from "./source-logo"
 
@@ -169,41 +170,34 @@ export function Services({ snapshot, onConnect, onSettings, showConversationMode
   </Card>
 }
 
-export function RecentChats({ conversations, zone, onOpen, onAll, onNew, actionsFor, busy }: {
-  conversations: Conversation[]; zone: string; onOpen: (id: string) => void; onAll: () => void; onNew: () => void; actionsFor: (chat: Conversation) => RowAction[]; busy: boolean
+function AssistantChats({ assistants, zone, onOpen, onAll }: {
+  assistants: AssistantChat[]; zone: string; onOpen: (id: string) => void; onAll: () => void
 }) {
+  const ordered = [...assistants].sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
   return <Card className="surface">
-    <div className="surface-header"><h2 className="section-title"><MessageSquareText size={15} className="subtle" /> Conversaciones recientes</h2>
-      <Button variant="ghost" size="sm" className="subtle" onClick={onAll}>Ver todas <ArrowRight /></Button>
+    <div className="surface-header"><h2 className="section-title"><MessageSquareText size={15} className="subtle" /> Conversaciones</h2>
+      <Button variant="ghost" size="sm" className="subtle" onClick={onAll}>Abrir chats <ArrowRight /></Button>
     </div>
-    {!conversations.length
-      ? <Empty icon={MessageSquareText} title="Aún no hay conversaciones" description="Abre un chat para empezar a trabajar con Gennie."
-          action={<Button variant="outline" size="sm" disabled={busy} onClick={onNew}>Abrir chat <ArrowRight /></Button>} />
-      : <div className="divide-y">{conversations.slice(0, 4).map(chat =>
-        <RowActions key={chat.id} label={chat.title || "Conversación"} actions={actionsFor(chat)} onOpen={busy ? undefined : () => onOpen(chat.id)}>{control =>
-          <div className="flex items-center gap-1 pr-2">
-            <Button variant="ghost" disabled={busy} onClick={() => onOpen(chat.id)} className="h-auto min-h-13 min-w-0 flex-1 justify-start gap-3 rounded-none px-4 py-2 text-left">
-              <MessageSquareText className="subtle" />
-              <span className="min-w-0 flex-1"><span className="block truncate">{chat.title || "Conversación"}</span>
-                {chat.last_message && <span className="subtle block truncate text-xs font-normal">
-                  <Markdown skipHtml unwrapDisallowed allowedElements={["p", "strong", "em", "code"]}
-                    components={{ p: ({ children }) => <span>{children}</span> }}>
-                    {chat.last_message.trim().split(/\r?\n/, 1)[0]}
-                  </Markdown>
-                </span>}</span>
-              <span className="mono-data subtle">{date(chat.updated_at, zone)}</span>
-            </Button>
-            {control}
-          </div>
-        }</RowActions>
-      )}</div>}
+    <div className="divide-y">{ordered.slice(0, 4).map(assistant =>
+      <Button key={assistant.id} variant="ghost" onClick={() => onOpen(assistant.id)}
+        className="h-auto min-h-13 w-full justify-start gap-3 rounded-none px-4 py-2 text-left">
+        <AssistantAvatar assistant={assistant} />
+        <span className="min-w-0 flex-1"><span className="block truncate">{assistant.name}</span>
+          {assistant.last_message && <span className="subtle block truncate text-xs font-normal">
+            <Markdown skipHtml unwrapDisallowed allowedElements={["p", "strong", "em", "code"]}
+              components={{ p: ({ children }) => <span>{children}</span> }}>
+              {assistant.last_message.trim().split(/\r?\n/, 1)[0]}
+            </Markdown>
+          </span>}</span>
+        {assistant.updated_at && <span className="mono-data subtle">{date(assistant.updated_at, zone)}</span>}
+      </Button>)}</div>
   </Card>
 }
 
-export function Overview({ snapshot, assignmentActions, conversationActions, onOpenAssignment, onOpenChat, onAssignments, onChats, onSettings, onNew, onConnect, busy }: {
-  snapshot: Snapshot; assignmentActions: (item: Assignment) => RowAction[]; conversationActions: (chat: Conversation) => RowAction[]
+export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpenChat, onAssignments, onChats, onSettings, onConnect, busy }: {
+  snapshot: Snapshot; assignmentActions: (item: Assignment) => RowAction[]
   onOpenAssignment: (item: Assignment) => void; onOpenChat: (id: string) => void
-  onAssignments: () => void; onChats: () => void; onSettings: () => void; onNew: () => void
+  onAssignments: () => void; onChats: () => void; onSettings: () => void
   onConnect: () => void; busy: boolean
 }) {
   const active = snapshot.assignments.filter(item => item.status === "active")
@@ -216,7 +210,7 @@ export function Overview({ snapshot, assignmentActions, conversationActions, onO
       {[
         { name: "Encargos activos", icon: ClipboardList, value: snapshot.assignments_enabled ? String(active.length) : "—", detail: snapshot.assignments_enabled ? `${snapshot.assignments.length} registrados` : "Módulo desactivado", action: onAssignments },
         { name: "Próxima ejecución", icon: CalendarClock, value: upcoming?.next ? date(upcoming.next, snapshot.timezone) : "Sin programar", detail: upcoming?.title || "Encargos", action: upcoming ? () => onOpenAssignment(upcoming) : onAssignments },
-        { name: "Conversaciones", icon: MessageSquareText, value: String(snapshot.conversations.length), detail: snapshot.active_id ? "Sesión activa" : "Sin sesión activa", action: onChats },
+        { name: "Asistentes", icon: MessageSquareText, value: String(snapshot.assistant_chats.length), detail: "Conversaciones", action: onChats },
       ].map(({ name, icon: Icon, value, detail, action }) => <Button key={name} variant="ghost" className="group h-auto min-w-0 flex-col items-start gap-2 rounded-none px-4 py-3.5 text-left hover:bg-[#fafafa]" onClick={action}>
         <span className="subtle flex w-full items-center gap-2 text-xs font-medium"><Icon size={14} /><span className="truncate">{name}</span><ArrowUpRight size={13} className="ml-auto shrink-0 opacity-50 group-hover:opacity-100" /></span>
         <span className="max-w-full truncate text-xl leading-6 font-semibold tracking-tight tabular-nums">{value}</span>
@@ -234,7 +228,7 @@ export function Overview({ snapshot, assignmentActions, conversationActions, onO
               description={snapshot.assignments_enabled ? "Puedes convertir una petición del chat en un encargo para seguirlo aquí." : "Consulta el estado del módulo en Ajustes."}
               action={<Button variant="outline" size="sm" onClick={snapshot.assignments_enabled ? onChats : onSettings}>{snapshot.assignments_enabled ? "Ir a Chats" : "Ir a Ajustes"} <ArrowRight /></Button>} />} />
         </Card>
-        <RecentChats actionsFor={conversationActions} conversations={snapshot.conversations} zone={snapshot.timezone} onOpen={onOpenChat} onAll={onChats} onNew={onNew} busy={busy} />
+        <AssistantChats assistants={snapshot.assistant_chats} zone={snapshot.timezone} onOpen={onOpenChat} onAll={onChats} />
       </div>
       <div className="grid min-w-0 gap-5">
         <Services snapshot={snapshot} onConnect={onConnect} onSettings={onSettings} busy={busy} />

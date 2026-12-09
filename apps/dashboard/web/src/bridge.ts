@@ -21,6 +21,18 @@ export type TelegramAccount = {
   access: "approved" | "blocked" | "pending"
   profile: string | null
 }
+export type AssistantChat = {
+  id: string
+  name: string
+  avatar_revision: string | null
+  enabled: boolean
+  active_id: string | null
+  active_session_started_at: string | null
+  active_session_empty: boolean
+  active_chat_deleted: boolean
+  last_message: string | null
+  updated_at: string | null
+}
 export type Snapshot = {
   active_id: string | null
   active_chat_deleted: boolean
@@ -35,6 +47,8 @@ export type Snapshot = {
   voice_save: SettingsReceipt
   assignments: Assignment[]
   conversations: Conversation[]
+  assistant_chats: AssistantChat[]
+  reply_assistant_id: string | null
   connection: string
   busy: boolean
   reply: string
@@ -62,11 +76,14 @@ export type Message = {
   text: string
   created_at: string
   starts_session: boolean
+  external_channel: boolean
+  conversation_id: string
+  session_started_at: string
   interruption: "cancelled" | "failed" | null
   quote: { speaker: string; text: string } | null
   tools: { id: string; name: string; outcome: string }[]
 }
-export type History = { messages: Message[]; before: Cursor | null; selected: string | null }
+export type History = { messages: Message[]; before: Cursor | null; assistant: string }
 export type LogoSource = { kind: "web"; url: string } | { kind: "desktop"; name: string }
 export type Plugin = { revision: number; manifest: { id: string; origin?: string; name?: string; title?: string; display_name?: string; description?: string; functions?: { name: string }[] } }
 export type McpSource = { id: string; revision: number; label?: string; name?: string; enabled?: boolean; allowed_tools?: string[]; specification?: Record<string, unknown> }
@@ -99,7 +116,8 @@ export type GeneralSettings = {
 export type SettingsReceipt = { revision: number; pending: boolean; error: string | null }
 
 export type DashboardAction =
-  | { action: "new_chat" | "connect" | "open_browser" }
+  | { action: "connect" | "open_browser" }
+  | { action: "new_chat"; assistant: string }
   | { action: "select_chat" | "delete_chat"; id: string }
   | { action: "rename_chat"; id: string; title: string }
   | { action: "delete_all_chats"; confirmed: boolean }
@@ -109,16 +127,16 @@ export type DashboardAction =
   | { action: "save_general"; settings: GeneralSettings }
   | { action: "save_voice" | "preview_voice"; settings: VoiceSettings }
   | { action: "set_model"; model: "voice"; loaded: boolean }
-  | { action: "send"; text: string; quote: string | null; selected: string | null }
+  | { action: "send"; assistant: string; text: string; quote: string | null; selected: string | null }
   | { action: "set_telegram_access"; user: string; bot: string; access: "approved" | "blocked" }
   | { action: "set_telegram_profile"; user: string; bot: string; profile: string | null }
 
 type Request = DashboardAction
   | { action: "source_logo"; source: LogoSource }
   | { action: "snapshot" | "plugins" | "employees" }
-  | { action: "assistant_avatar"; revision: string }
+  | { action: "assistant_avatar"; assistant?: string; revision: string }
   | { action: "stop"; turn: string }
-  | { action: "history"; before: Cursor | null }
+  | { action: "history"; assistant: string; before: Cursor | null }
   | { action: "employee_change" | "plugin_change" | "assignment_policy_change" | "assignment_proposal_change"; change: Record<string, unknown> }
   | { action: "assignment_policies"; id: string }
   | { action: "assignment_proposals"; id: string; archived: boolean }
@@ -137,7 +155,7 @@ function accessToken(): string | null {
 
 const access = accessToken()
 
-export async function request<T>(command: Request): Promise<T> {
+export async function request<T>(command: Request, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   if (access) headers["X-Gennie-Access"] = access
   let response: Response
@@ -146,7 +164,7 @@ export async function request<T>(command: Request): Promise<T> {
       method: "POST",
       headers,
       body: JSON.stringify(command),
-      signal: AbortSignal.timeout(47_000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(47_000)]) : AbortSignal.timeout(47_000),
     })
   } catch (error) {
     if (error instanceof DOMException && error.name === "TimeoutError") {

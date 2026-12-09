@@ -12,12 +12,15 @@ pub(super) enum Command {
         source: super::logos::Source,
     },
     History {
+        assistant: Option<String>,
         before: Option<Cursor>,
     },
     SelectChat {
         id: String,
     },
-    NewChat,
+    NewChat {
+        assistant: Option<String>,
+    },
     RenameChat {
         id: String,
         title: String,
@@ -83,6 +86,7 @@ pub(super) enum Command {
         archived: bool,
     },
     Send {
+        assistant: Option<String>,
         text: String,
         quote: Option<String>,
         selected: Option<String>,
@@ -95,6 +99,7 @@ pub(super) enum Command {
     Employees,
     OpenBrowser,
     AssistantAvatar {
+        assistant: Option<String>,
         revision: String,
     },
     SetTelegramAccess {
@@ -299,9 +304,10 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
             Err("El recurso visual pertenece al servidor del dashboard".into())
         }
         Command::Snapshot => api::snapshot().map(|snapshot| dashboard_state(&snapshot)),
-        Command::History { before } => {
+        Command::History { assistant, before } => {
             let selected = api::snapshot()?.selected_id.clone();
-            let page = api::load_chat_page(before.map(ChatCursor::from))?;
+            let page =
+                api::load_assistant_chat_page(assistant.clone(), before.map(ChatCursor::from))?;
             let messages = page.messages.into_iter().map(|entry| json!({
                 "id": entry.id,
                 "speaker": entry.message.speaker,
@@ -309,6 +315,9 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
                 "created_at": entry.message.created_at,
                 "interruption": interruption(entry.message.interruption),
                 "starts_session": entry.starts_session,
+                "external_channel": entry.external_channel,
+                "conversation_id": entry.conversation_id,
+                "session_started_at": entry.session_started_at,
                 "quote": entry.quote.map(|quote| json!({"speaker": quote.speaker, "text": quote.text})),
                 "tools": entry.tools.into_iter().map(|tool| {
                     json!({"id": tool.call_id, "name": tool.display_name.unwrap_or(tool.tool),
@@ -316,13 +325,16 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
                 }).collect::<Vec<_>>(),
             })).collect::<Vec<_>>();
             Ok(
-                json!({"messages": messages, "before": page.before.map(Cursor::from), "selected": selected}),
+                json!({"messages": messages, "before": page.before.map(Cursor::from), "selected": selected, "assistant": assistant}),
             )
         }
         Command::SelectChat { id } => {
             api::select_conversation(Some(id)).map(|s| dashboard_state(&s))
         }
-        Command::NewChat => snapshot_result(api::new_chat()),
+        Command::NewChat {
+            assistant: Some(id),
+        } => snapshot_result(api::new_assistant_chat(id)),
+        Command::NewChat { assistant: None } => snapshot_result(api::new_chat()),
         Command::RenameChat { id, title } => snapshot_result(api::rename_conversation(id, title)),
         Command::DeleteChat { id } => snapshot_result(api::delete_conversation(id)),
         Command::DeleteAllChats { confirmed: true } => {
@@ -427,6 +439,13 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
             json!({"action":"list", "assignment_id": id.parse::<i64>().map_err(|_| "Encargo inválido")?, "archived": archived, "before": null}),
         ),
         Command::Send {
+            assistant: Some(id),
+            text,
+            quote,
+            selected,
+        } => snapshot_result(api::send_to_assistant(id, selected, text, quote)),
+        Command::Send {
+            assistant: None,
             text,
             quote,
             selected,
@@ -451,9 +470,11 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
         Command::Stop { turn } => api::stop_response(turn).map(|()| Value::Null),
         Command::Connect => api::connect().map(|s| dashboard_state(&s)),
         Command::OpenBrowser => api::open_browser().map(|s| dashboard_state(&s)),
-        Command::AssistantAvatar { revision } => {
-            api::load_assistant_avatar(revision).map(|bytes| json!(STANDARD.encode(bytes)))
-        }
+        Command::AssistantAvatar {
+            assistant,
+            revision,
+        } => api::load_employee_avatar(assistant, revision)
+            .map(|bytes| json!(STANDARD.encode(bytes))),
         Command::SetTelegramAccess { bot, user, access } => {
             let access = match access {
                 Access::Approved => TelegramAccess::Approved,
@@ -561,6 +582,7 @@ fn dashboard_state(snapshot: &Snapshot) -> Value {
         "voice_settings": snapshot.voice,
         "voice_save": snapshot.voice_save,
         "assignments": assignments, "conversations": conversations,
+        "assistant_chats": snapshot.assistant_chats, "reply_assistant_id": snapshot.reply_assistant_id,
         "connection": snapshot.connection, "busy": snapshot.busy, "reply": snapshot.reply,
         "turn": snapshot.turn.as_ref().map(|turn| json!({"id": turn.id, "stopping": turn.stopping})),
         "error": snapshot.error, "confirmation": snapshot.confirmation,
