@@ -175,6 +175,8 @@ D-037: assignments 0010 posee recibo de solicitud del chat por review_id y UNIQU
 
 ## Diario de recetas web — D-044
 
+Browser 0008 confirma `failure_detail` junto con el estado del intento. Admite campos de posición y tiempos acotados, etapas, señales y estados de captura enumerados. Excluye selectores, argumentos, mensajes de error libres, contenido de páginas e imágenes. Los registros previos mantienen el campo nulo.
+
 Browser 0004 amplía el diagnóstico con columnas de valores cerrados para discrepancia de tipo y fase de ejecución, sin cambiar columnas o recibos anteriores. Los lectores combinan el valor nuevo con el histórico. Una operación confirmada como no iniciada cierra su intento sin marcar que tuvo éxito ni permitir que se pierda un fallo de persistencia.
 
 Browser 0005 conserva el cierre humano de incertidumbre sin inventar resolución mediante `closed_unconfirmed_at`. El intento termina conservando razón y diagnóstico; la función queda en cuarentena para ejecuciones arbitrarias y solo permite transportes de lectura controlada. No se autoriza otro envío ni se reconcilian ejecuciones de Encargos.

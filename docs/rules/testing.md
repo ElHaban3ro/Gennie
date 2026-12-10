@@ -775,6 +775,14 @@ Los fixtures Chromium de worker cubren selector_evidence sin valores ni atributo
 
 Ejecutar node --test apps/browser/tests/*.test.mjs para incluir también los fixtures de worker. worker.test.mjs omite Chromium cuando no está instalado el runtime local; una omisión no acredita esa ruta. Su servidor fixture usa únicamente localhost en un puerto efímero y se cierra al terminar.
 
+Para evidencia de fallos, ejecutar los fixtures de Chromium con la traza continua apagada y la entrega de imagen MCP desactivada. Comprobar que la reserva corresponde al archivo local, que se conservan la URL útil, el JPEG, el plazo y el estado de la página, y que se eliminan los parámetros ficticios de autenticación. La prueba Rust de diagnóstico comprueba que la URL solo sale por la consulta local autenticada y que se pueden leer imágenes de los dos directorios.
+
+La regresión de red reproduce en Chromium el síntoma del intento 1064 con tráfico ficticio de Gmail, una consulta POST de un portal y una lectura desde CDN. Cada variante cambia la URL tras el clic, conserva el fallo si el recurso está bloqueado y recupera el contenido al permitir la solicitud pertinente. Las escrituras ficticias siguen bloqueadas. Verificar además la evidencia conservada por el worker, la atribución al elemento de `read_flow` y el contador persistido en SQLite sin rutas privadas.
+
+Para fallos visibles del constructor, verificar que queda abierta la última pestaña fallida aunque el adjunto esté apagado, que otra receta no puede leerla con `observe`, que las pruebas exitosas cierran sus pestañas y que una nueva pestaña fallida sustituye a la anterior. En headless se guarda el diagnóstico sin retener la pestaña.
+
+Para el ciclo de la pestaña del constructor, comprobar apertura, cierre solicitado, cierre sin solicitud y cierre de la sesión del navegador en un perfil temporal. Correlacionar pestaña, sesión y candidato, conservar la última URL sin parámetros de autenticación y verificar la escritura aunque la captura continua esté apagada.
+
 La carga opcional debe esperar la vista, no pulsar un control ausente, ejecutar una sola carga cuando aparezca y conservar el vacío acreditado. Comprobar la misma representación de wait_visible/if_visible, extracción final, atributos accesibles y scroll dirigido en el esquema MCP Rust.
 
 El fixture de evidencia DOM debe incluir un contenedor antecesor, nombres calculados y valores privados ficticios que no se copian. El fixture de clic cubre un control visible obstruido y exige actionability=pointer_intercepted, índice de paso e incertidumbre conservada sin texto privado del sitio.
@@ -825,3 +833,5 @@ Captura del escritorio: `cargo test -p gennie-tools --locked` comprueba monitor,
 ## Recorridos web autenticados
 
 La aceptación de un recorrido dinámico cruza guardar, verificar y ejecutar la misma revisión, desde un perfil persistente cerrado. Comprobar el estado de carga y la identidad de cada vista, incluida una vista vacía, las pestañas secundarias y el cierre selectivo. El fixture de Chromium usa un sitio local y datos ficticios, permite su POST de arranque y comprueba que el POST de interacción con escritura no llegó al servidor. El diario debe distinguir la configuración de red estricta de las cargas o consultas ampliadas. Probar por separado la recuperación del mismo trabajo y la valoración contextual del bot sin invocar la guía remota.
+
+En la misma prueba, recorrer dos detalles con `reuse:true`, comprobar el contenido de cada vista y volver al listado sin perder su estado. Verificar que cada ejecución abre solo el listado y una pestaña de detalle y los cierra al terminar.
