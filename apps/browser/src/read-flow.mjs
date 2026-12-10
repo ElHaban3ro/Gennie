@@ -69,8 +69,9 @@ function flowValue(reference, scope) {
 }
 export async function executeReadFlow(fn, args, invoke, signal) {
   const checked=structuredClone(fn), scope={input:structuredClone(args),steps:Object.create(null)};
-  let count=0, active=null, stage='reference', truncated=false;
-  const failure=(status='execution_failed',extra={})=>({status,diagnostic:{code:'program_error',phase:'read',stage,step_name:active,...extra},message:'No se completó la composición de lecturas.'});
+  let count=0, active=null, flowStep, itemIndex, stage='reference', truncated=false;
+  const failure=(status='execution_failed',extra={})=>({status,diagnostic:{code:'program_error',phase:'read',stage,
+    step_name:active,flow_step:flowStep,item_index:itemIndex,...extra},message:'No se completó la composición de lecturas.'});
   const call=async (step,item)=>{
     if (signal?.aborted) throw Object.assign(new Error('cancelled'),{code:'cancelled'});
     if (++count>200) throw Object.assign(new Error('read_limit'),{code:'read_limit'});
@@ -83,8 +84,10 @@ export async function executeReadFlow(fn, args, invoke, signal) {
     return result.data;
   };
   try {
-    for (const step of checked.calls) {
+    for (const [index,step] of checked.calls.entries()) {
       active=step.name;
+      flowStep=index+1;
+      itemIndex=undefined;
       if (signal?.aborted) return {status:'cancelled'};
       if (step.foreach===undefined) scope.steps[step.name]={data:await call(step)};
       else {
@@ -92,7 +95,8 @@ export async function executeReadFlow(fn, args, invoke, signal) {
         const items=flowValue({from:step.foreach.from},scope);
         if (!Array.isArray(items)) throw new Error('collection_required');
         const selected=items.slice(0,step.foreach.max_items), data=[];
-        for (const item of selected) {
+        for (const [index,item] of selected.entries()) {
+          itemIndex=index+1;
           data.push({item,data:await call(step,item)});
           if (Buffer.byteLength(JSON.stringify(data))>1024*1024) throw new Error('working_limit');
         }
@@ -102,13 +106,20 @@ export async function executeReadFlow(fn, args, invoke, signal) {
     }
     if (signal?.aborted) return {status:'cancelled'};
     stage='output';
+    flowStep=itemIndex=undefined;
     const data=Object.fromEntries(Object.entries(checked.output).map(([key,value])=>[key,flowValue(value,scope)]).filter(([,value])=>value!==undefined));
     if (Buffer.byteLength(JSON.stringify(data))>100000) return failure('response_too_large');
     return {status:'ok',data,truncated};
   } catch (error) {
     if (error.code==='cancelled' || signal?.aborted) return {status:'cancelled'};
     if (error.child) {
-      const result=failure(error.child.status,{cause:error.child.diagnostic?.code || 'program_error'});
+      const child=error.child.diagnostic ?? {};
+      const result=failure(error.child.status,{
+        code:child.code || 'program_error',cause:child.cause || error.child.status,
+        step_index:child.step_index,step_action:child.step_action,step_stage:child.step_stage ?? child.stage,
+        timeout_ms:child.timeout_ms,actionability:child.actionability,
+        blocked_since_action:child.blocked_since_action,blocked_near_failure:child.blocked_near_failure,
+      });
       if (error.child.login_url) result.login_url=error.child.login_url;
       return result;
     }

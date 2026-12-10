@@ -78,8 +78,8 @@ export function validateWorkflow(manifest, fn) {
     press: ['selector', 'key'],
     check: ['selector', 'checked'],
     navigate: ['path', 'ready'],
-    open_tab: ['tab', 'path', 'ready'],
-    follow: ['tab', 'selector', 'ready'],
+    open_tab: ['tab', 'path', 'ready', 'reuse'],
+    follow: ['tab', 'selector', 'ready', 'reuse'],
     use_tab: ['tab'],
     when: ['condition', 'steps', 'otherwise'],
     for_each: ['selector', 'limit', 'steps'],
@@ -106,6 +106,7 @@ export function validateWorkflow(manifest, fn) {
       if (step.ready !== undefined) condition(step.ready, parameters, item);
       if (['navigate', 'open_tab'].includes(step.action) && !workflowPath(step.path)) invalid();
       if (['open_tab', 'follow', 'use_tab'].includes(step.action) && !id(step.tab)) invalid();
+      if (step.reuse !== undefined && typeof step.reuse !== 'boolean') invalid();
       if (step.action === 'scroll' && (!range(step.amount, -5000, 5000) || step.amount === 0)) invalid();
       if (step.action === 'click' && step.dialog !== undefined && !['accept', 'dismiss'].includes(step.dialog)) invalid();
       if (step.action === 'select') operand(step.label, parameters, item);
@@ -160,14 +161,34 @@ function iCloudSessionStartup(url) {
 export async function executeWorkflow(context, target, manifest, fn, args, signal, interaction) {
   const flow = fn.workflow, readOnly = fn.read_only === true;
   const remindersObservation = iCloudRemindersObservation(manifest, fn);
+  // Las recetas de Gmail existentes declaraban la vista del buzón y omitían la
+  // lectura de detalle que Gmail hace al abrir un resultado de búsqueda.
+  const gmailOrigin = 'https://mail.google.com';
+  const gmailDetailExpected = readOnly && manifest.origin === gmailOrigin && fn.path === '/mail/u/0/'
+    && flow.requests?.some(rule => rule.origin === gmailOrigin
+      && rule.path === '/sync/u/0/i/bv' && rule.phase === 'interaction');
   const tabs = new Map(), startupTabs = new Set(), blocked = [], pendingDialogs = new Set();
+  const recentBlocked = new Map();
   const data = Object.create(null);
   const timeout = flow.timeout_ms ?? 15000;
   let page, phase = 'prepare', number = 0, inputStarted = false, dialogPolicy, truncated = false;
-  let stepAction, stepStage, stepPosition = [];
+  let stepAction, stepStage, timeoutMs, stepPosition = [];
   let closing = false, interactionPostStarted = false;
   const roots = [manifest.origin, ...(flow.origins ?? [])];
   const fail = code => { throw Object.assign(new Error(code), { code }); };
+  const beginNetworkWindow = tab => recentBlocked.set(tab, {count:0, requests:[]});
+  const priority = request => ['xhr', 'fetch', 'document'].includes(request.resource_type) ? 1 : 0;
+  function rememberBlocked(tab, request) {
+    const entries = recentBlocked.get(tab);
+    if (!entries) return;
+    entries.count++;
+    const matching = entries.requests.findIndex(item => item.origin === request.origin && item.path === request.path
+      && item.method === request.method && item.phase === request.phase && item.resource_type === request.resource_type);
+    if (matching !== -1) entries.requests.splice(matching, 1);
+    entries.requests.unshift(request);
+    entries.requests.sort((a, b) => priority(b) - priority(a));
+    if (entries.requests.length > 12) entries.requests.pop();
+  }
   const ensureActive = () => { if (signal?.aborted) fail('cancelled'); };
   const close = async () => {
     closing = true;
@@ -202,6 +223,8 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
     }
   };
   const wait = async (predicate, item, duration = timeout) => {
+    stepStage = 'wait_condition';
+    timeoutMs = duration;
     if (flow.login && await locate(flow.login, item).first().isVisible()) fail('authentication_required');
     try { await locatorFor(predicate, item).waitFor({ state: predicate.state ?? 'visible', timeout: duration }); }
     catch (error) {
@@ -228,9 +251,10 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
       const declared = roots.includes(url.origin);
       const navigation = request.isNavigationRequest();
       const safeMethod = method === 'GET' || method === 'HEAD';
+      const gmailDetail = gmailDetailExpected && !startup && url.origin === gmailOrigin && url.pathname === '/sync/u/0/i/fd';
       const knownRead = method === 'POST' && !navigation && ['xhr', 'fetch'].includes(request.resourceType())
-        && flow.requests?.some(rule => rule.origin === url.origin && rule.path === url.pathname
-          && rule.phase === (startup ? 'startup' : 'interaction'));
+        && (gmailDetail || flow.requests?.some(rule => rule.origin === url.origin && rule.path === url.pathname
+          && rule.phase === (startup ? 'startup' : 'interaction')));
       // El arranque web permite la carga normal solo en orígenes declarados. El recorrido de consulta recupera el filtro cuando se confirma la vista.
       let subframe = false;
       if (navigation && url.origin !== manifest.origin) {
@@ -260,10 +284,12 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
           }
         } else await route.continue();
       } else {
+        const pathname = url.pathname.split('/').map(part => /^[a-zA-Z_-][a-zA-Z0-9_.-]{0,39}$/.test(part) ? part : (part ? ':segment' : '')).join('/');
+        const requestDetail = { origin: url.origin, path: pathname, method, resource_type: request.resourceType(), phase: startup ? 'startup' : 'interaction' };
+        rememberBlocked(tab, requestDetail);
         if (blocked.length < 20) {
-          const pathname = url.pathname.split('/').map(part => /^[a-zA-Z_-][a-zA-Z0-9_.-]{0,39}$/.test(part) ? part : (part ? ':segment' : '')).join('/');
           if (!blocked.some(entry => entry.origin === url.origin && entry.path === pathname && entry.method === method)) {
-            blocked.push({ origin: url.origin, path: pathname, method, resource_type: request.resourceType(), phase: startup ? 'startup' : 'interaction' });
+            blocked.push(requestDetail);
           }
         }
         await route.abort();
@@ -273,7 +299,10 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
   };
   const navigate = async (url, predicate, item) => {
     phase = 'startup';
+    stepStage = 'navigate';
+    timeoutMs = timeout;
     const tab = page;
+    beginNetworkWindow(tab);
     startupTabs.add(tab);
     try {
       const response = await tab.goto(url, { waitUntil: 'domcontentloaded', timeout });
@@ -285,9 +314,15 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
       startupTabs.delete(tab);
     }
   };
+  const navigationTab = step => {
+    const existing = step.reuse ? tabs.get(step.tab) : undefined;
+    return existing ?? register(step.tab);
+  };
   const read = async (step, item) => {
     phase = 'read';
     if (step.ready) await wait(step.ready, item);
+    stepStage = 'extract';
+    timeoutMs = undefined;
     const output = await locate(step.selector, item).evaluateAll((nodes, spec) => {
       let limited = nodes.length > 200;
       const extract = node => {
@@ -307,12 +342,14 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
   };
   const act = async (step, item) => {
     stepStage = 'resolve_target';
+    timeoutMs = timeout;
     const element = step.selector === undefined ? null : locate(step.selector, item);
     const options = { timeout };
     if (element) await element.first().waitFor({ state: 'visible', timeout });
     const count = element ? await element.count() : 1;
     if (count !== 1) fail('target_ambiguous');
     stepStage = 'interact';
+    beginNetworkWindow(page);
     inputStarted = true;
     interaction.started = true;
     switch (step.action) {
@@ -341,6 +378,7 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
       if (++number > 1200) fail('operation_limit');
       stepAction = step.action;
       stepStage = undefined;
+      timeoutMs = undefined;
       stepPosition = [...enclosing, index + 1];
       if (new URL(page.url()).origin !== manifest.origin) fail('redirect_blocked');
       phase = 'action';
@@ -349,10 +387,12 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
         case 'read': await read(step, item); break;
         case 'navigate': await navigate(new URL(step.path, manifest.origin).href, step.ready, item); break;
         case 'open_tab':
-          page = await register(step.tab);
+          page = await navigationTab(step);
           await navigate(new URL(step.path, manifest.origin).href, step.ready, item);
           break;
         case 'follow': {
+          stepStage = 'resolve_target';
+          timeoutMs = timeout;
           const link = locate(step.selector, item);
           await link.first().waitFor({ state: 'visible', timeout });
           if (await link.count() !== 1) fail('target_ambiguous');
@@ -360,7 +400,7 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
           if (!destination) fail('target_missing');
           const url = new URL(destination);
           if (url.origin !== manifest.origin || url.username || url.password) fail('redirect_blocked');
-          page = await register(step.tab);
+          page = await navigationTab(step);
           await navigate(url.href, step.ready, item);
           break;
         }
@@ -401,17 +441,20 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
     await navigate(target, flow.ready);
     if (flow.confirm && await check(flow.confirm)) return { status: 'already_satisfied', executed: false };
     await run(flow.steps);
-    if (flow.confirm) { phase = 'verify'; await wait(flow.confirm); }
+    if (flow.confirm) { phase = 'verify'; stepAction = undefined; await wait(flow.confirm); }
     ensureActive();
     return { status: 'ok', data: flow.confirm ? { ...data, confirmed: true } : data, truncated,
       ...(flow.tracking ? { tracking: flow.tracking } : {}) };
   } catch (error) {
     const cause = signal?.aborted ? 'cancelled' : error.name === 'TimeoutError' ? 'timeout' : error.code ?? 'execution_failed';
+    const recent = recentBlocked.get(page);
     failure = {
       status: readOnly || !inputStarted ? cause : 'result_uncertain',
-      diagnostic: { code: cause === 'timeout' ? 'timeout' : 'program_error', phase: phase === 'startup' ? 'prepare' : phase, step_index: number,
-        ...(stepAction ? { step_action: stepAction, step_position: stepPosition } : {}),
-        ...(stepStage ? { step_stage: stepStage } : {}), ...(blocked.length ? { blocked_requests: blocked } : {}) },
+      diagnostic: { code: cause === 'timeout' ? 'timeout' : 'program_error', phase: phase === 'startup' ? 'prepare' : phase,
+        cause, ...(stepAction ? { step_index: number, step_action: stepAction, step_position: stepPosition } : {}),
+        ...(cause === 'timeout' && timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+        ...(stepStage ? { step_stage: stepStage } : {}), ...(blocked.length ? {blocked_requests:blocked} : {}),
+        ...(recent?.count ? {blocked_since_action:recent.count, blocked_near_failure:recent.requests} : {}) },
       message: 'El recorrido no pudo comprobar el resultado del paso indicado.',
     };
   } finally {

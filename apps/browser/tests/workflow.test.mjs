@@ -20,7 +20,8 @@ test('workflow rechaza escrituras en consulta, destinos ajenos y variables sin c
   for (const step of [
     { action: 'press', selector: 'button', key: 'Enter' },
     { action: 'click', selector: 'button', dialog: 'accept' },
-    { action: 'open_tab', tab: 'detail', path: 'https://example.org/' },
+    { action: 'open_tab', tab: 'detail', path: 'https://example.org/', reuse: true },
+    { action: 'follow', tab: 'detail', selector: 'a', reuse: 'true' },
     { action: 'click', selector: { role: 'button', name: { item: true } } },
   ]) {
     assert.throws(() => validateWebPlugin(manifest('https://example.com', [fn([step])])), /invalid_workflow/);
@@ -160,6 +161,180 @@ test('un POST permitido después de la carga solo afecta la revisión si se inte
   assert.equal(guardedWorkflowSteps(recipe), true);
 });
 
+test('Gmail carga el encabezado con el endpoint de detalle de la misma cuenta', async () => {
+  const origin = 'https://mail.google.com';
+  const details = '/sync/u/0/i/fd';
+  for (const configured of [true, false]) {
+    const allowed = [], blocked = [];
+    let route, loaded = false;
+    const recipe = fn([
+      { action: 'click', selector: 'a' },
+      { action: 'wait', condition: { selector: 'h2' } },
+    ], { requests: configured ? [{ origin, path: '/sync/u/0/i/bv', phase: 'interaction' }] : [] });
+    recipe.path = '/mail/u/0/';
+    const post = path => route({
+      request: () => ({url:() => origin + path, method:() => 'POST', resourceType:() => 'xhr', isNavigationRequest:() => false}),
+      continue: async () => { allowed.push(path); if (path === details) loaded = true; },
+      abort: async () => { blocked.push(path); },
+    });
+    const page = {
+      on() {}, route: async (_, handle) => { route = handle; }, close: async () => {},
+      url: () => origin + recipe.path,
+      async goto() { await post(details); },
+      locator(selector) {
+        return {
+          first() { return this; }, count: async () => 1,
+          async click() { await post('/sync/u/1/i/fd'); await post('/sync/u/0/i/write'); await post(details); },
+          async waitFor() {
+            if (selector === 'h2' && !loaded) throw Object.assign(new Error('encabezado ausente'), {name:'TimeoutError'});
+          },
+        };
+      },
+    };
+    const result = await executeWorkflow({newPage:async () => page}, page.url(), manifest(origin,[recipe]), recipe, {}, undefined, {});
+    assert.equal(result.status, configured ? 'ok' : 'timeout');
+    assert.deepEqual(allowed, configured ? [details] : []);
+    assert.deepEqual(blocked, [details, '/sync/u/1/i/fd', '/sync/u/0/i/write', ...(configured ? [] : [details])]);
+  }
+});
+
+test('una espera conserva el bloqueo de datos del último clic aunque el arranque llene el diario', async () => {
+  const origin = 'https://portal.example';
+  const recipe = fn([
+    {action:'click',selector:'button'},
+    {action:'wait',condition:{selector:'h2'}},
+  ]);
+  let route;
+  const request = (url, type, method) => route({
+    request: () => ({url:() => url, resourceType:() => type, method:() => method, isNavigationRequest:() => false}),
+    continue: async () => { assert.fail('La solicitud de prueba debía quedar bloqueada'); },
+    abort: async () => {},
+  });
+  const page = {
+    on() {}, route: async (_, handle) => { route = handle; }, close: async () => {},
+    url: () => origin + recipe.path,
+    async goto() {
+      for (let i=0; i<24; i++) await request('https://assets.example/item'+i,'image','GET');
+    },
+    locator(selector) {
+      return {
+        first() { return this; }, count: async () => 1,
+        async click() {
+          await request(origin+'/details?secret=value','xhr','POST');
+          for (let i=0; i<15; i++) await request('https://assets.example/click'+i,'image','GET');
+        },
+        async waitFor() {
+          if (selector === 'h2') throw Object.assign(new Error('encabezado ausente'), {name:'TimeoutError'});
+        },
+      };
+    },
+  };
+  const result = await executeWorkflow({newPage:async () => page},page.url(),manifest(origin,[recipe]),recipe,{},undefined,{});
+  assert.equal(result.status,'timeout');
+  assert.equal(result.diagnostic.step_index,2);
+  assert.equal(result.diagnostic.blocked_requests.length,20);
+  assert.equal(result.diagnostic.blocked_since_action,16);
+  assert.equal(result.diagnostic.blocked_near_failure.length,12);
+  assert.deepEqual(result.diagnostic.blocked_near_failure[0],
+    {origin,path:'/details',method:'POST',resource_type:'xhr',phase:'interaction'});
+  assert.equal(result.guarded_steps_failure,true);
+});
+
+test('Chromium reproduce el panel en blanco y verifica correcciones de red acotadas', {
+  skip: !existsSync(join(runtime, 'package.json')),
+}, async t => {
+  const { chromium } = createRequire(join(runtime, 'package.json'))('patchright');
+  const browser = await chromium.launch({
+    headless: true, executablePath: join(runtime, 'Gennie Web.app/Contents/MacOS/Google Chrome for Testing'),
+  });
+  t.after(() => browser.close());
+  const scenarios = [
+    {
+      name:'Gmail 1064', origin:'https://mail.google.com', path:'/mail/u/0/',
+      endpoint:'/sync/u/0/i/fd', method:'POST',
+      permissions:{requests:[{origin:'https://mail.google.com',path:'/sync/u/0/i/bv',phase:'interaction'}]},
+    },
+    {
+      name:'consulta POST de un portal', origin:'https://portal.invalid', path:'/workspace',
+      endpoint:'/api/details', method:'POST',
+      permissions:{requests:[{origin:'https://portal.invalid',path:'/api/details',phase:'interaction'}]},
+    },
+    {
+      name:'datos en un CDN', origin:'https://dashboard.invalid', path:'/workspace',
+      endpoint:'https://static.invalid/panels/detail', method:'GET',
+      permissions:{origins:['https://static.invalid']},
+    },
+  ];
+  for (const scenario of scenarios) {
+    await t.test(scenario.name, async subtest => {
+      const context = await browser.newContext();
+      subtest.after(() => context.close());
+      const openings = [], served = [];
+      const endpoint = new URL(scenario.endpoint,scenario.origin);
+      const target = scenario.origin + scenario.path;
+      const workerContext = {async newPage() {
+        const page = await context.newPage();
+        const register = page.route.bind(page);
+        const navigation = [];
+        openings.push(navigation);
+        page.on('framenavigated',frame=>{if(frame===page.mainFrame()) navigation.push(frame.url());});
+        // Las solicitudes que el filtro deja pasar llegan a este sitio ficticio.
+        await register('**/*',route=>{
+          const request=route.request(), url=new URL(request.url());
+          served.push([request.method(),url.pathname]);
+          if (url.href===target) {
+            const html=`<nav data-ready><button>Abrir</button></nav><main></main>
+              <script>
+              document.querySelector('button').onclick=()=>{
+                history.pushState(null,'','#detail-fixture');
+                fetch('/write',{method:'POST'}).catch(()=>{});
+                fetch(${JSON.stringify(endpoint.href+'?private_value=fixture-private')},{method:${JSON.stringify(scenario.method)}})
+                  .then(response=>response.text()).then(title=>{
+                    const heading=document.createElement('h2'); heading.textContent=title;
+                    document.querySelector('main').append(heading);
+                  }).catch(()=>{});
+              };
+              </script>`;
+            return route.fulfill({contentType:'text/html',body:html});
+          }
+          if (url.origin===endpoint.origin && url.pathname===endpoint.pathname) {
+            return route.fulfill({headers:{'access-control-allow-origin':scenario.origin},body:'Detalle verificado'});
+          }
+          return route.fulfill({status:204});
+        });
+        page.route=(pattern, handler)=>register(pattern,route=>handler({
+          request:()=>route.request(), abort:()=>route.abort(), continue:()=>route.fallback(),
+        }));
+        return page;
+      }};
+      const recipe = permissions => ({
+        ...fn([
+          {action:'click',selector:'nav button'},
+          {action:'wait',condition:{selector:'main h2',text:'Detalle verificado'},timeout_ms:500},
+          {action:'read',name:'detail',selector:'main h2'},
+        ],permissions),path:scenario.path,
+      });
+      const run = candidate => executeWorkflow(workerContext,target,manifest(scenario.origin,[candidate]),
+        candidate,{},undefined,{});
+      const failed = await run(recipe({}));
+      assert.equal(failed.status,'timeout');
+      assert.equal(failed.diagnostic.step_index,2);
+      assert.equal(failed.guarded_steps_failure,true);
+      assert.ok(openings[0].includes(target+'#detail-fixture'));
+      assert.ok(failed.diagnostic.blocked_near_failure.some(item=>item.method===scenario.method && item.origin===endpoint.origin));
+      assert.ok(!JSON.stringify(failed.diagnostic).includes('fixture-private'));
+      assert.ok(!served.some(([method])=>method==='POST'));
+      assert.ok(!served.some(([,path])=>path===endpoint.pathname));
+      const corrected = await run(recipe(scenario.permissions));
+      assert.equal(corrected.status,'ok',JSON.stringify(corrected));
+      assert.deepEqual(corrected.data.detail,['Detalle verificado']);
+      assert.deepEqual(served.filter(([,path])=>path===endpoint.pathname),[[scenario.method,endpoint.pathname]]);
+      assert.ok(!served.some(([,path])=>path==='/write'));
+      assert.equal(context.pages().length,0);
+    });
+  }
+});
+
 test('workflow restaura una sesión de Chromium, carga por POST y conserva vistas vacías', {
   skip: !existsSync(join(runtime, 'package.json')),
 }, async t => {
@@ -179,7 +354,8 @@ test('workflow restaura una sesión de Chromium, carga por POST y conserva vista
     if (req.url === '/write' && req.method === 'POST') { writes++; res.end(); return; }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     if (req.url === '/detail') { res.end('<article>Ficha</article>'); return; }
-    res.end(`<nav></nav><main></main><a href="/detail" target="_blank">Ficha</a><script>
+    if (req.url === '/second-detail') { res.end('<article>Segunda ficha</article>'); return; }
+    res.end(`<nav></nav><main></main><a href="/detail" target="_blank">Ficha</a><a href="/second-detail">Segunda ficha</a><script>
       const nav=document.querySelector('nav'), main=document.querySelector('main');
       fetch('/inventory',{method:'POST'}).then(r=>r.json()).then(collections=>{
         for (const [name, rows] of Object.entries(collections)) {
@@ -224,19 +400,31 @@ test('workflow restaura una sesión de Chromium, carga por POST y conserva vista
       { action: 'wait', condition: { selector: 'main h2', text: { item: true } } },
       { action: 'read', name: 'views', selector: 'main p', ready: { selector: 'main[data-loaded]', state: 'attached' } },
     ] },
-    { action: 'follow', tab: 'detail', selector: 'a', ready: { selector: 'article' } },
+    { action: 'follow', tab: 'detail', selector: 'a[href="/detail"]', ready: { selector: 'article' } },
     { action: 'read', name: 'detail', selector: 'article' },
     { action: 'use_tab', tab: 'main' },
+    { action: 'follow', tab: 'detail', reuse: true, selector: 'a[href="/second-detail"]',
+      ready: { selector: 'article', text: 'Segunda ficha' } },
+    { action: 'read', name: 'detail', selector: 'article' },
+    { action: 'open_tab', tab: 'detail', reuse: true, path: '/detail', ready: { selector: 'article', text: 'Ficha' } },
+    { action: 'read', name: 'detail', selector: 'article' },
+    { action: 'use_tab', tab: 'main' },
+    { action: 'read', name: 'retained_view', selector: 'main h2' },
   ];
   await plugins.dispatch({ action: 'save', manifest: manifest(origin, [fn(steps, { startup: 'browser' })]), expected_revision: 0 });
   const call = { plugin_id: 'workspace', function_name: 'read_all', expected_revision: 1, arguments: {}, program_allowed: true };
   const before = context.pages().length;
+  let opened = 0;
+  context.on('page', () => opened++);
   const expected = Object.entries(collections).map(([item, data]) => ({ item, data }));
   for (const action of ['verify', 'run']) {
+    const previous = opened;
     const result = await plugins.dispatch({ ...call, action });
     assert.equal(result.status, 'ok', JSON.stringify(result));
     assert.deepEqual(result.data.views, expected);
-    assert.deepEqual(result.data.detail, ['Ficha']);
+    assert.deepEqual(result.data.detail, ['Ficha', 'Segunda ficha', 'Ficha']);
+    assert.deepEqual(result.data.retained_view, ['drafts']);
+    assert.equal(opened - previous, 2);
     assert.equal(result.truncated, false);
     assert.equal(context.pages().length, before);
   }
@@ -250,6 +438,8 @@ test('workflow restaura una sesión de Chromium, carga por POST y conserva vista
   assert.equal(failed.guarded_steps_failure, true);
   assert.equal(failed.diagnostic.step_action, 'wait');
   assert.deepEqual(failed.diagnostic.step_position, [2]);
+  assert.equal(failed.diagnostic.step_stage, 'wait_condition');
+  assert.equal(failed.diagnostic.timeout_ms, 100);
   assert.equal(failed.input_started, undefined);
   const inventory = fn([{ action: 'read', name: 'names', selector: 'nav button' }], { startup: 'browser' });
   inventory.name = 'inventory';

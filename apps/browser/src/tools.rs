@@ -76,7 +76,7 @@ fn workflow_schema() -> Value {
             "attribute":enumeration(&["aria-label","title","alt"]),"dialog":enumeration(&["accept","dismiss"]),
             "amount":{"type":"number","minimum":-5000,"maximum":5000},
             "label":operand.clone(),"value":operand,"key":string(1000),"checked":{"type":"boolean"},
-            "path":string(1000),"tab":string(64),"limit":integer(1,200),"timeout_ms":integer(100,120000),
+            "path":string(1000),"tab":string(64),"reuse":{"type":"boolean"},"limit":integer(1,200),"timeout_ms":integer(100,120000),
             "steps":nested.clone(),"otherwise":nested
         }),
         &["action"],
@@ -769,7 +769,9 @@ mod workflow_schema_tests {
                     "requests":[{"origin":"https://example.com","path":"/lookup","phase":"interaction"}],
                     "tracking":{"collection":"rows","key":"title","identity":"visible"},
                     "ready":{"state":"attached","selector":{"css":"nav","frame":"iframe#content"}},
-                    "steps":[{"action":"for_each","selector":"nav button","limit":20,"steps":[
+                    "steps":[{"action":"open_tab","tab":"detail","path":"/detail","reuse":true},
+                        {"action":"use_tab","tab":"main"},
+                        {"action":"for_each","selector":"nav button","limit":20,"steps":[
                         {"action":"click","selector":{"role":"button","name":{"item":true}}},
                         {"action":"wait","condition":{"selector":"main h2","text":{"item":true}}},
                         {"action":"read","name":"rows","selector":"main li","fields":{"title":":scope"}}

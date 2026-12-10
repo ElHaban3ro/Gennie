@@ -20,6 +20,20 @@ test('cancelar entre elementos detiene las lecturas restantes y conserva el trun
   const truncated=await executeReadFlow(flow(),{},async name=>name==='list'?{status:'ok',data:{items:[{id:'a'}]}}:{status:'ok',data:'partial',truncated:true});
   assert.equal(truncated.status,'ok');assert.equal(truncated.truncated,true);
 });
+test('una composición conserva el paso y el plazo del fallo de una lectura interna',async()=>{
+  const blocked_near_failure=[{origin:'https://portal.invalid',path:'/detail',method:'POST',resource_type:'xhr',phase:'interaction'}];
+  const result=await executeReadFlow(flow(),{},async(name,args)=>{
+    if(name==='list')return{status:'ok',data:{items:[{id:'a'},{id:'b'}]}};
+    if(args.id==='a')return{status:'ok',data:'first'};
+    return{status:'timeout',diagnostic:{code:'timeout',step_index:3,step_action:'wait',step_stage:'wait_condition',timeout_ms:800,
+      blocked_since_action:1,blocked_near_failure}};
+  });
+  const {code,flow_step,item_index,step_index,step_action,step_stage,timeout_ms}=result.diagnostic;
+  assert.deepEqual({code,flow_step,item_index,step_index,step_action,step_stage,timeout_ms},
+    {code:'timeout',flow_step:2,item_index:2,step_index:3,step_action:'wait',step_stage:'wait_condition',timeout_ms:800});
+  assert.equal(result.diagnostic.blocked_since_action,1);
+  assert.deepEqual(result.diagnostic.blocked_near_failure,blocked_near_failure);
+});
 test('referencias ausentes y presupuestos no se convierten en datos vacíos correctos',async()=>{
   const missing=await executeReadFlow(flow(),{},async()=>({status:'ok',data:{}}));assert.equal(missing.status,'execution_failed');assert.equal(missing.data,undefined);
   const large=await executeReadFlow(flow(),{},async name=>name==='list'?{status:'ok',data:{items:[{id:'a'}]}}:{status:'ok',data:'x'.repeat(100001)});
