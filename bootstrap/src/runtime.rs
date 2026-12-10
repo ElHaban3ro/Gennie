@@ -472,7 +472,7 @@ fn browser_debug_response(
             plugin,
             job,
         } => {
-            json!({"enabled":browser.debug_enabled()?,"steps":browser.debug_steps(None, failures, plugin.as_deref(), job)?})
+            json!({"enabled":browser.debug_enabled()?,"steps":browser.local_debug_steps(failures, plugin.as_deref(), job)?})
         }
         BrowserDebugRequest::Image { id } => {
             json!({"image": STANDARD.encode(browser.debug_image(&id)?)})

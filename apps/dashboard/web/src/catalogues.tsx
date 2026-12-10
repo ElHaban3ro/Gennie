@@ -47,7 +47,7 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
   browserEnabled: boolean; diagnosticsAllowed: boolean; busy: boolean; onBrowser: () => void; activeChat: string | null
 }) {
   const { data, error, loading, reload } = useCatalogue<PluginCatalogue>("plugins")
-  const [detail, setDetail] = useState<{ label: string; description: string; website?: string; plugin?: string; job?: number } | null>(null)
+  const [detail, setDetail] = useState<{ label: string; description: string; website?: string; plugin?: string; job?: number; attempt?: number } | null>(null)
   const [mcp, setMcp] = useState<McpSource | null>(null)
   const [operationError, setOperationError] = useState("")
   const [pending, setPending] = useState(false)
@@ -183,7 +183,9 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
               <TableBody>{jobs.map(job => {
                 const [label, tone] = pluginStatus[job.state] ?? [job.state, "neutral"]
                 const job_id = Number(job.id)
-                const open = () => setDetail({ label: job.plugin_id, description: `Construcción ${job_id}`, website: job.origin ?? "", plugin: job.plugin_id, job: job_id })
+                const attempt = job.state === "waiting_user" ? job.web_pending?.attempts?.find(item =>
+                  item.state === "uncertain" && item.candidate_id === `job_${job_id}`)?.id : undefined
+                const open = () => setDetail({ label: job.plugin_id, description: `Construcción ${job_id}`, website: job.origin ?? "", plugin: job.plugin_id, job: job_id, attempt })
                 const actions: RowAction[] = [
                   { label: "Ver trabajo", icon: Eye, disabled: pending, run: open },
                   { label: "Detalles del trabajo", icon: ClipboardList, disabled: pending, run: async () => {
@@ -245,7 +247,7 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
             <DialogDescription className="max-h-[65vh] overflow-auto break-words whitespace-pre-wrap">{detail.description || detail.plugin}</DialogDescription>
           </div>
         </DialogHeader>
-        {detail.plugin && diagnosticsAllowed && <BrowserDebug key={`${detail.plugin}:${detail.job ?? ""}`} plugin={detail.plugin} job={detail.job} />}
+        {detail.plugin && diagnosticsAllowed && <BrowserDebug key={`${detail.plugin}:${detail.job ?? ""}`} plugin={detail.plugin} job={detail.job} attempt={detail.attempt} />}
       </DialogContent>}
     </Dialog>
     <Dialog open={!!pluginTools} onOpenChange={open => { if (!open) setPluginTools(null) }}>

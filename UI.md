@@ -16,9 +16,11 @@ Ejecuta `cargo run --locked` y abre el enlace que imprime la terminal. El servid
 
 **Abrir Gennie Web** está en la barra superior cuando el navegador está habilitado. Su tooltip indica en qué equipo se abre la ventana.
 
-En **Ajustes → Integraciones → Diagnóstico de Gennie Web**, El selector **Captura** permite elegir **Desactivada**, **Todos los pasos** o **Solo fallos**. Las dos opciones activas registran las próximas operaciones y **Solo fallos** limita los pasos visibles en la lista. La lista se actualiza mientras está abierta y permite seleccionar un paso para ver su captura, fecha y código de fallo. En el Telegram de origen, se puede pedir a Gennie la captura registrada de un fallo.
+En **Ajustes → Integraciones → Diagnóstico de Gennie Web**, **Todos los pasos** activa la traza continua. **Ver fallos guardados** filtra la lista sin activar esa traza. Gennie guarda los fallos de recetas aunque la captura continua esté apagada. En el Telegram de origen se puede pedir la captura registrada de un fallo.
 
-En **Plugins**, la ficha de un plugin web muestra su actividad de Playwright. Al abrir una fila de **Construcciones** se muestran los pasos de ese trabajo. La vista sigue el último paso mientras está abierta, incluso si aún está en curso. Al seleccionar un paso anterior, **Seguir el último paso** vuelve a la vista en directo.
+En **Plugins**, el constructor abre Gennie Web en modo visible y conserva las pestañas que ya tengas abiertas al pulsar **Continuar**. La ficha del trabajo muestra la actividad de Playwright y el ciclo de la pestaña de exploración. Al seleccionar un cierre se ve la última URL y si Gennie solicitó el cierre, Chromium notificó un fallo o el motivo quedó desconocido. Si el trabajo espera revisión de un intento, la ficha abre su evidencia disponible. Puedes ver la captura, abrir la página del fallo o la vista anterior y consultar los detalles técnicos. **Todos los pasos** recupera la vista en directo.
+
+Cuando una prueba visible del constructor falla, Gennie deja su pestaña abierta para que puedas inspeccionarla con las solicitudes de red bloqueadas. Para volver a cargar la página, usa **Abrir URL en otra pestaña** en **Actividad de Playwright**. Si otra prueba falla, su pestaña reemplaza a la anterior. El intento conserva su captura y dirección.
 
 Los avisos generales aparecen en una tarjeta arriba a la derecha. Se cierran a los ocho segundos o al pulsar **Cerrar aviso**.
 
