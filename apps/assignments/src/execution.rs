@@ -126,6 +126,10 @@ pub struct Policy {
     pub until: Option<String>,
 }
 impl Policy {
+    fn is_monitoring_report(&self) -> bool {
+        self.trigger == Trigger::Delivery && self.assignment.document.monitoring.is_some()
+    }
+
     fn contextual_follow_up(&self) -> bool {
         self.chat_follow_up
             && self.delivery.is_some()
@@ -643,9 +647,14 @@ impl Controller {
         let monitoring = record.document.monitoring.as_ref();
         if let Some(plan) = monitoring {
             plan.validate(&record.document)?;
-            if request.trigger != Trigger::Preparation || request.contextual_notice {
+            if request.contextual_notice
+                || (request.trigger == Trigger::Delivery
+                    && !plan
+                        .options
+                        .contains(&crate::monitoring::Outcome::DailyReport))
+            {
                 return Err(
-                    "El seguimiento v1 usa la cadencia de preparación y su propio permiso del Guía"
+                    "El seguimiento usa su propio permiso del Guía y necesita autorizar el informe para programar la entrega"
                         .into(),
                 );
             }
@@ -873,33 +882,38 @@ impl Controller {
             store::Due::Run(id, policy) => (id, policy),
         };
         let monitoring = policy.assignment.document.monitoring.as_ref();
-        let incremental = match self.prepare_source(monitoring, &policy.target, &policy.arguments) {
-            Ok((route, incremental)) if route == policy.route => incremental,
-            Err(error) if error.is::<TargetBusy>() => {
-                self.0
-                    .store
-                    .finish_execution(run_id, "skipped", "target_busy", None, false)?;
-                return Ok(true);
-            }
-            Err(error) if !error.is::<TargetBlocked>() => {
-                self.0.store.finish_execution(
-                    run_id,
-                    "skipped",
-                    "preflight_unavailable",
-                    None,
-                    false,
-                )?;
-                return Ok(true);
-            }
-            _ => {
-                self.0.store.finish_execution(
-                    run_id,
-                    "rejected",
-                    "preflight_failed",
-                    None,
-                    true,
-                )?;
-                return Ok(true);
+        let report = policy.is_monitoring_report();
+        let incremental = if report {
+            false
+        } else {
+            match self.prepare_source(monitoring, &policy.target, &policy.arguments) {
+                Ok((route, incremental)) if route == policy.route => incremental,
+                Err(error) if error.is::<TargetBusy>() => {
+                    self.0
+                        .store
+                        .finish_execution(run_id, "skipped", "target_busy", None, false)?;
+                    return Ok(true);
+                }
+                Err(error) if !error.is::<TargetBlocked>() => {
+                    self.0.store.finish_execution(
+                        run_id,
+                        "skipped",
+                        "preflight_unavailable",
+                        None,
+                        false,
+                    )?;
+                    return Ok(true);
+                }
+                _ => {
+                    self.0.store.finish_execution(
+                        run_id,
+                        "rejected",
+                        "preflight_failed",
+                        None,
+                        true,
+                    )?;
+                    return Ok(true);
+                }
             }
         };
         {
@@ -921,6 +935,10 @@ impl Controller {
                 )?;
                 return Ok(true);
             }
+        }
+        if report {
+            self.0.store.finish_monitoring_report(run_id)?;
+            return Ok(true);
         }
         let result = if let Some(plan) = monitoring {
             let cursor = self.0.store.monitoring_cursor(run_id, &policy)?;

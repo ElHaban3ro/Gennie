@@ -13,6 +13,7 @@ pub(crate) use store::Store;
 pub const MAX_REPORT_CHARACTERS: usize = 6000;
 /// Límite del contexto estructurado de un escalamiento en el buzón.
 pub const MAX_ESCALATION_BYTES: usize = 24 * 1024;
+const MAX_MESSAGE_ESCALATION_BYTES: usize = 112 * 1024;
 const PROACTIVE_DRAFT_INSTRUCTIONS: &str = concat!(
     "Redacta el mensaje completo y breve en español, en la voz de Gennie, para comunicar la intervención que Decisions ya aprobó. ",
     "No cambies el asunto ni la intención aprobados. Empieza situando de forma natural el recordatorio o la novedad para que el aviso se entienda por sí solo. ",
@@ -224,7 +225,7 @@ impl Update {
                 if self.is_local_draft()
                     && matches!(
                         fact.kind.as_str(),
-                        "deadline" | "content" | "change" | "semantic" | "operation"
+                        "deadline" | "content" | "change" | "semantic" | "operation" | "action"
                     )
                     && fact.id > 0
                     && (fact.kind == "operation" || self.state == "succeeded")
@@ -247,9 +248,14 @@ impl Update {
                     && self.guidance.is_none()
                     && !self.observation_truncated
                     && self.observation.as_ref().is_none_or(|text| {
-                        text.len() <= MAX_ESCALATION_BYTES
-                            && serde_json::from_str::<serde_json::Value>(text)
-                                .is_ok_and(|value| value.is_object())
+                        text.len() <= MAX_MESSAGE_ESCALATION_BYTES
+                            && serde_json::from_str::<serde_json::Value>(text).is_ok_and(|value| {
+                                value.is_object()
+                                    && (text.len() <= MAX_ESCALATION_BYTES
+                                        || (value["novedad"].is_object()
+                                            && value.get("observacion").is_none()
+                                            && value.get("resumen").is_none()))
+                            })
                     }) =>
             {
                 format!("assignment-escalation:{}", fact.id)
@@ -257,7 +263,7 @@ impl Update {
             (Some(fact), Some(text))
                 if matches!(
                     fact.kind.as_str(),
-                    "deadline" | "content" | "change" | "semantic" | "operation"
+                    "deadline" | "content" | "change" | "semantic" | "operation" | "action"
                 ) && fact.id > 0
                     && !self.is_escalation()
                     && !self.is_local_draft()
@@ -610,6 +616,27 @@ pub(crate) fn step_with_measured_guide(
         }
         return Ok(true);
     }
+    if update.code == "monitoring_report" && update.state == "succeeded" {
+        let report: serde_json::Value = serde_json::from_str(
+            update
+                .observation
+                .as_deref()
+                .ok_or("Faltan los datos del informe")?,
+        )?;
+        let message = render_monitoring_report(&report);
+        store.record_draft(
+            &update,
+            Some(&message),
+            Some(bot.revision),
+            None,
+            None,
+            &Default::default(),
+        )?;
+        if !closing() {
+            checked_delivery(&store, &update, journal, guide)?;
+        }
+        return Ok(true);
+    }
     let mut duration = None;
     let mut usage = crate::codex::ReportedTokens::default();
     let result = prompt(&update, &context)
@@ -676,6 +703,14 @@ fn prepare_local_notice(
         && !closing()
         && store.reserve_when(update, &bot, |c| guide.reserve_local_notice(c, update))?
     {
+        if let Some(facts) = update
+            .observation
+            .as_deref()
+            .and_then(|text| serde_json::from_str::<NoticeDraft>(text).ok())
+            && let Some(message) = render_monitoring_receipt(&facts)
+        {
+            return store.record_draft(update, Some(&message), revision, None, None, &usage);
+        }
         let prepare = || -> Result<(String, String, bool, Vec<String>)> {
             let facts = update
                 .observation
@@ -784,6 +819,101 @@ fn prepare_local_notice(
         duration,
         &usage,
     )
+}
+
+fn render_monitoring_receipt(draft: &NoticeDraft) -> Option<String> {
+    let facts = draft.facts.as_ref()?;
+    let source = notice_fragment(&draft.source, 120);
+    let reference = facts["reference"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty())
+        .map(|text| format!(" «{}»", notice_fragment(text, 120)))
+        .unwrap_or_default();
+    match facts["event"].as_str()? {
+        "urgent_message" => Some(format!(
+            "{source} detectó un correo que requiere atención inmediata.{reference}"
+        )),
+        "monitored_action" => {
+            let action = notice_fragment(facts["action"].as_str()?, 120);
+            let result = match facts["receipt"].as_str()? {
+                "action_succeeded" => "Confirmado",
+                "action_rejected" => "Operación detenida antes del traslado",
+                "action_unconfirmed" | "result_unconfirmed" => {
+                    "Resultado sin confirmar. El intento quedó protegido contra repeticiones"
+                }
+                _ => return None,
+            };
+            Some(format!("{source} · {result}. {action}.{reference}"))
+        }
+        _ => None,
+    }
+}
+
+fn render_monitoring_report(report: &serde_json::Value) -> String {
+    let source = notice_fragment(report["fuente"].as_str().unwrap_or("Seguimiento"), 100);
+    let date = |key: &str| report[key].as_str().unwrap_or_default();
+    let totals = &report["resultados"];
+    let count = |key: &str| totals[key].as_i64().unwrap_or(0);
+    let action_total = |suffix: &str| {
+        totals
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(key, value)| key.ends_with(suffix).then(|| value.as_i64()).flatten())
+            .sum::<i64>()
+    };
+    let notable = count("daily_report") + count("notify_template") + count("escalate");
+    let reads = report["lecturas_confirmadas"].as_i64().unwrap_or_default();
+    let failures = report["lecturas_incompletas"].as_i64().unwrap_or_default();
+    let mut lines = vec![
+        format!(
+            "Informe de {source} · {} a {}",
+            date("desde_local"),
+            date("hasta_local")
+        ),
+        format!(
+            "{reads} revisiones confirmadas, {failures} incompletas. {notable} mensajes destacados."
+        ),
+        format!(
+            "Traslados confirmados: {} al archivo, {} a la Papelera.",
+            count("archive.action_succeeded"),
+            count("trash.action_succeeded")
+        ),
+    ];
+    let rejected = action_total(".action_rejected");
+    let uncertain = action_total(".action_unconfirmed")
+        + action_total(".result_unconfirmed")
+        + action_total(".interrupted_after_reservation");
+    if rejected != 0 || uncertain != 0 {
+        lines.push(format!(
+            "{rejected} traslados detenidos, {uncertain} por confirmar."
+        ));
+    }
+    for entry in report["mensajes_destacados"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(12)
+    {
+        if let Some(reference) = entry["referencia"].as_str() {
+            let prefix = if entry["tipo"] == "notify_template" {
+                "Urgente · "
+            } else {
+                ""
+            };
+            lines.push(format!("• {prefix}{}", notice_fragment(reference, 120)));
+        }
+    }
+    let listed = report["mensajes_destacados"]
+        .as_array()
+        .map_or(0, |entries| entries.len().min(12) as i64);
+    if notable > listed {
+        lines.push(format!(
+            "{} mensajes destacados adicionales en Actividad.",
+            notable - listed
+        ));
+    }
+    lines.join("\n")
 }
 
 fn valid_notice_style(message: &str, source: &str, asked: bool) -> bool {

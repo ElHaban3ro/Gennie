@@ -24,6 +24,7 @@ pub enum Coverage {
     Complete,
     Window,
     Incomplete,
+    Restart,
     Page { next: Option<String> },
     Delta { next: String },
 }
@@ -101,6 +102,8 @@ struct Row {
     local_evidence: local::Evidence,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     explicit_nulls: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gmail_thread: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     item_review: Option<ItemReview>,
     since: String,
@@ -234,6 +237,19 @@ fn project(plan: &Monitoring, observation: Observation, at: &str) -> Result<Opti
         context: BTreeMap::new(),
         local_evidence: local::Evidence::default(),
         explicit_nulls: BTreeSet::new(),
+        gmail_thread: observation
+            .fields
+            .get(&plan.source.identity_field)
+            .and_then(Value::as_str)
+            .filter(|id| {
+                id.len() <= 16 && !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+            .filter(|_| {
+                plan.approved_actions
+                    .iter()
+                    .any(super::actions::Action::uses_observed_thread)
+            })
+            .map(str::to_owned),
         item_review: None,
         since: at.into(),
     };
@@ -287,7 +303,12 @@ fn project(plan: &Monitoring, observation: Observation, at: &str) -> Result<Opti
         }) {
             row.local.insert(field.into(), value.clone());
         }
-        if encoded.len() <= 4096 && plan.share_with_guide.iter().any(|allowed| allowed == field) {
+        let message_body = plan.conditions.iter().any(|condition| {
+            matches!(condition, Condition::ImportantMessage { body_field, .. } if field == body_field)
+        });
+        if encoded.len() <= if message_body { 100_000 } else { 4096 }
+            && plan.share_with_guide.iter().any(|allowed| allowed == field)
+        {
             row.context.insert(field.into(), value.clone());
         }
     }
@@ -312,8 +333,23 @@ fn add_rows(
             anonymous += 1;
             continue;
         };
+        let has_new_body = known
+            .and_then(|snapshot| snapshot.rows.get(&key))
+            .and_then(Option::as_ref)
+            .is_some_and(|prior| {
+                plan.conditions.iter().any(|condition| {
+                    let Condition::ImportantMessage { body_field, .. } = condition else {
+                        return false;
+                    };
+                    prior
+                        .fingerprint(body_field)
+                        .zip(row.fingerprint(body_field))
+                        .is_some_and(|(previous, current)| previous != current)
+                })
+            });
         if !capture
             || (!plan.reviews_items()
+                && !has_new_body
                 && known.is_some_and(|snapshot| {
                     snapshot.rows.contains_key(&key) || snapshot.ambiguous_absence
                 }))
@@ -383,10 +419,7 @@ impl Reading<'_> {
         if !row.fields.contains_key(body_field) {
             return Ok(false);
         }
-        let context = row
-            .context
-            .contains_key(body_field)
-            .then(|| json!(row.context));
+        let context = message_context(row, body_field);
         self.event(key, index as i64, "semantic", context, false)
     }
 
@@ -539,11 +572,24 @@ impl Reading<'_> {
                         self.event(key, index as i64, "changed", None, false)?;
                     }
                     Condition::ImportantMessage { body_field, .. }
-                        if stable
-                            && current.authoritative
-                            && (new || (baseline && plan.include_existing)) =>
+                        if stable && current.authoritative =>
                     {
-                        semantic += usize::from(self.message(key, index, row, body_field)?);
+                        let changed = earlier
+                            .and_then(|prior| prior.fingerprint(body_field))
+                            .zip(row.fingerprint(body_field))
+                            .is_some_and(|(prior, current)| prior != current);
+                        if changed {
+                            let context = message_context(row, body_field);
+                            semantic += usize::from(self.event(
+                                key,
+                                index as i64,
+                                "semantic",
+                                context,
+                                true,
+                            )?);
+                        } else if new || (baseline && plan.include_existing) {
+                            semantic += usize::from(self.message(key, index, row, body_field)?);
+                        }
                     }
                     Condition::RelevantItem {
                         subject_field,
@@ -598,6 +644,7 @@ impl Reading<'_> {
                 }
             }
             row.context.clear();
+            row.gmail_thread = None;
         }
 
         if stable
@@ -621,6 +668,15 @@ impl Reading<'_> {
             "ambiguous":ambiguous,"semantic":semantic}),
         ))
     }
+}
+
+fn message_context(row: &Row, body_field: &str) -> Option<Value> {
+    let mut context = json!(row.context);
+    context.get(body_field)?;
+    if let (Some(id), Some(body_hash)) = (&row.gmail_thread, row.fingerprint(body_field)) {
+        context[super::actions::OBSERVED_THREAD] = json!({"id":id,"body_hash":body_hash});
+    }
+    Some(context)
 }
 
 fn review_item(
@@ -698,6 +754,11 @@ pub(crate) fn commit(
     let mut progress = load(db, policy_id, &stream)?;
     if progress.cursor() != requested {
         return Ok(("reading_stale", None));
+    }
+    if batch.coverage == Coverage::Restart {
+        progress.staged = None;
+        save(db, policy_id, &stream, &progress)?;
+        return Ok(("reading_restarted", None));
     }
     let context = Reading {
         db,

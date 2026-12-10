@@ -119,7 +119,7 @@ impl Notice {
         let expected_key = if let Some(template) = &self.template {
             if !matches!(
                 template.kind.as_str(),
-                "deadline" | "content" | "change" | "semantic" | "operation"
+                "deadline" | "content" | "change" | "semantic" | "operation" | "action"
             ) || template.id <= 0
                 || self.guidance.is_some()
                 || self.observation.is_some()
@@ -201,7 +201,9 @@ pub(super) fn queue(c: &SqliteConnection, run_id: i64) -> Result<()> {
             |r| r.get::<_, String>(0),
         )
         .map(|s| serde_json::from_str(&s))??;
-    if policy.assignment.document.monitoring.is_some() {
+    if policy.assignment.document.monitoring.is_some()
+        && policy.trigger == super::Trigger::Preparation
+    {
         return templates::queue_operation(c, run_id, code.as_deref().unwrap_or_default());
     }
     if code.as_deref() == Some("target_busy")

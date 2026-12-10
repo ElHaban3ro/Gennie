@@ -261,6 +261,7 @@ fn prepared_route(prepared: &Value) -> Result<Route> {
             | "gmail_inbox"
             | "gmail_print"
             | "gmail_archive"
+            | "gmail_trash"
             | "gmail_importance"
             | "linkedin_conversations"
             | "linkedin_notifications",
@@ -301,6 +302,82 @@ fn incomplete_read() -> Read {
         version: None,
         rows: vec![],
     })
+}
+fn batch_cursor(cursor: &str) -> Option<(&str, u64)> {
+    let (id, index) = cursor.split_once(':')?;
+    let index = index.parse::<u64>().ok()?;
+    (id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && (1..100).contains(&index))
+    .then_some((id, index))
+}
+
+fn monitoring_batch(result: Value, plan: &Monitoring, requested: Option<(&str, u64)>) -> Read {
+    if requested.is_some()
+        && matches!(
+            result["status"].as_str(),
+            Some("batch_source_changed" | "batch_out_of_order")
+        )
+    {
+        return Read::Observed(Batch {
+            identity: Identity::Stable,
+            coverage: Coverage::Restart,
+            version: None,
+            rows: vec![],
+        });
+    }
+    if result["status"] != "ok" || result["review_required"] == true {
+        return monitoring_read(result, plan, false);
+    }
+    let batch = &result["batch"];
+    let (Some(id), Some(index)) = (batch["id"].as_str(), batch["index"].as_u64()) else {
+        return incomplete_read();
+    };
+    if requested.map_or(index != 0, |prior| prior != (id, index)) {
+        return incomplete_read();
+    }
+    let next = match (batch["complete"].as_bool(), batch["next_index"].as_u64()) {
+        (Some(true), None) => None,
+        (Some(false), Some(next)) if next == index + 1 => Some(format!("{id}:{next}")),
+        _ => return incomplete_read(),
+    };
+    if batch_cursor(&format!("{id}:1")).is_none()
+        || next
+            .as_deref()
+            .is_some_and(|next| batch_cursor(next).is_none())
+    {
+        return incomplete_read();
+    }
+    let version = id.to_owned();
+    match monitoring_read(result, plan, false) {
+        Read::Observed(mut page)
+            if page.identity == Identity::Stable && page.coverage == Coverage::Complete =>
+        {
+            if plan.conditions.iter().any(|condition| {
+                use gennie_assignments::monitoring::Condition;
+                let Condition::ImportantMessage { body_field, .. } = condition else {
+                    return false;
+                };
+                page.rows.iter().any(|row| {
+                    row.fields
+                        .get(body_field)
+                        .and_then(Value::as_str)
+                        .is_none_or(|body| body.trim().is_empty())
+                })
+            }) {
+                return Read::Execution(
+                    json!({"status":"reading_contract_unavailable","executed":false,
+                    "message":"El lote contiene una conversación sin cuerpo verificable."}),
+                );
+            }
+            page.coverage = Coverage::Page { next };
+            page.version = Some(version);
+            Read::Observed(page)
+        }
+        _ => incomplete_read(),
+    }
 }
 fn monitoring_read(result: Value, plan: &Monitoring, incremental: bool) -> Read {
     if result["status"] != "ok" || result["review_required"] == true {
@@ -601,6 +678,29 @@ impl Runtime for Host {
                 }
                 _ => incomplete_read(),
             });
+        }
+        if let Target::Web {
+            plugin_id,
+            function,
+            revision,
+        } = target
+        {
+            let prepared = self.request_target(target, arguments, true)?;
+            if prepared["monitoring_batch"] == true {
+                let prior = cursor.and_then(batch_cursor);
+                if cursor.is_some() && prior.is_none() {
+                    return Ok(incomplete_read());
+                }
+                return Ok(monitoring_batch(
+                    target_result(
+                        target,
+                        self.plugins
+                            .observe_web_page(plugin_id, function, *revision, arguments, prior),
+                    )?,
+                    plan,
+                    prior,
+                ));
+            }
         }
         if cursor.is_some() {
             return Ok(incomplete_read());

@@ -103,6 +103,7 @@ pub enum Outcome {
     NotifyTemplate,
     Escalate,
     ProposeAction,
+    DailyReport,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -335,6 +336,7 @@ impl Monitoring {
                 || !self.share_with_guide.is_empty()
                 || self.options.contains(&Outcome::Escalate)
                 || self.options.contains(&Outcome::ProposeAction)
+                || self.options.contains(&Outcome::DailyReport)
                 || !self.approved_actions.is_empty())
         {
             return Err(
@@ -349,6 +351,8 @@ impl Monitoring {
                 .any(|(index, option)| self.options[..index].contains(option))
             || (self.options.contains(&Outcome::NotifyTemplate)
                 && self.destination != Destination::Chat)
+            || (self.options.contains(&Outcome::DailyReport)
+                && (self.destination != Destination::Chat || !self.guide_authorized()))
             || (self.template_style.is_some() && !self.options.contains(&Outcome::NotifyTemplate))
         {
             return Err("Las opciones deben ser únicas e incluir registrar; un aviso requiere destino de chat".into());
@@ -404,7 +408,7 @@ pub(crate) fn schema() -> Value {
                     "use_chat_context":{"type":"boolean","default":false,"description":"Comparte con el Guía el contexto reciente de este chat para respetar respuestas y aplazamientos, solo cuando se acuerde expresamente."}}),
                     &["subject_field","watch_fields","criteria"])
             ]}},
-            "options":{"type":"array","minItems":1,"maxItems":4,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action"]},"description":"record guarda en Actividad. notify_template autoriza un aviso contextual en el chat acordado. escalate permite que el Asistente elabore una intervención escogida por Decisions. propose_action crea una propuesta para revisar el alcance con el usuario."},
+            "options":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action","daily_report"]},"description":"record guarda en Actividad. notify_template autoriza un aviso contextual en el chat acordado. escalate permite que el Asistente elabore una intervención escogida por Decisions. propose_action crea una propuesta para revisar el alcance con el usuario. daily_report incluye hallazgos importantes en el informe programado."},
             "destination":{"enum":["activity","chat"]},
             "template_style":{"enum":["notice","question",null],"description":"Con notify_template, el valor predeterminado es notice. Usa question si el usuario acordó recibir una pregunta breve sobre cada novedad local."},
             "include_existing":{"type":"boolean","default":false,"description":"Permite valorar mensajes o elementos de la primera lectura solo si el usuario lo pidió expresamente."},

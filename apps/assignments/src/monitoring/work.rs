@@ -1,8 +1,11 @@
 //! Cola durable de valoración y entrega. El proveedor se inyecta fuera del sondeo.
 use crate::{
     Store,
-    execution::{Policy, notices::Delivery, store, templates},
-    monitoring::{Condition, Outcome, actions::Action},
+    execution::{Policy, Target, notices::Delivery, store, templates},
+    monitoring::{
+        Condition, Outcome,
+        actions::{Action, OBSERVED_THREAD},
+    },
 };
 use gennie_core::Result;
 use gennie_db::{SqliteConnection, params};
@@ -10,7 +13,7 @@ use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
 const MAX_PENDING: i64 = 512;
-const MAX_CONTEXT: usize = 8192;
+const MAX_CONTEXT: usize = 108_192;
 const COVERING_DEADLINE: &str = "FROM assignment_monitoring_notices n
     JOIN json_each(n.document,'$.template.covered_events') AS covered ON covered.value=e.id
     WHERE n.run_id=e.run_id";
@@ -61,13 +64,56 @@ impl Job {
         }
         let action = plan.approved_actions.iter().find(|entry| entry.id == id)?;
         action.validate(document.authorization.as_ref()?).ok()?;
+        if action.uses_observed_thread() {
+            self.observed_gmail_thread(action)?;
+        }
         Some(action)
+    }
+
+    pub fn observed_gmail_thread(&self, action: &Action) -> Option<(&str, &str)> {
+        let (
+            Target::Web {
+                plugin_id,
+                revision,
+                ..
+            },
+            Target::Web {
+                plugin_id: action_plugin,
+                revision: action_revision,
+                ..
+            },
+        ) = (&self.policy.target, &action.target)
+        else {
+            return None;
+        };
+        if !action.uses_observed_thread()
+            || plugin_id != action_plugin
+            || revision != action_revision
+        {
+            return None;
+        }
+        let binding = self.context.as_ref()?.get(OBSERVED_THREAD)?;
+        let id = binding["id"].as_str()?;
+        let body_hash = binding["body_hash"].as_str()?;
+        let hex = |s: &str| {
+            s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        };
+        ((!id.is_empty() && id.len() <= 16 && hex(id)) && body_hash.len() == 64 && hex(body_hash))
+            .then_some((id, body_hash))
+    }
+
+    fn notice_context(&self) -> Option<Value> {
+        let mut context = self.context.clone()?;
+        context.as_object_mut()?.remove(OBSERVED_THREAD);
+        Some(context)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
     Record,
+    DailyReport,
     NotifyTemplate,
     Escalate,
     NoChoice,
@@ -395,6 +441,7 @@ impl Store {
             // Reenviar al buzón local es idempotente. Una valoración remota reservada no se repite.
             tx.execute("UPDATE assignment_monitoring_work SET state='pending' WHERE stage='delivery' AND state='running' AND receipt='escalation_pending'", [])?;
             tx.execute("UPDATE assignment_monitoring_work SET state='uncertain',context=NULL,receipt='interrupted_after_reservation',
+                finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),
                 decision_activity=json_set(decision_activity,'$.status','unconfirmed') WHERE state='running'", [])?;
             tx.commit()?;
             Ok(())
@@ -471,25 +518,30 @@ impl Store {
                 }
                 Some(Ok(_)) if configuration(&tx,job.event_id)?.is_none() => ("cancelled","policy_changed"),
                 Some(Ok(Completion::Record)) if job.stage == Stage::Evaluation => ("done","record"),
+                Some(Ok(Completion::DailyReport)) if job.stage == Stage::Evaluation
+                    && job.allows(Outcome::DailyReport) => ("done","daily_report"),
                 Some(Ok(Completion::NoChoice)) if job.stage == Stage::Evaluation => ("done","no_choice"),
                 Some(Ok(Completion::GuideUnavailable)) if job.stage == Stage::Evaluation => ("done","guide_unavailable"),
                 Some(Ok(Completion::GuideCredentialMissing)) if job.stage == Stage::Evaluation => ("done","guide_credential_missing"),
                 Some(Ok(Completion::GuideProviderNotAuthorized)) if job.stage == Stage::Evaluation => ("done","guide_provider_not_authorized"),
                 Some(Ok(Completion::NotifyTemplate)) if job.stage == Stage::Evaluation
                     && job.allows(Outcome::NotifyTemplate) => {
-                    templates::queue_semantic(&tx,job.run_id,job.event_id,job.context.clone())?;
+                    templates::queue_semantic(&tx,job.run_id,job.event_id,job.notice_context())?;
                     ("done","notify_template")
                 }
                 Some(Ok(Completion::Escalate)) if job.stage == Stage::Evaluation && job.allows(Outcome::Escalate)
                     && job.context.is_some() => {
+                    let context = job.notice_context().map(|value| value.to_string());
                     tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,context,receipt)
-                        SELECT event_id,'delivery','pending',context,'escalation_pending' FROM assignment_monitoring_work WHERE id=?1", [job.id])?;
+                        VALUES(?1,'delivery','pending',?2,'escalation_pending')", params![job.event_id,context])?;
                     ("done","escalate")
                 }
                 Some(Ok(Completion::EscalationQueued)) if job.stage == Stage::Delivery => ("done","escalation_queued"),
                 Some(Ok(Completion::ActionSelected(id))) if job.stage == Stage::Evaluation && job.action(&id).is_some() => {
-                    tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,receipt,action_id)
-                        VALUES(?1,'delivery','pending','action_pending',?2)", params![job.event_id,id])?;
+                    let binding = job.action(&id).and_then(|action| job.observed_gmail_thread(action))
+                        .map(|(id, hash)| json!({(OBSERVED_THREAD):{"id":id,"body_hash":hash}}).to_string());
+                    tx.execute("INSERT INTO assignment_monitoring_work(event_id,stage,state,receipt,action_id,context)
+                        VALUES(?1,'delivery','pending','action_pending',?2,?3)", params![job.event_id,id,binding])?;
                     ("done","action_selected")
                 }
                 Some(Ok(Completion::ActionReview)) if job.stage == Stage::Evaluation && job.allows(Outcome::ProposeAction) => {
@@ -500,12 +552,29 @@ impl Store {
                 }
                 Some(Ok(_)) => ("done","unsupported_choice"),
             };
+            let summary_label = matches!(receipt, "daily_report" | "notify_template" | "escalate" | "action_selected")
+                .then(|| job.context.as_ref()?.get("referencia")?.as_str())
+                .flatten()
+                .map(|label| label.split_whitespace().collect::<Vec<_>>().join(" ")
+                    .chars().filter(|ch| !ch.is_control()).take(120).collect::<String>())
+                .filter(|label| !label.is_empty());
             if tx.execute("UPDATE assignment_monitoring_work SET state=?2,receipt=?3,context=NULL,
                 decision_activity=coalesce(?4,json_set(decision_activity,'$.status',CASE WHEN ?2='uncertain' THEN 'unconfirmed' ELSE 'cancelled' END)),
-                action_receipt=?5 WHERE id=?1 AND state='running'",
-                params![job.id,state,receipt,report,action_receipt])? != 1
+                action_receipt=?5,finished_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'),summary_label=?6 WHERE id=?1 AND state='running'",
+                params![job.id,state,receipt,report,action_receipt,summary_label])? != 1
             {
                 return Err("El trabajo de seguimiento ya se resolvió".into());
+            }
+            if job.stage == Stage::Delivery
+                && let Some(action) = job.action_id.as_deref().and_then(|id| job.action(id))
+                && action.uses_observed_thread()
+                && matches!(receipt, "action_succeeded" | "action_rejected" | "action_unconfirmed" | "result_unconfirmed")
+            {
+                let label: Option<String> = tx.query_row(
+                    "SELECT summary_label FROM assignment_monitoring_work WHERE event_id=?1 AND stage='evaluation'",
+                    [job.event_id], |row| row.get(0),
+                )?;
+                templates::queue_action(&tx, job.run_id, job.event_id, &action.description, receipt, label)?;
             }
             tx.commit()?;
             Ok(())

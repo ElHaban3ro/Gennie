@@ -14,6 +14,7 @@ enum Fact {
     Inactivity(i64, String, Vec<String>),
     Change(i64, String),
     Semantic(i64, Option<Value>),
+    Action(i64, String, &'static str, Option<String>),
     Operation(&'static str),
 }
 
@@ -95,15 +96,30 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
             ("change", id)
         }
         Fact::Semantic(id, context) => {
-            draft.facts = Some(json!({"event":"relevant_observation","observation":context}));
+            draft.facts = Some(if plan.options.contains(&Outcome::DailyReport) {
+                let reference = context
+                    .as_ref()
+                    .and_then(|value| value["referencia"].as_str())
+                    .map(|text| text.chars().take(120).collect::<String>());
+                json!({"event":"urgent_message","reference":reference})
+            } else {
+                json!({"event":"relevant_observation","observation":context})
+            });
             ("semantic", id)
+        }
+        Fact::Action(id, action, receipt, label) => {
+            draft.facts = Some(
+                json!({"event":"monitored_action","action":action,"receipt":receipt,"reference":label}),
+            );
+            ("action", id)
         }
         Fact::Operation(code) => {
             draft.facts = Some(json!({"event":code,"paused":true}));
             ("operation", run)
         }
     };
-    let asked = plan.template_style == Some(TemplateStyle::Question) && kind != "operation";
+    let asked = plan.template_style == Some(TemplateStyle::Question)
+        && !matches!(kind, "operation" | "action");
     let title = policy.assignment.document.title;
     let notice = Notice {
         guidance: None,
@@ -186,6 +202,17 @@ pub(crate) fn queue_semantic(
     context: Option<Value>,
 ) -> Result<()> {
     queue(db, run, Fact::Semantic(event, context))
+}
+
+pub(crate) fn queue_action(
+    db: &SqliteConnection,
+    run: i64,
+    event: i64,
+    action: &str,
+    receipt: &'static str,
+    label: Option<String>,
+) -> Result<()> {
+    queue(db, run, Fact::Action(event, action.into(), receipt, label))
 }
 
 pub(super) fn queue_operation(db: &SqliteConnection, run: i64, code: &str) -> Result<()> {
@@ -281,7 +308,7 @@ pub fn permitted(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
         return Ok(false);
     }
     if latest != notice.policy_revision {
-        if template.kind == "semantic" {
+        if matches!(template.kind.as_str(), "semantic" | "action") {
             return Ok(false);
         }
         let mut previous = store::version(db, &notice.policy_id, notice.policy_revision)?;
@@ -315,6 +342,11 @@ pub fn permitted(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
         "semantic" => db.query_row("SELECT EXISTS(SELECT 1 FROM assignment_monitoring_events e
             JOIN assignment_monitoring_work w ON w.event_id=e.id AND w.stage='evaluation'
             WHERE e.id=?1 AND e.run_id=?2 AND e.kind='semantic' AND w.state='done' AND w.receipt='notify_template')",
+            params![template.id,notice.run_id],|r|r.get::<_,bool>(0))?,
+        "action" => db.query_row("SELECT EXISTS(SELECT 1 FROM assignment_monitoring_events e
+            JOIN assignment_monitoring_work w ON w.event_id=e.id AND w.stage='delivery'
+            WHERE e.id=?1 AND e.run_id=?2 AND w.action_id IS NOT NULL
+              AND w.receipt IN ('action_succeeded','action_rejected','action_unconfirmed','result_unconfirmed'))",
             params![template.id,notice.run_id],|r|r.get::<_,bool>(0))?,
         "change" | "operation" => true,
         _ => false,

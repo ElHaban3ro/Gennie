@@ -57,15 +57,25 @@ impl MonitoringProcessor {
         let Some(destination) = job.destination() else {
             return Ok(Completion::PermissionWithdrawn);
         };
-        let prepared =
-            self.plugins
-                .request(super::request(&action.target, &action.arguments, true));
+        let binding = job.observed_gmail_thread(action);
+        let arguments =
+            binding.map_or_else(|| action.arguments.clone(), |(id, _)| json!({"id":id}));
+        let prepared = self
+            .plugins
+            .request(super::request(&action.target, &arguments, true));
         if prepared
             .as_ref()
             .ok()
             .and_then(|ready| super::prepared_route(ready).ok())
             .as_ref()
             != Some(&action.route)
+            || (binding.is_some()
+                && !prepared.as_ref().is_ok_and(|ready| {
+                    matches!(
+                        ready["transport"].as_str(),
+                        Some("gmail_archive" | "gmail_trash")
+                    )
+                }))
         {
             return Ok(action_completion(ActionStatus::Rejected, &Value::Null));
         }
@@ -77,9 +87,21 @@ impl MonitoringProcessor {
         {
             return Ok(Completion::PermissionWithdrawn);
         }
-        let output =
+        let output = if let (
+            Some((_, body_hash)),
+            gennie_assignments::execution::Target::Web {
+                plugin_id,
+                function,
+                revision,
+            },
+        ) = (binding, &action.target)
+        {
             self.plugins
-                .request(super::request(&action.target, &action.arguments, false))?;
+                .run_observed_gmail_action(plugin_id, function, *revision, &arguments, body_hash)?
+        } else {
+            self.plugins
+                .request(super::request(&action.target, &arguments, false))?
+        };
         let status = if output["status"] == "ok"
             && output["executed"] == true
             && output["review_required"] != true
@@ -291,6 +313,7 @@ fn evaluate(
     );
     let mut options = [
         (Outcome::Record, "record", "Guardar la novedad en Actividad sin interrumpir al usuario."),
+        (Outcome::DailyReport, "daily_report", "Mantener el mensaje en Recibidos e incluir su referencia en el informe programado porque merece revisión y puede esperar."),
         (Outcome::NotifyTemplate, "notify_template", "Avisar directamente con un mensaje contextual cuando baste comunicar el hallazgo."),
         (Outcome::Escalate, "escalate", "Señalar una novedad que merece atención y autorizar la redacción de un aviso contextual en el chat."),
         (Outcome::ProposeAction, "propose_action", "Preparar una propuesta de alcance para que el usuario decida si autoriza alguna acción adicional."),
@@ -328,6 +351,9 @@ fn evaluate(
     };
     let result = match (decision.activity.status, decision.choice.as_deref()) {
         (DecisionStatus::Chosen, Some("record")) => Ok(Completion::Record),
+        (DecisionStatus::Chosen, Some("daily_report")) if job.allows(Outcome::DailyReport) => {
+            Ok(Completion::DailyReport)
+        }
         (DecisionStatus::Chosen, Some("notify_template"))
             if !item && job.allows(Outcome::NotifyTemplate) =>
         {
@@ -926,6 +952,14 @@ mod tests {
             payload,
             json!({"criterio":"Revisar mensajes urgentes","fuente":"Fuente ficticia","novedad":{"body":"mensaje 4","thread_excerpt":"solo este hilo"}})
         );
+        let long_body = format!(
+            "{} Exporta los proyectos antes de la eliminación.",
+            "x".repeat(25000)
+        );
+        let long = escalation(&job(&choices, json!({"body":long_body}))).unwrap();
+        long.validate().unwrap();
+        let payload: Value = serde_json::from_str(long.observation.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["novedad"]["body"], long_body);
 
         let restricted = job(&["record", "notify_template"], context.clone());
         let result = evaluate(&restricted, |_, _, options| {

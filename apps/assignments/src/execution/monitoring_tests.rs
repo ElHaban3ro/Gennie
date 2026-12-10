@@ -270,6 +270,70 @@ fn monitoring_baseline_repeats_changes_absences_and_ambiguous_identities() {
 }
 
 #[test]
+fn paged_monitoring_evaluates_a_changed_thread_with_its_full_body() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields.lock().unwrap().push("body".into());
+    let receipt = activate(
+        &c,
+        &reference,
+        json!({"kind":"important_message","body_field":"body","criteria":"Detectar acciones requeridas"}),
+        &["body"],
+    );
+    let id = receipt["id"].as_str().unwrap();
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![record("hilo", json!({"body":"Aviso anterior"}))],
+    );
+    assert_eq!(tick(&c, &clock, id)["output"]["semantic"], 0);
+    let body = format!(
+        "{} Los proyectos se eliminarán. Exporta los archivos antes del plazo.",
+        "x".repeat(11000)
+    );
+    feed(
+        &fake,
+        None,
+        Coverage::Page {
+            next: Some("p2".into()),
+        },
+        Identity::Stable,
+        vec![record("hilo", json!({"body":body}))],
+    );
+    assert_eq!(tick(&c, &clock, id)["code"], "page_recorded");
+    assert_eq!(event_count(&c), 0);
+    feed(
+        &fake,
+        Some("p2"),
+        Coverage::Page { next: None },
+        Identity::Stable,
+        vec![],
+    );
+    assert_eq!(tick(&c, &clock, id)["output"]["semantic"], 1);
+    c.0.store
+        .db
+        .with_connection(|db| {
+            let context: String = db.query_row(
+                "SELECT context FROM assignment_monitoring_work WHERE stage='evaluation'",
+                [],
+                |row| row.get(0),
+            )?;
+            assert_eq!(serde_json::from_str::<Value>(&context)?["body"], body);
+            Ok(())
+        })
+        .unwrap();
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![record("hilo", json!({"body":body}))],
+    );
+    assert_eq!(tick(&c, &clock, id)["output"]["semantic"], 0);
+}
+
+#[test]
 fn monitoring_paged_read_resumes_after_source_unavailability_interruption_and_copy() {
     let (c, clock, fake, reference) = setup();
     let receipt = activate(
@@ -709,6 +773,176 @@ fn four_novelties_reserve_four_evaluations_and_only_escalate_the_fourth() {
             .with_connection(|db| authorized(db))
             .unwrap()
     );
+}
+
+#[test]
+fn delegated_gmail_action_binds_only_the_observed_thread_and_logs_its_receipt() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields.lock().unwrap().push("body".into());
+    let mut doc = monitoring_document(
+        &c,
+        &reference,
+        json!({"kind":"important_message","body_field":"body","criteria":"Clasificar el correo"}),
+    );
+    doc["authorization"]["allowed_routes"] = json!(["http", "web"]);
+    doc["monitoring"]["options"] = json!(["record", "notify_template"]);
+    doc["monitoring"]["approved_actions"] = json!([{
+        "id":"archive","description":"Archivar la conversación","scope":"Solo Recibidos",
+        "target":{"kind":"web","plugin_id":"fixture","function":"archive","revision":1},
+        "route":"web","arguments":{"id":{"from":"observed_gmail_thread"}},"recipient":null
+    }]);
+    let receipt = activate_document(&c, &reference, doc, &["body"]);
+    let policy = receipt["id"].as_str().unwrap();
+    feed(&fake, None, Coverage::Complete, Identity::Stable, vec![]);
+    tick(&c, &clock, policy);
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![record(
+            "abcdef",
+            json!({"id":"abcdef","body":"Correo que se clasificó"}),
+        )],
+    );
+    let run = tick(&c, &clock, policy);
+    let store = &c.0.store;
+    let evaluation = store.claim_monitoring_work().unwrap().unwrap();
+    let action = evaluation.action("archive").unwrap();
+    let (id, body_hash) = evaluation.observed_gmail_thread(action).unwrap();
+    assert_eq!(id, "abcdef");
+    assert_eq!(body_hash.len(), 64);
+    let body_hash = body_hash.to_owned();
+    let mut other_revision = action.clone();
+    if let Target::Web { revision, .. } = &mut other_revision.target {
+        *revision += 1;
+    }
+    assert!(evaluation.observed_gmail_thread(&other_revision).is_none());
+    store
+        .finish_monitoring_work(
+            &evaluation,
+            Some(work::Processing {
+                result: Ok(work::Completion::ActionSelected("archive".into())),
+                decision_activity: None,
+            }),
+        )
+        .unwrap();
+    let delivery = store.claim_monitoring_work().unwrap().unwrap();
+    assert_eq!(
+        delivery.observed_gmail_thread(delivery.action("archive").unwrap()),
+        Some(("abcdef", body_hash.as_str()))
+    );
+    assert!(delivery.context.as_ref().unwrap().get("body").is_none());
+    store
+        .finish_monitoring_work(
+            &delivery,
+            Some(work::Processing {
+                result: Ok(work::Completion::ActionFinished(work::ActionResult {
+                    status: work::ActionStatus::Succeeded,
+                    web_attempt: Some(5),
+                    mcp_attempt: None,
+                })),
+                decision_activity: None,
+            }),
+        )
+        .unwrap();
+    let log = store
+        .execution_run_details(run["id"].as_i64().unwrap())
+        .unwrap();
+    assert!(
+        log["monitoring_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["action_id"] == "archive"
+                && event["action_receipt"]["web_attempt_id"] == 5)
+    );
+    let notice = store.next_template_notice().unwrap().unwrap();
+    assert_eq!(notice.template.unwrap().kind, "action");
+    assert!(store.claim_monitoring_work().unwrap().is_none());
+}
+
+#[test]
+fn monitoring_report_uses_recorded_classification_without_executing_the_source() {
+    let (c, clock, fake, reference) = setup();
+    fake.source_fields
+        .lock()
+        .unwrap()
+        .extend(["body".into(), "referencia".into()]);
+    let mut doc = monitoring_document(
+        &c,
+        &reference,
+        json!({"kind":"important_message","body_field":"body","criteria":"Correo que merece revisión"}),
+    );
+    doc["kind"] = json!("recurring");
+    doc["timezone"] = json!("America/Bogota");
+    doc["recurrence"] = json!({"frequency":"daily","local_time":"08:00","weekdays":[]});
+    doc["notify_at"] = Value::Null;
+    doc["monitoring"]["options"] = json!(["record", "daily_report"]);
+    let prep = activate_document(&c, &reference, doc, &["body", "referencia"]);
+    let saved = c.0.store.get(reference.id).unwrap();
+    let mut input = chat_activation(&reference_of(&saved));
+    input["arguments"] = json!({"list":"fixture"});
+    input["trigger"] = json!("delivery");
+    let report = chat_call(
+        &chat_tools(&c, Some(1)),
+        "assignments_execution_activate",
+        input,
+    )
+    .unwrap();
+    let report_id = report["id"].as_str().unwrap();
+    let prep_id = prep["id"].as_str().unwrap();
+    feed(&fake, None, Coverage::Complete, Identity::Stable, vec![]);
+    tick(&c, &clock, prep_id);
+    feed(
+        &fake,
+        None,
+        Coverage::Complete,
+        Identity::Stable,
+        vec![record(
+            "abcdef",
+            json!({"body":"Cuerpo privado","referencia":"Entrega pendiente"}),
+        )],
+    );
+    tick(&c, &clock, prep_id);
+    let job = c.0.store.claim_monitoring_work().unwrap().unwrap();
+    c.0.store
+        .finish_monitoring_work(
+            &job,
+            Some(work::Processing {
+                result: Ok(work::Completion::DailyReport),
+                decision_activity: None,
+            }),
+        )
+        .unwrap();
+    let first = report["next_at"].as_str().unwrap();
+    let cutoff = schedule::epoch(first).unwrap();
+    c.0.store.db.with_connection(|db| {
+        db.execute("UPDATE assignment_execution_policies SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",[report_id])?;
+        db.execute("UPDATE assignment_execution_policies SET next_at=?2 WHERE id=?1",gennie_db::params![prep_id,schedule::utc(cutoff+172800)?])?;
+        db.execute("UPDATE assignment_monitoring_work SET finished_at=?1",[schedule::utc(cutoff-30)?])?;
+        db.execute("UPDATE assignment_execution_runs SET state='uncertain' WHERE policy_id=?1 AND id=(SELECT min(id) FROM assignment_execution_runs WHERE policy_id=?1)", [prep_id])?;
+        Ok(())
+    }).unwrap();
+    let previous_effects = fake.effects.load(Ordering::SeqCst);
+    clock.store(cutoff, Ordering::SeqCst);
+    assert!(c.step().unwrap());
+    assert!(c.flush_notice().unwrap());
+    clock.store(cutoff + 86400, Ordering::SeqCst);
+    assert!(c.step().unwrap());
+    assert!(c.flush_notice().unwrap());
+    let notices = fake.accepted.lock().unwrap();
+    assert_eq!(notices.len(), 2);
+    let first: Value = serde_json::from_str(notices[0].observation.as_deref().unwrap()).unwrap();
+    let second: Value = serde_json::from_str(notices[1].observation.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        first["mensajes_destacados"][0]["referencia"],
+        "Entrega pendiente"
+    );
+    assert!(!first.to_string().contains("Cuerpo privado"));
+    assert_eq!(second["desde"], first["hasta"]);
+    assert_eq!(second["mensajes_destacados"], json!([]));
+    assert_eq!(fake.effects.load(Ordering::SeqCst), previous_effects);
 }
 
 #[test]

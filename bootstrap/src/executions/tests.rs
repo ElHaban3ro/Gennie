@@ -110,6 +110,36 @@ fn monitoring_preflight_requires_a_read_contract_and_reports_missing_input() {
 }
 
 #[test]
+fn web_monitoring_batch_retains_bodies_and_requires_the_terminal_page() {
+    let plan: Monitoring = serde_json::from_value(json!({"version":"v1","source":{"name":"Fixture","scope":"Recibidos","identity_field":"id","arguments":{}},
+        "conditions":[{"kind":"important_message","body_field":"body","criteria":"Acción requerida"}],"options":["record"],"destination":"activity","share_with_guide":[]})).unwrap();
+    let id = "f".repeat(32);
+    let body = format!(
+        "{} Exporta los proyectos antes de que se eliminen",
+        "x".repeat(6000)
+    );
+    let mut result = json!({"status":"ok","data":{"rows":[{"id":"a","body":body}]},"truncated":false,
+        "tracking":{"coverage":"complete","identity":"stable","key":"id","collection":"rows"},
+        "batch":{"id":id,"index":0,"complete":false,"next_index":1}});
+    let Read::Observed(first) = monitoring_batch(result.clone(), &plan, None) else {
+        panic!("Falta el lote");
+    };
+    assert_eq!(
+        first.coverage,
+        Coverage::Page {
+            next: Some(format!("{id}:1"))
+        }
+    );
+    assert_eq!(first.rows[0].fields["body"], body);
+    result["batch"] = json!({"id":id,"index":1,"complete":true,"next_index":null});
+    let Read::Observed(last) = monitoring_batch(result, &plan, Some((&id, 1))) else {
+        panic!("Falta el último lote");
+    };
+    assert_eq!(last.coverage, Coverage::Page { next: None });
+    assert_eq!(last.version.as_deref(), Some(id.as_str()));
+}
+
+#[test]
 fn incremental_sources_require_an_explicit_mcp_contract_and_valid_cursor() {
     let plan: Monitoring = serde_json::from_value(json!({"version":"v1","source":{"name":"Fixture","scope":"Hilo de prueba","identity_field":"id","arguments":{}},
         "conditions":[{"kind":"important_message","body_field":"body","criteria":"Fixture"}],"options":["record"],"destination":"activity","share_with_guide":[]})).unwrap();

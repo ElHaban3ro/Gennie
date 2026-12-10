@@ -6,6 +6,13 @@ pub(super) enum Due {
     Advanced,
     Run(i64, Box<Policy>),
 }
+
+fn source_review_pending(c: &SqliteConnection, policy: &Policy) -> Result<bool> {
+    if policy.is_monitoring_report() {
+        return Ok(false);
+    }
+    pending_target(c, &policy.target)
+}
 pub(super) struct ObservationRecovery {
     pub run_id: i64,
     pub web_attempt: Option<i64>,
@@ -276,7 +283,7 @@ impl Store {
             let tx=c.transaction()?;
             let mut previous_reference = None;
             if !current(&tx,&policy)? {return Err("El encargo cambió antes de confirmar".into());}
-            if pending_target(&tx,&policy.target)? {return Err("Revisa el resultado incierto de esta función antes de volver a programarla".into());}
+            if source_review_pending(&tx,&policy)? {return Err("Revisa el resultado incierto de esta función antes de volver a programarla".into());}
             let existing={let mut q=tx.prepare("SELECT id,revision FROM assignment_execution_policies WHERE instance_id=?1 AND trigger=?2")?;q.query_map(params![policy.assignment.instance_id,trigger(policy.trigger)],|r|Ok((r.get::<_,String>(0)?,r.get::<_,u32>(1)?)))?.next().transpose()?};
             let (id,revision)=if let Some((id,revision))=existing {
                 if revision!=expected {return Err("La configuración de ejecución cambió; vuelve a cargarla".into());}
@@ -286,7 +293,7 @@ impl Store {
                 if running {return Err("Espera a que termine la ejecución antes de cambiar su función o parámetros".into());}
                 if policy.contextual_follow_up() {
                     policy.contextual_notice = policy.inherits_contextual_notice(&version(&tx, &id, revision)?);
-                } else if policy.assignment.document.monitoring.is_some() {
+                } else if policy.trigger == Trigger::Preparation && policy.assignment.document.monitoring.is_some() {
                     let previous=version(&tx,&id,revision)?;
                     let changed_source=previous.target!=policy.target || previous.arguments!=policy.arguments
                         || previous.route!=policy.route;
@@ -345,7 +352,7 @@ impl Store {
             let policy=version(&tx,id,revision)?;
             tx.execute("INSERT INTO assignment_execution_versions(policy_id,revision,document) VALUES(?1,?2,?3)",params![id,next,serde_json::to_string(&policy)?])?;
             tx.execute("UPDATE assignment_execution_policies SET enabled=0,state=CASE WHEN state='review_required' THEN state ELSE 'paused' END,revision=?2,next_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![id,next])?;
-            if policy.assignment.document.monitoring.is_some() {
+            if policy.trigger == Trigger::Preparation && policy.assignment.document.monitoring.is_some() {
                 work::cancel_pending(&tx, &policy.assignment.instance_id, false)?;
             }
             let result=present(&tx,id)?;tx.commit()?;Ok(result)
@@ -469,7 +476,7 @@ impl Store {
             let until=policy.until.as_deref().map(schedule::epoch).transpose()?;
             let skip_code=if now.saturating_sub(slot)>i64::from(policy.max_lateness_minutes)*60 || until.is_some_and(|at|now>at) {
                 Some("missed_or_expired")
-            } else if pending_target(&tx,&policy.target)? {
+            } else if source_review_pending(&tx,&policy)? {
                 Some("target_review_pending")
             } else { None };
             let skipped=skip_code.is_some();
@@ -492,7 +499,7 @@ impl Store {
             let policy=version(&tx,&id,revision)?;
             // completed permite la última ocurrencia puntual, ya reservada.
             let valid:bool=tx.query_row("SELECT revision=?2 AND state IN ('active','completed') FROM assignment_execution_policies WHERE id=?1",params![id,revision],|r|r.get(0))?;
-            if now.saturating_sub(schedule::epoch(&scheduled)?)>i64::from(policy.max_lateness_minutes)*60 || state!="reserved" || !valid || !current(&tx,&policy)? || pending_target(&tx,&policy.target)? || policy.until.as_deref().map(schedule::epoch).transpose()?.is_some_and(|at|now>at){return Ok(false);}
+            if now.saturating_sub(schedule::epoch(&scheduled)?)>i64::from(policy.max_lateness_minutes)*60 || state!="reserved" || !valid || !current(&tx,&policy)? || source_review_pending(&tx,&policy)? || policy.until.as_deref().map(schedule::epoch).transpose()?.is_some_and(|at|now>at){return Ok(false);}
             tx.execute("UPDATE assignment_execution_runs SET state='running',started_at=?2 WHERE id=?1",params![run_id,schedule::utc(now)?])?;
             tx.commit()?;Ok(true)
         })?;
@@ -529,6 +536,87 @@ impl Store {
             if pause {tx.execute("UPDATE assignment_execution_policies SET enabled=0,state=?2,next_at=NULL,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",params![id,if state=="uncertain"{"review_required"}else{"paused"}])?;}
             notices::queue(&tx,run_id)?;
             tx.commit()?;Ok(())
+        })?;
+        self.revision.fetch_add(1, Ordering::Release);
+        Ok(())
+    }
+
+    pub(super) fn finish_monitoring_report(&self, run_id: i64) -> Result<()> {
+        self.db.with_connection(|db| {
+            let tx = db.transaction()?;
+            let (id, revision, until, created): (String, u32, String, String) = tx.query_row(
+                "SELECT p.id,r.policy_revision,r.scheduled_at,p.created_at
+                 FROM assignment_execution_runs r JOIN assignment_execution_policies p ON p.id=r.policy_id
+                 WHERE r.id=?1 AND r.state='running' AND p.trigger='delivery'",
+                [run_id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?)),
+            )?;
+            let policy = version(&tx, &id, revision)?;
+            if !current(&tx, &policy)? {
+                tx.execute("UPDATE assignment_execution_runs SET state='cancelled',code='dispatch_not_permitted',
+                    completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1", [run_id])?;
+                tx.commit()?;
+                return Ok(());
+            }
+            let instance = &policy.assignment.instance_id;
+            let since: String = tx.query_row(
+                "SELECT coalesce(max(scheduled_at),?2) FROM assignment_execution_runs
+                 WHERE policy_id=?1 AND code='monitoring_report' AND state='succeeded' AND scheduled_at<?3",
+                params![id,created,until], |row| row.get(0),
+            )?;
+            let (readings, incomplete): (i64, i64) = tx.query_row(
+                "SELECT count(*) FILTER(WHERE r.code='observation_recorded'),
+                        count(*) FILTER(WHERE coalesce(r.code,'')<>'observation_recorded')
+                 FROM assignment_execution_runs r JOIN assignment_execution_policies p ON p.id=r.policy_id
+                 WHERE p.instance_id=?1 AND p.trigger='preparation'
+                   AND julianday(coalesce(r.completed_at,r.scheduled_at))>julianday(?2)
+                   AND julianday(coalesce(r.completed_at,r.scheduled_at))<=julianday(?3)",
+                params![instance,since,until], |row| Ok((row.get(0)?,row.get(1)?)),
+            )?;
+            let mut totals = std::collections::BTreeMap::new();
+            {
+                let mut query = tx.prepare(
+                    "SELECT w.receipt,coalesce(w.action_id,''),count(*)
+                     FROM assignment_monitoring_work w JOIN assignment_monitoring_events e ON e.id=w.event_id
+                     WHERE e.instance_id=?1 AND julianday(w.finished_at)>julianday(?2)
+                       AND julianday(w.finished_at)<=julianday(?3)
+                     GROUP BY w.receipt,w.action_id")?;
+                for row in query.query_map(params![instance,since,until], |row| {
+                    Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,i64>(2)?))
+                })? {
+                    let (receipt, action, count) = row?;
+                    totals.insert(if action.is_empty() { receipt } else { format!("{action}.{receipt}") }, count);
+                }
+            }
+            let mut entries = Vec::new();
+            {
+                let mut query = tx.prepare(
+                    "SELECT w.receipt,w.summary_label FROM assignment_monitoring_work w
+                     JOIN assignment_monitoring_events e ON e.id=w.event_id
+                     WHERE e.instance_id=?1 AND w.receipt IN ('daily_report','notify_template','escalate')
+                       AND w.summary_label IS NOT NULL AND julianday(w.finished_at)>julianday(?2)
+                       AND julianday(w.finished_at)<=julianday(?3)
+                     ORDER BY (w.receipt='notify_template') DESC,w.finished_at DESC,w.id DESC LIMIT 12")?;
+                for row in query.query_map(params![instance,since,until], |row| {
+                    Ok(json!({"tipo":row.get::<_,String>(0)?,"referencia":row.get::<_,String>(1)?}))
+                })? {
+                    entries.push(row?);
+                }
+            }
+            let zone = jiff::tz::TimeZone::get(&policy.assignment.document.timezone)?;
+            let local = |value: &str| -> Result<String> {
+                Ok(value.parse::<jiff::Timestamp>()?.to_zoned(zone.clone()).strftime("%d/%m %H:%M").to_string())
+            };
+            let output = json!({"fuente":policy.assignment.document.monitoring.as_ref().map(|plan| &plan.source.name),
+                "desde":since,"hasta":until,"zona":policy.assignment.document.timezone,
+                "desde_local":local(&since)?,"hasta_local":local(&until)?,
+                "lecturas_confirmadas":readings,"lecturas_incompletas":incomplete,
+                "resultados":totals,"mensajes_destacados":entries});
+            tx.execute("UPDATE assignment_execution_runs SET state='succeeded',code='monitoring_report',
+                output=?2,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND state='running'",
+                params![run_id,output.to_string()])?;
+            notices::queue(&tx,run_id)?;
+            tx.commit()?;
+            Ok(())
         })?;
         self.revision.fetch_add(1, Ordering::Release);
         Ok(())

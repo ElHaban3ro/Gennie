@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub(super) const OBSERVED_THREAD: &str = "_observed_gmail_thread";
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Action {
@@ -25,6 +27,10 @@ pub struct Recipient {
 }
 
 impl Action {
+    pub fn uses_observed_thread(&self) -> bool {
+        self.arguments["id"] == json!({"from":"observed_gmail_thread"})
+    }
+
     pub fn validate(&self, authorization: &Authorization) -> Result<()> {
         if !identifier(&self.id) || !authorization.allowed_routes.contains(&self.route) {
             return Err(
@@ -42,6 +48,17 @@ impl Action {
         text(&self.scope, 500, "Alcance de la acción delegada")?;
         if !self.arguments.is_object() || serde_json::to_vec(&self.arguments)?.len() > 4096 {
             return Err("La acción necesita parámetros fijos en un objeto JSON acotado".into());
+        }
+        if self.uses_observed_thread()
+            && (self.route != Route::Web
+                || !matches!(&self.target, Target::Web { .. })
+                || self
+                    .arguments
+                    .as_object()
+                    .is_none_or(|args| args.len() != 1)
+                || self.recipient.is_some())
+        {
+            return Err("La acción por conversación observada exige una función web con solo el parámetro id".into());
         }
         if let Some(recipient) = &self.recipient {
             text(&recipient.value, 300, "Destinatario autorizado")?;
