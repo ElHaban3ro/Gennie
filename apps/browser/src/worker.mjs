@@ -142,8 +142,9 @@ export function debugRecorder(directory, request) {
   record.begin = action => record(null, action, 'running');
   return record;
 }
-const WINDOW_EXTENSION_MANIFEST = JSON.stringify({ manifest_version: 3, name: 'Gennie Web - ventana', version: '1.0', background: { service_worker: 'window.js' } });
-// La restauración nativa prevalece sobre --window-size. No accede a pestañas ni sitios.
+const WINDOW_EXTENSION_WORKER = 'gennie-browser-window.js';
+const WINDOW_EXTENSION_MANIFEST = JSON.stringify({ manifest_version: 3, name: 'Gennie Web - ventana', version: '2.0', background: { service_worker: WINDOW_EXTENSION_WORKER } });
+// La restauración nativa prevalece sobre --window-size. La extensión no necesita permisos sobre sitios.
 const WINDOW_EXTENSION_SCRIPT = `
 async function adjust() {
   for (const window of await chrome.windows.getAll()) {
@@ -196,7 +197,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
   const { chromium } = require('patchright');
   const artifacts = path.join(path.dirname(profile), 'artifacts');
   const recoveryDirectory = path.join(profile, '.gennie-visible-restore');
-  const windowExtension = path.join(profile, '.gennie-window-extension-v1');
+  const windowExtension = path.join(profile, '.gennie-window-extension-v2');
   const managerId = randomUUID();
   const pages = new Map();
   const taskPages = new Set();
@@ -218,9 +219,31 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     await previous;
     try { return await run(); } finally { release(); }
   }
+  async function openAutomationPage(browserContext) {
+    if (backgroundMode) return browserContext.newPage();
+    const isWindowWorker = worker => {
+      const url = new URL(worker.url());
+      return url.protocol === 'chrome-extension:' && url.pathname === `/${WINDOW_EXTENSION_WORKER}`;
+    };
+    const worker = browserContext.serviceWorkers().find(isWindowWorker) ??
+      await browserContext.waitForEvent('serviceworker', { predicate: isWindowWorker, timeout: 6000 });
+    const url = `about:blank#${randomUUID()}`;
+    const opened = browserContext.waitForEvent('page', { predicate: page => page.url() === url, timeout: 6000 });
+    const [page] = await Promise.all([opened, worker.evaluate(async target => {
+      await chrome.tabs.create({ active: false, url: target });
+    }, url)]);
+    try {
+      await page.goto('about:blank', { waitUntil: 'commit' });
+      return page;
+    } catch (error) {
+      await page.close().catch(() => {});
+      throw error;
+    }
+  }
   const plugins = createWebPlugins({
     directory: path.join(path.dirname(profile), 'plugins'),
     getContext: async () => { if (!context) await open({ background: true }); return context; },
+    createPage: openAutomationPage,
     canObservePage: page => failurePage?.page !== page,
   });
   async function retainFailurePage(page) {
@@ -229,7 +252,6 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     catch { return false; }
     const previous = failurePage;
     failurePage = remember(page);
-    await page.bringToFront().catch(() => {});
     if (previous && previous !== failurePage) await previous.page.close().catch(() => {});
     return !page.isClosed();
   }
@@ -478,7 +500,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       if (!ready.isFile() || ready.isSymbolicLink()) fail('session_restore_failed');
       await restoreSession(await readRecoveryFiles());
     }
-    await open({ restore: true, recovery: true });
+    await open({ restore: true, recovery: true, focus: false });
     let restored = [...pages.values()];
     const blankHash = urlHash('about:blank');
     const extraBlank = Math.max(0, restored.filter(state => state.page.url() === 'about:blank').length - metadata.tabs.filter(hash => hash === blankHash).length);
@@ -549,7 +571,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       if (!backgroundMode) {
         await mkdir(windowExtension, { recursive: true, mode: 0o700 });
         if (!(await lstat(windowExtension)).isDirectory()) throw new Error('Extensión de ventana inválida');
-        for (const [name, expected] of [['manifest.json', WINDOW_EXTENSION_MANIFEST], ['window.js', WINDOW_EXTENSION_SCRIPT]]) {
+        for (const [name, expected] of [['manifest.json', WINDOW_EXTENSION_MANIFEST], [WINDOW_EXTENSION_WORKER, WINDOW_EXTENSION_SCRIPT]]) {
           const filename = path.join(windowExtension, name);
           try { await writeFile(filename, expected, { flag: 'wx', mode: 0o600 }); }
           catch (error) {
@@ -605,12 +627,12 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       if (options.restore && visibleTabs) {
         const restored = visibleTabs;
         const existing = context.pages();
-        const first = existing.shift() || await context.newPage();
+        const first = existing.shift() || await openAutomationPage(context);
         for (const page of existing) await page.close();
         const restoredPages = [];
         let failed = false;
         for (const [index, url] of restored.urls.entries()) {
-          const page = index === 0 ? first : await context.newPage();
+          const page = index === 0 ? first : await openAutomationPage(context);
           if (url !== 'about:blank') {
             try { await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 }); }
             catch { failed = true; }
@@ -620,18 +642,18 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         selected = restoredPages[restored.selected] || restoredPages[0] || remember(first);
         visibleTabs = undefined;
         restoreVisible = false;
-        await selected.page.bringToFront();
+        if (options.focus !== false) await selected.page.bringToFront();
         if (failed) fail('restore_navigation_failed');
         return { open: true, page_id: selected.id, background: false };
       }
       const page = context.pages().find(p => [homepage, 'https://www.gennie.io/'].includes(p.url()))
-        || context.pages().find(p => p.url() === 'about:blank') || (options.recovery ? context.pages()[0] : null) || await context.newPage();
+        || context.pages().find(p => p.url() === 'about:blank') || (options.recovery ? context.pages()[0] : null) || await openAutomationPage(context);
       selected = remember(page);
       try { if (!options.background && !options.restore) await page.goto(httpUrl(homepage), { waitUntil: 'domcontentloaded', timeout: Math.max(1, Math.min(8000, 11000 - (Date.now() - started))) }); }
       catch { fail('homepage'); }
     }
-    selected = selected && !selected.page.isClosed() ? selected : pages.values().next().value || remember(await context.newPage());
-    if (!options.background) await selected.page.bringToFront();
+    selected = selected && !selected.page.isClosed() ? selected : pages.values().next().value || remember(await openAutomationPage(context));
+    if (!options.background && options.focus !== false) await selected.page.bringToFront();
     return { open: true, page_id: selected.id, background: backgroundMode };
   }
   async function tabList() {
@@ -712,13 +734,13 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       if (context && !backgroundMode && !taskPages.size && !failurePage) await execute({ method: 'background' });
       try {
         if (!context) await open({ background: true });
-        const state = remember(await context.newPage());
+        const state = remember(await openAutomationPage(context));
         state.owner = owner;
         scope = { pages: new Set([state.id]), selected: state.id };
         scopes.set(owner, scope);
       } catch (error) {
         if (!taskPages.size && !scopes.size && restoreVisible) {
-          try { await open({ restore: true }); restoreVisible = false; } catch { /* Conservar el error original. */ }
+          try { await open({ restore: true, focus: false }); restoreVisible = false; } catch { /* Conservar el error original. */ }
         }
         throw error;
       }
@@ -730,7 +752,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (request.method === 'tabs') {
       const operation = request.action || 'list';
       if (operation === 'create') {
-        const state = remember(await context.newPage());
+        const state = remember(await openAutomationPage(context));
         state.owner = owner; scope.pages.add(state.id); scope.selected = state.id;
         if (request.url) await state.page.goto(httpUrl(request.url), { waitUntil: 'domcontentloaded' });
       } else if (operation === 'select') scope.selected = request.page_id;
@@ -769,7 +791,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         restoreVisible = true;
         try { visibleSession = await snapshotSession(); await persistRecovery(visibleSession); }
         catch (error) {
-          try { await open({ restore: true, nativeRestore: true }); } catch { /* Mantener el fallo original y la recuperación pendiente. */ }
+          try { await open({ restore: true, nativeRestore: true, focus: false }); } catch { /* Mantener el fallo original y la recuperación pendiente. */ }
           throw error;
         }
       }
@@ -780,8 +802,8 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         const visible = request.visible === true;
         if (!visible && context && !backgroundMode) await execute({ method: 'background' });
         try {
-          if (!context || (visible && backgroundMode)) await open({ background: !visible });
-          const state = remember(await context.newPage());
+          if (!context || (visible && backgroundMode)) await open({ background: !visible, focus: false });
+          const state = remember(await openAutomationPage(context));
           state.owner = `task:${state.id}`;
           taskPages.add(state.id);
           if (request.candidate_id && request.plugin_id) {
@@ -795,7 +817,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
           return { page_id: state.id };
         } catch (error) {
           if (!taskPages.size && restoreVisible) {
-            try { await open({ restore: true }); restoreVisible = false; } catch { /* Conservar el error de creación y la restauración pendiente. */ }
+            try { await open({ restore: true, focus: false }); restoreVisible = false; } catch { /* Conservar el error de creación y la restauración pendiente. */ }
           }
           throw error;
         }
@@ -816,7 +838,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (request.method === 'candidate') {
       if (!/^job_[0-9]+$/.test(request.candidate_id || '')) fail('invalid_arguments');
       const base = (await plugins.dispatch({ action: 'get', plugin_id: request.plugin_id || request.manifest?.id })).plugin;
-      const candidate = createWebPlugins({ directory: path.join(path.dirname(profile), 'plugins', 'candidates', request.candidate_id), verificationBase: base, getContext: async () => { if (!context) await open({ background: true }); return context; }, canObservePage:page => failurePage?.page !== page });
+      const candidate = createWebPlugins({ directory: path.join(path.dirname(profile), 'plugins', 'candidates', request.candidate_id), verificationBase: base, getContext: async () => { if (!context) await open({ background: true }); return context; }, createPage: openAutomationPage, canObservePage:page => failurePage?.page !== page });
       const inspectFailure = ['run','verify'].includes(request.action) && !backgroundMode;
       return candidate.dispatch(inspectFailure ? {
         ...request,
@@ -1036,7 +1058,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (restoreVisible && (!context || backgroundMode) && !taskPages.size && !scopes.size) {
       restoreTimer = setTimeout(() => {
         if (closing || !restoreVisible || (context && !backgroundMode) || taskPages.size || scopes.size || activeRequests || documentRequests.size || [...downloads.values()].some(item => item.status === 'pending') || [...pages.values()].some(state => state.pendingAction || modal(state))) { scheduleIdle(); return; }
-        idleClosing = withLifecycle(async () => { await open({ restore: true }); restoreVisible = false; })
+        idleClosing = withLifecycle(async () => { await open({ restore: true, focus: false }); restoreVisible = false; })
           .catch(() => { idleError = true; onWarning('restore_failed'); })
           .finally(() => { idleClosing = undefined; });
       }, Math.max(1, restoreMs));
@@ -1050,7 +1072,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       idleClosing = (async () => {
         switchingMode = true;
         try { await context.close(); } finally { switchingMode = false; }
-        if (restoreVisible) { await open({ restore: true }); restoreVisible = false; }
+        if (restoreVisible) { await open({ restore: true, focus: false }); restoreVisible = false; }
       })().catch(() => { idleError = true; }).finally(() => { idleClosing = undefined; });
     }, idleMs);
     idleTimer.unref();

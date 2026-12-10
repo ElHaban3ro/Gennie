@@ -7,6 +7,14 @@ import {tmpdir, homedir} from 'node:os';
 import path from 'node:path';
 import {createBrowserSession, debugRecorder} from '../src/worker.mjs';
 const runtime=path.join(homedir(),'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+async function activeTab(context) {
+  const worker=context.serviceWorkers().find(item=>item.url().endsWith('/gennie-browser-window.js'));
+  assert.ok(worker);
+  return worker.evaluate(async()=>{
+    const [tab]=await chrome.tabs.query({active:true,currentWindow:true});
+    return tab.id;
+  });
+}
 test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const {createRequire}=await import('node:module');
   const {createWebPlugins}=await import('../src/plugins.mjs');
@@ -123,6 +131,7 @@ test('la construcción conserva la ventana y las pestañas visibles durante la p
   t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
   const manual=await browser.dispatch({method:'open'});
   assert.equal(manual.background,false);
+  const manualTab=await activeTab(context);
   const task={method:'task_page',action:'create',visible:true,candidate_id:'job_42',plugin_id:'fixture'};
   const builder=await browser.dispatch(task);
   assert.ok(builder.page_id);
@@ -130,6 +139,10 @@ test('la construcción conserva la ventana y las pestañas visibles durante la p
   assert.equal((await browser.dispatch({method:'open',scope:'independent'})).background,false);
   assert.equal((await browser.dispatch({method:'navigate',page_id:builder.page_id,background_scope:true,
     url:origin+'/builder?access_token=private-fixture#detail'})).status,200);
+  const extraUrl=origin+'/extra';
+  await browser.dispatch({method:'tabs',action:'create',scope:'independent',url:extraUrl});
+  assert.ok(context.pages().some(page=>page.url()===extraUrl));
+  assert.equal(await activeTab(context),manualTab);
   await browser.dispatch({method:'scope_end',scope:'independent'});
   await browser.dispatch({method:'task_page',action:'close',page_id:builder.page_id});
   const tabs=await browser.dispatch({method:'tabs',action:'list'});
@@ -163,6 +176,14 @@ test('la construcción conserva la ventana y las pestañas visibles durante la p
 
 test('una prueba visible conserva solo la última pestaña fallida para inspección', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const root=await mkdtemp(path.join(tmpdir(),'gennie-visible-failure-'));
+  const {createRequire}=await import('node:module');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const launch=chromium.launchPersistentContext.bind(chromium);
+  let context;
+  t.mock.method(chromium,'launchPersistentContext',async (...args)=>{
+    context=await launch(...args);
+    return context;
+  });
   const server=createServer((_request,response)=>{
     response.setHeader('content-type','text/html');
     response.end('<main>Vista de la prueba</main>');
@@ -172,6 +193,7 @@ test('una prueba visible conserva solo la última pestaña fallida para inspecci
   const browser=createBrowserSession({runtime,profile:path.join(root,'profile'),homepage:origin,idleMs:0});
   t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
   await browser.dispatch({method:'open'});
+  const manualTab=await activeTab(context);
   const identity={method:'candidate',candidate_id:'job_43',plugin_id:'fixture'};
   const lookup=(name,path,fail=false)=>({name,path,description:'Consultar vista',parameters:{},transport:'sequence',
     read_only:true,result_type:'object',workflow:{ready:{selector:'main'},timeout_ms:200,steps:[
@@ -189,11 +211,16 @@ test('una prueba visible conserva solo la última pestaña fallida para inspecci
   const urls=async()=>(await browser.dispatch({method:'tabs',action:'list'})).tabs.map(tab=>tab.url).sort();
   assert.equal((await verify('first',1)).status,'timeout');
   assert.deepEqual(await urls(),[origin+'/',origin+'/first']);
+  assert.equal(await activeTab(context),manualTab);
   assert.equal((await verify('observe',2)).status,'page_not_available');
   assert.equal((await verify('success',3)).status,'ok');
   assert.deepEqual(await urls(),[origin+'/',origin+'/first']);
   assert.equal((await verify('second',4)).status,'timeout');
   assert.deepEqual(await urls(),[origin+'/',origin+'/second']);
+  const failure=(await browser.dispatch({method:'tabs',action:'list'})).tabs.find(tab=>tab.url===origin+'/second');
+  assert.equal(await activeTab(context),manualTab);
+  await browser.dispatch({method:'tabs',action:'select',page_id:failure.page_id});
+  assert.notEqual(await activeTab(context),manualTab);
   const directory=path.join(root,'debug-failures');
   const entries=await Promise.all((await readdir(directory)).map(async id=>
     JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8'))));

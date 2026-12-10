@@ -652,7 +652,7 @@ function pacedContext(context, signal, override = {}) {
       if (key === 'newPage') return async (...args) => {
         check();
         if (override.screenshot) { await override.screenshot.beforeOpen(); check(); }
-        const opened = await member.apply(target,args);
+        const opened = override.createPage ? await override.createPage(target) : await member.apply(target,args);
         override.screenshot?.opened(opened);
         return wrap(opened, opened);
       };
@@ -889,7 +889,7 @@ function readFailure(result, blocked) {
   return result.status === 'ok' || !blocked?.length ? result : {...result,diagnostic:{code:'program_error',phase:'read',...result.diagnostic,blocked_requests:blocked}};
 }
 
-export function createWebPlugins({ directory, getContext, verificationBase, interactionDelay, canObservePage }) {
+export function createWebPlugins({ directory, getContext, verificationBase, interactionDelay, createPage, canObservePage }) {
   async function prepare() {
     await pluginFs.mkdir(directory, { recursive: true, mode: 0o700 });
     const info = await pluginFs.lstat(directory);
@@ -953,7 +953,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     catch (error) { return {status:'browser_unavailable',executed:false,diagnostic:{code:programErrorCode(error),phase:'prepare'},message:'No se pudo preparar el navegador; la función no se ejecutó.'}; }
     if (!context) return { status: 'browser_unavailable', executed:false, diagnostic:{code:'program_error',phase:'prepare'}, message:'El navegador no está disponible; la función no se ejecutó.' };
     if (signal?.aborted) return {status:'cancelled',executed:false};
-    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace,screenshot,canObservePage});
+    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace,screenshot,createPage,canObservePage});
     if (['linkedin_notifications','linkedin_conversations'].includes(fn.transport)) return linkedinRead(context,manifest,fn,args,signal);
     if (fn.workflow !== undefined) return executeWorkflow(context,target,manifest,fn,args,signal,interaction);
     if (fn.transport === 'sequence') {
@@ -1239,7 +1239,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         if (fn.transport !== 'gmail_archive') return {status:'inconclusive'};
         let context=await getContext();
         if (!context || signal?.aborted) return {status:'inconclusive'};
-        context=pacedContext(context, signal, interactionDelay);
+        context=pacedContext(context, signal, {...interactionDelay,createPage});
         return request.action==='gmail_evidence' ? gmailEvidence(context,args.id) : gmailReview(context,request.gmail_evidence);
       }
       if (request.action !== 'verify' && !(request.action === 'preflight' && request.operation === 'verify') && record.verified[fn.name]?.revision !== record.revision) return { status: 'verification_required', executed: false };
