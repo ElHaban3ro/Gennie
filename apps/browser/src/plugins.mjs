@@ -7,6 +7,7 @@ import { randomUUID as pluginUUID, createHash as pluginHash, randomInt } from 'n
 import { setTimeout as delayTimer } from 'node:timers/promises';
 
 const PLUGIN_LIMIT = 128 * 1024;
+const activeReadBatches = new Set();
 const pluginId = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
 const pluginObject = value => value && typeof value === 'object' && !Array.isArray(value);
 function pluginFail(code) { const error = new Error(code); error.code = code; throw error; }
@@ -146,8 +147,8 @@ export function validateWebPlugin(manifest) {
   if (!Array.isArray(manifest.functions) || !manifest.functions.length) pluginFail('invalid_plugin');
   const names = new Set();
   for (const fn of manifest.functions) {
-    pluginKeys(fn, ['name', 'description', 'parameters', 'transport', 'path', 'query', 'result_type', 'result_pointer', 'fields', 'selector', 'ready_selector', 'login_selector', 'code', 'steps', 'postcondition', 'text_attribute', 'resource_origins', 'read_only', 'calls', 'output', 'workflow'], ['name', 'description', 'parameters', 'transport', 'path', 'result_type']);
-    if (fn.transport !== 'read_flow' && (fn.calls !== undefined || fn.output !== undefined)) pluginFail('invalid_plugin');
+    pluginKeys(fn, ['name', 'description', 'parameters', 'transport', 'path', 'query', 'result_type', 'result_pointer', 'fields', 'selector', 'ready_selector', 'login_selector', 'code', 'steps', 'postcondition', 'text_attribute', 'resource_origins', 'read_only', 'calls', 'output', 'batch', 'workflow'], ['name', 'description', 'parameters', 'transport', 'path', 'result_type']);
+    if (fn.transport !== 'read_flow' && (fn.calls !== undefined || fn.output !== undefined || fn.batch !== undefined)) pluginFail('invalid_plugin');
     if (fn.read_only !== undefined && (typeof fn.read_only !== 'boolean' || fn.transport !== 'sequence')) pluginFail('invalid_plugin');
     if (fn.workflow !== undefined && (fn.transport !== 'sequence' || fn.steps !== undefined || fn.result_type !== 'object'
       || ['selector','fields','ready_selector','postcondition','text_attribute','resource_origins','login_selector','code','query','result_pointer'].some(key => fn[key] !== undefined))) pluginFail('invalid_plugin');
@@ -181,7 +182,7 @@ export function validateWebPlugin(manifest) {
       if (/[{}]/u.test(remaining)) pluginFail('invalid_plugin');
     }
     for (const match of fn.path.matchAll(/\{([a-z][a-z0-9_]{0,63})\}/g)) if (!parameterSpec(fn.parameters[match[1]]).required) pluginFail('invalid_plugin');
-    if (!['program','sequence','read_flow','gmail_inbox','gmail_print','gmail_archive','gmail_importance','linkedin_notifications','linkedin_conversations'].includes(fn.transport) && Object.keys(fn.parameters).some(key => !used.has(key))) pluginFail('invalid_plugin');
+    if (!['program','sequence','read_flow','gmail_inbox','gmail_print','gmail_archive','gmail_trash','gmail_importance','linkedin_notifications','linkedin_conversations'].includes(fn.transport) && Object.keys(fn.parameters).some(key => !used.has(key))) pluginFail('invalid_plugin');
     if (fn.transport !== 'sequence' && fn.steps !== undefined) pluginFail('invalid_plugin');
     if (fn.transport !== 'sequence' && fn.postcondition !== undefined) pluginFail('invalid_plugin');
     if (fn.transport === 'read_flow') {
@@ -228,7 +229,7 @@ export function validateWebPlugin(manifest) {
     } else if (fn.transport === 'gmail_inbox') {
       const keys=Object.keys(fn.parameters);
       if (manifest.origin !== 'https://mail.google.com' || fn.path !== '/mail/u/0/' || fn.result_type !== 'object' || !keys.includes('pagina') || keys.some(key => !['pagina','consulta'].includes(key)) || (fn.parameters.consulta !== undefined && parameterSpec(fn.parameters.consulta).type !== 'string') || parameterSpec(fn.parameters.pagina).type !== 'integer' || !parameterSpec(fn.parameters.pagina).required || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
-    } else if (fn.transport === 'gmail_print' || fn.transport === 'gmail_archive' || fn.transport === 'gmail_importance') {
+    } else if (fn.transport === 'gmail_print' || fn.transport === 'gmail_archive' || fn.transport === 'gmail_trash' || fn.transport === 'gmail_importance') {
       const keys=Object.keys(fn.parameters);
       if (manifest.origin !== 'https://mail.google.com' || fn.path !== '/mail/u/0/' || fn.result_type !== 'object' || keys.length !== 1 || keys[0] !== 'id' || parameterSpec(fn.parameters.id).type !== 'string' || !parameterSpec(fn.parameters.id).required || ['code','query','fields','selector','ready_selector','login_selector','result_pointer'].some(key => fn[key] !== undefined)) pluginFail('invalid_plugin');
     } else if (fn.transport === 'observe') {
@@ -244,7 +245,10 @@ export function validateWebPlugin(manifest) {
     } else pluginFail('invalid_plugin');
     validateExtractionFields(fn);
   }
-  for (const fn of manifest.functions) if (fn.transport==='read_flow') validateReadFlow(manifest,fn,canComposeRead);
+  for (const fn of manifest.functions) if (fn.transport==='read_flow') {
+    validateReadFlow(manifest,fn,canComposeRead);
+    if (fn.batch && !observationOnly(fn,manifest)) pluginFail('invalid_plugin');
+  }
   if (Buffer.byteLength(JSON.stringify(manifest)) > PLUGIN_LIMIT / 2) pluginFail('invalid_plugin');
   return manifest;
 }
@@ -345,11 +349,12 @@ function programErrorCode(error) {
 
 // Busca por identidad estable sin abrir una conversación. La ausencia solo se
 // acepta cuando Gmail muestra explícitamente la vista de resultados vacíos.
-async function gmailLocate(context, id, archived, importance=null) {
+async function gmailLocate(context, id, destination, importance=null) {
   const page=await context.newPage();
   try {
     const decimal=BigInt('0x'+id).toString();
-    const query=(archived?'in:anywhere -in:inbox -in:trash -in:spam':'in:inbox')+(importance===null?'':importance?' is:important':' -is:important')+' threadid:'+decimal;
+    const scope=destination==='trash'?'in:trash':destination?'in:anywhere -in:inbox -in:trash -in:spam':'in:inbox';
+    const query=scope+(importance===null?'':importance?' is:important':' -is:important')+' threadid:'+decimal;
     await page.goto('https://mail.google.com/mail/u/0/#search/'+encodeURIComponent(query),{waitUntil:'domcontentloaded',timeout:25000});
     if (new URL(page.url()).origin !== 'https://mail.google.com') { const e=new Error();e.code='authentication_required';throw e; }
     await page.waitForFunction(({id,query})=>{
@@ -357,8 +362,7 @@ async function gmailLocate(context, id, archived, importance=null) {
       let actual;try{actual=decodeURIComponent(location.hash.slice(8)).replace(/\+/g,' ');}catch{return false;}
       if (actual!==query) return false;
       const grid=[...document.querySelectorAll('[role=grid]')].find(n=>n.getClientRects().length);
-      if (!grid) return false;
-      const rows=[...grid.querySelectorAll('[role=row]')].filter(n=>n.getClientRects().length);
+      const rows=[...(grid?.querySelectorAll('[role=row]')||[])].filter(n=>n.getClientRects().length);
       const exact=rows.filter(r=>[...r.querySelectorAll('[data-legacy-thread-id]')].some(n=>n.getAttribute('data-legacy-thread-id')?.toLowerCase()===id));
       const main=[...document.querySelectorAll('[role=main]')].find(n=>n.getClientRects().length);
       const empty=rows.length===0 && !!main && /No hay mensajes que coincidan con tus criterios|No conversations found|No messages matched your search/i.test(main.innerText);
@@ -366,7 +370,7 @@ async function gmailLocate(context, id, archived, importance=null) {
     },{id:id.toLowerCase(),query},{timeout:20000});
     const result=await page.evaluate(id=>{
       const grid=[...document.querySelectorAll('[role=grid]')].find(n=>n.getClientRects().length);
-      const rows=[...grid.querySelectorAll('[role=row]')].filter(n=>n.getClientRects().length);
+      const rows=[...(grid?.querySelectorAll('[role=row]')||[])].filter(n=>n.getClientRects().length);
       const row=rows.find(r=>[...r.querySelectorAll('[data-legacy-thread-id]')].some(n=>n.getAttribute('data-legacy-thread-id')?.toLowerCase()===id));
       if (!row) return {found:false};
       const unread=row.classList.contains('zE'),read=row.classList.contains('yO');
@@ -427,21 +431,33 @@ async function gmailImportance(context, id) {
   } finally { await important?.page.close().catch(()=>{}); await other?.page.close().catch(()=>{}); }
 }
 
-async function gmailArchive(context, id, evidence) {
-  let initial,attempted=false,before=null;
+async function gmailMove(context, id, evidence, trash=false) {
+  let initial,attempted=false,before=null,account;
+  const destination=trash?'trash':true;
+  const notStarted=message=>({status:trash?'trash_not_started':'archive_not_started',executed:false,
+    diagnostic:{code:'program_error',phase:'prepare'},message});
   try {
     initial=await gmailLocate(context,id,false);
+    if (trash) {
+      account=await gmailAccount(initial.page);
+      if (!account) return notStarted('No se pudo identificar la cuenta de Gmail.');
+    }
     if (evidence && (await gmailAccount(initial.page)!==evidence.account_hash || !initial.found || initial.no_leida!==evidence.unread_before)) return {status:'archive_not_started',executed:false,diagnostic:{code:'program_error',phase:'prepare'},message:'La cuenta o el estado de la conversación cambió; no se archivó.'};
     if (!initial.found) {
       await initial.page.close();initial=null;
-      const archived=await gmailLocate(context,id,true);
+      const archived=await gmailLocate(context,id,destination);
       try {
+        if (trash) {
+          if (await gmailAccount(archived.page)===account && archived.found)
+            return {status:'already_satisfied',executed:false,diagnostic:{phase:'prepare'},message:'La conversación ya está en Papelera.'};
+          return notStarted('No se pudo identificar la conversación exacta en Recibidos.');
+        }
         if (!archived.found || archived.no_leida===null) return {status:'archive_not_started',executed:false,diagnostic:{code:'program_error',phase:'prepare'},message:'No se pudo identificar la conversación en Recibidos o Archivo.'};
         return {status:'ok',data:{id,archivada:true,ya_archivada:true,no_leida:archived.no_leida}};
       } finally { await archived.page.close(); }
     }
     before=initial.no_leida;
-    if (before===null) return {status:'archive_not_started',executed:false,diagnostic:{code:'program_error',phase:'prepare'},message:'No se pudo comprobar el estado de lectura; no se archivó.'};
+    if (before===null) return notStarted('No se pudo comprobar el estado de lectura.');
     const row=initial.page.locator('[role=grid]:visible [role=row]').filter({has:initial.page.locator('[data-legacy-thread-id="'+id+'" i]')});
     if (await row.count()!==1) throw new Error('row_count');
     const box=row.locator('[role=checkbox]');
@@ -450,12 +466,14 @@ async function gmailArchive(context, id, evidence) {
     if (await box.getAttribute('aria-checked')!=='true') throw new Error('selection');
     const selected=await initial.page.evaluate(()=>{const grid=[...document.querySelectorAll('[role=grid]')].find(n=>n.getClientRects().length);return [...grid.querySelectorAll('[role=row] [role=checkbox][aria-checked=true]')].filter(n=>n.getClientRects().length).length;});
     if (selected!==1) throw new Error('selection');
-    const archive=initial.page.locator('[role=button][aria-label="Archivar"]:visible, [role=button][aria-label="Archive"]:visible');
+    const labels=trash?['Borrar','Eliminar','Delete','Mover a la papelera','Move to Trash']:['Archivar','Archive'];
+    const archive=initial.page.locator(labels.map(label=>`[role=button][aria-label="${label}"]:visible, button[aria-label="${label}"]:visible`).join(', '));
     if (await archive.count()!==1 || await archive.getAttribute('aria-disabled')==='true') throw new Error('archive_control');
+    if (trash && await gmailAccount(initial.page)!==account) return notStarted('La cuenta cambió antes del traslado.');
     attempted=true;
     try { await archive.click({timeout:10000}); } catch {}
   } catch(error) {
-    if (!attempted) return {status:error.code==='authentication_required'?'authentication_required':'archive_not_started',executed:false,diagnostic:{code:programErrorCode(error),phase:'prepare'},message:'No se pudo preparar el archivo; no se archivó ningún mensaje.'};
+    if (!attempted) return { ...notStarted('No se pudo preparar el traslado de la conversación.'), ...(error.code==='authentication_required'?{status:'authentication_required'}:{}),diagnostic:{code:programErrorCode(error),phase:'prepare'} };
   } finally { if (initial && !attempted) await initial.page.close().catch(()=>{}); }
   // Si el clic perdió su respuesta, solo se repiten observaciones, nunca el clic.
   try {
@@ -464,12 +482,13 @@ async function gmailArchive(context, id, evidence) {
     let inbox,archived;
     try {
       inbox=await gmailLocate(context,id,false);
-      if (inbox.found) continue;
-      archived=await gmailLocate(context,id,true);
-      if (archived.found && archived.no_leida===before) return {status:'ok',data:{id,archivada:true,ya_archivada:false,no_leida:archived.no_leida}};
+      if (inbox.found || (trash && await gmailAccount(inbox.page)!==account)) continue;
+      archived=await gmailLocate(context,id,destination);
+      if (archived.found && archived.no_leida===before && (!trash || await gmailAccount(archived.page)===account))
+        return {status:'ok',data:{id,...(trash?{en_papelera:true}:{archivada:true,ya_archivada:false}),no_leida:archived.no_leida}};
     } catch {} finally { await inbox?.page.close().catch(()=>{});await archived?.page.close().catch(()=>{}); }
   }
-  return {status:'result_uncertain',diagnostic:{code:'postcondition_failed',phase:'verify'},message:'No se pudo confirmar el archivo y el estado de lectura; no se repetirá automáticamente.'};
+  return {status:'result_uncertain',diagnostic:{code:'postcondition_failed',phase:'verify'},message:'No se pudo confirmar el destino y el estado de lectura; no se repetirá automáticamente.'};
   } finally { if (initial) await initial.page.close().catch(()=>{}); }
 }
 
@@ -852,10 +871,15 @@ function canComposeRead(fn) {
   return fn.workflow ? fn.read_only === true : observationOnly(fn);
 }
 function monitoringFields(fn) {
+  if (fn.batch?.tracking) return Object.keys(fn.batch.tracking.fields);
   if (fn.result_type === 'array' && fn.fields) return Object.keys(fn.fields);
   const collection = fn.workflow?.tracking?.collection;
   const read = fn.workflow?.steps.find(step => step.action === 'read' && step.name === collection);
   return Object.keys(read?.fields ?? {});
+}
+function monitoringTracking(fn) {
+  const tracking=fn.batch?.tracking;
+  return tracking ? {collection:tracking.collection,key:tracking.key,identity:'stable',coverage:'complete'} : fn.workflow?.tracking;
 }
 function guardedReadSteps(fn, manifest) {
   if (fn.transport === 'read_flow') {
@@ -936,7 +960,80 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       await pluginFs.rename(temporary, filename(record.manifest?.id || record.id));
     } finally { await pluginFs.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error; }); }
   }
-  async function execute(manifest, fn, args, evidence, signal, interaction, trace, screenshot) {
+  async function executeBatch(record,fn,args,request,signal,run) {
+    const {id,index}=request.batch;
+    const root=pluginPath.join(directory,'read-batches');
+    const digest=value=>pluginHash('sha256').update(JSON.stringify(value)).digest('hex');
+    const key=digest([request.scope??request.debug_scope??null,request.plugin_id,fn.name,id]);
+    const signature=digest([request.action,record.revision,record.manifest.origin,
+      Object.entries(args).sort(([left],[right])=>left.localeCompare(right))]);
+    const file=position=>pluginPath.join(root,`${key}-${position}.json`);
+    const read=async position=>{
+      const filename=file(position);
+      const info=await pluginFs.lstat(filename).catch(error=>{
+        if(error.code==='ENOENT') return null;
+        throw error;
+      });
+      if (!info) return null;
+      if (!info.isFile() || info.size>PLUGIN_LIMIT) pluginFail('plugin_storage_error');
+      return JSON.parse(await pluginFs.readFile(filename,'utf8'));
+    };
+    const stop=status=>({status,executed:false,batch:{id,index,complete:false}});
+    const lock=pluginPath.join(root,key);
+    if (activeReadBatches.has(lock)) return stop('batch_busy');
+    activeReadBatches.add(lock);
+    try {
+      await prepare();
+      await pluginFs.mkdir(root,{mode:0o700}).catch(error=>{if(error.code!=='EEXIST') throw error;});
+      if (!(await pluginFs.lstat(root)).isDirectory()) pluginFail('plugin_storage_error');
+      const existing=await read(index);
+      if (existing) return existing.signature===signature ? existing.result : stop('batch_conflict');
+      if (index===0) {
+        const cutoff=Date.now()-7*24*60*60*1000;
+        const entries=(await pluginFs.readdir(root)).filter(name=>/^[a-f0-9]{64}-\d{1,2}\.json$/u.test(name));
+        // Mantener completo un lote activo aunque su primera página tenga más de siete días.
+        const old=[];
+        const recent=new Set();
+        for (const name of entries) {
+          const modified=await pluginFs.stat(pluginPath.join(root,name)).catch(error=>{
+            if(error.code==='ENOENT') return null;
+            throw error;
+          });
+          if (modified?.mtimeMs>=cutoff) recent.add(name.slice(0,64));
+          else old.push(name);
+        }
+        for (const name of old) if (!recent.has(name.slice(0,64)))
+          await pluginFs.unlink(pluginPath.join(root,name)).catch(error=>{if(error.code!=='ENOENT') throw error;});
+      }
+      const history=await Promise.all(Array.from({length:index},(_,position)=>read(position)));
+      if (history.some(item=>!item || item.result.batch.complete)) return stop('batch_out_of_order');
+      if (history.some(item=>item.signature!==signature)) return stop('batch_conflict');
+      const initial={cursor:args[fn.batch.cursor_parameter],offset:0};
+      const progress=history.at(-1)?.checkpoint.next??initial;
+      if (fn.batch.cursor_parameter && pluginArguments(fn,{...args,[fn.batch.cursor_parameter]:progress.cursor}))
+        return stop('batch_cursor_invalid');
+      const {checkpoint,...result}=await run(progress);
+      if (result.status!=='ok') return {...result,batch:{id,index,complete:false}};
+      if (signal?.aborted) return stop('cancelled');
+      const seen=new Set(history.flatMap(item=>item.checkpoint.identities));
+      if (checkpoint.identities.some(identity=>seen.has(identity))) return stop('batch_source_changed');
+      const next=checkpoint.next;
+      if (next?.offset===0 && [initial,...history.map(item=>item.checkpoint.next)].some(item=>item.cursor===next.cursor))
+        return stop('batch_source_changed');
+      if (next && index===99) return stop('batch_limit');
+      result.batch={id,index,complete:next===null,next_index:next ? index+1 : null,
+        batch_count:checkpoint.identities.length,total_count:seen.size+checkpoint.identities.length};
+      const temporary=pluginPath.join(root,`.${pluginUUID()}.tmp`);
+      const body=JSON.stringify({signature,checkpoint,result});
+      if (Buffer.byteLength(body)>PLUGIN_LIMIT) return stop('response_too_large');
+      try {
+        await pluginFs.writeFile(temporary,body,{mode:0o600,flag:'wx',flush:true});
+        await pluginFs.link(temporary,file(index));
+      } finally { await pluginFs.unlink(temporary).catch(error=>{if(error.code!=='ENOENT') throw error;}); }
+      return result;
+    } finally { activeReadBatches.delete(lock); }
+  }
+  async function execute(manifest, fn, args, evidence, signal, interaction, trace, screenshot, progress) {
     if (fn.transport==='read_flow') return executeReadFlow(fn,args,async (name,values)=>{
       const child=manifest.functions.find(item=>item.name===name);
       if (!child || child.transport==='read_flow' || !canComposeRead(child) || pluginArguments(child,values)) return {status:'execution_failed',diagnostic:{code:'program_error'}};
@@ -945,7 +1042,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       const result=await execute(manifest,child,values,undefined,signal,interaction,trace,screenshot);
       if (child.transport==='sequence' && child.read_only===true && result.status==='ok' && Object.values(result.data?.reads || {}).some(read=>read.truncated===true)) result.truncated=true;
       return result;
-    },signal);
+    },signal,progress);
     const target = pluginTarget(manifest, fn, args);
     screenshot?.target(target);
     let context;
@@ -987,7 +1084,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     if (fn.transport === 'program') {
       return executeProgram(context, manifest, fn, args, signal);
     }
-    if (fn.transport === 'gmail_archive') return gmailArchive(context,args.id,evidence);
+    if (['gmail_archive','gmail_trash'].includes(fn.transport)) return gmailMove(context,args.id,evidence,fn.transport==='gmail_trash');
     if (fn.transport === 'gmail_importance') return gmailImportance(context,args.id);
     if (fn.transport === 'gmail_print') {
       let response, page;
@@ -1234,7 +1331,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       const invalid = pluginArguments(fn, args);
       if (invalid) return { ...invalid, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision };
       if (fn.transport === 'gmail_inbox' && args.consulta !== undefined && (typeof args.consulta !== 'string' || !args.consulta.trim() || args.consulta.length > 1000)) return {status:'invalid_arguments',executed:false};
-      if ((fn.transport === 'gmail_print' && !/^[a-f0-9]{1,128}$/i.test(args.id)) || (['gmail_archive','gmail_importance'].includes(fn.transport) && !/^[a-f0-9]{1,16}$/i.test(args.id))) return {status:'invalid_arguments',executed:false,message:'La identidad de la conversación de Gmail no es válida.'};
+      if ((fn.transport === 'gmail_print' && !/^[a-f0-9]{1,128}$/i.test(args.id)) || (['gmail_archive','gmail_trash','gmail_importance'].includes(fn.transport) && !/^[a-f0-9]{1,16}$/i.test(args.id))) return {status:'invalid_arguments',executed:false,message:'La identidad de la conversación de Gmail no es válida.'};
       if (request.action === 'gmail_evidence' || request.action === 'gmail_review') {
         if (fn.transport !== 'gmail_archive') return {status:'inconclusive'};
         let context=await getContext();
@@ -1243,7 +1340,23 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return request.action==='gmail_evidence' ? gmailEvidence(context,args.id) : gmailReview(context,request.gmail_evidence);
       }
       if (request.action !== 'verify' && !(request.action === 'preflight' && request.operation === 'verify') && record.verified[fn.name]?.revision !== record.revision) return { status: 'verification_required', executed: false };
-      if (['prepare','preflight','inspect_read'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(request.action === 'prepare' ? { monitoring_fields: monitoringFields(fn), monitoring_tracking: fn.workflow?.tracking } : {}), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
+      const observedHash=request.observed_body_hash;
+      const bodyReader=observedHash === undefined ? null : record.manifest.functions.find(reader =>
+        reader.transport === 'gmail_print' && record.verified[reader.name]?.revision === record.revision);
+      if (observedHash !== undefined && (
+        !['run','preflight'].includes(request.action) || !['gmail_archive','gmail_trash'].includes(fn.transport) ||
+        typeof observedHash !== 'string' || !/^[a-f0-9]{64}$/u.test(observedHash) || !bodyReader
+      )) return {status:'invalid_arguments',executed:false};
+      const batch=request.batch ?? (request.monitoring_page===true && fn.batch?.tracking
+        ? {id:pluginUUID().replaceAll('-',''),index:0} : undefined);
+      const preparingTracking=request.action==='prepare' && fn.batch?.tracking;
+      if (!preparingTracking && (fn.batch || batch !== undefined)) {
+        if (!fn.batch || !pluginObject(batch) || typeof batch.id!=='string' || !/^[a-f0-9]{32}$/u.test(batch.id) ||
+            !Number.isSafeInteger(batch.index) || batch.index<0 || batch.index>=100)
+          return {status:fn.batch && batch===undefined?'batch_required':'invalid_arguments',executed:false};
+        if (['prepare','inspect_read'].includes(request.action)) return {status:'batch_required',executed:false};
+      }
+      if (['prepare','preflight','inspect_read'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(request.action === 'prepare' ? { monitoring_fields: monitoringFields(fn), monitoring_tracking: monitoringTracking(fn), monitoring_batch: !!fn.batch?.tracking } : {}), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
       let result;
       const interaction={started:false};
       const screenshotMode = request.screenshot ?? 'on_failure';
@@ -1251,7 +1364,18 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         ? screenshotMode : null;
       const screenshot = deliveryMode || request.debug_failure || request.retain_failure_page
         ? candidateScreenshot(deliveryMode, signal, request) : null;
-      try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction, request.debug_capture, screenshot); }
+      try {
+        if (bodyReader) {
+          const fresh=await execute(record.manifest, bodyReader, {id:args.id}, undefined, signal, {started:false});
+          const body=fresh.data?.texto;
+          if (signal?.aborted || fresh.status !== 'ok' || typeof body !== 'string' ||
+              pluginHash('sha256').update(JSON.stringify(body)).digest('hex') !== observedHash)
+            return {status:'message_changed',executed:false,input_started:false,
+              diagnostic:{code:'program_error',phase:'prepare'}};
+        }
+        const run=progress=>execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction, request.debug_capture, screenshot, progress);
+        result=fn.batch ? await executeBatch(record,fn,args,{...request,batch},signal,run) : await run();
+      }
       catch (error) {
         if (error.code === 'invalid_plugin_arguments') throw error;
         result = fn.transport === 'program' ? { status: 'result_uncertain', message: 'El bloque pudo realizar cambios antes de fallar. Comprueba el resultado antes de repetirlo.' } : { status: error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed' };
@@ -1267,12 +1391,12 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if (!result.diagnostic && result.status === 'timeout') {
         result.diagnostic={code:'timeout',phase:fn.transport === 'sequence' ? 'action' : 'read'};
       }
-      if (request.action === 'verify') {
+      if (request.action === 'verify' && (!fn.batch || (result.status==='ok' && result.batch.complete))) {
         delete record.verified[fn.name];
         if (result.status === 'ok' && !(fn.workflow && result.truncated)) record.verified[fn.name] = { verified_at: new Date().toISOString(), revision: record.revision };
         await store(record);
       }
-      return { ...result, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision };
+      return { ...result, ...(fn.batch?.tracking && result.status==='ok' ? {tracking:monitoringTracking(fn)} : {}), plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision };
     },
   };
 }

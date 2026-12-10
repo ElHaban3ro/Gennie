@@ -139,6 +139,7 @@ fn failure_detail(diagnostic: &Value) -> Option<String> {
                 "reference_missing",
                 "read_limit",
                 "working_limit",
+                "confirmation_precondition",
                 "postcondition_failed",
             ][..],
         ),

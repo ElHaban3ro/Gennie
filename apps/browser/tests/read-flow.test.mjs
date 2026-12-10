@@ -39,3 +39,35 @@ test('referencias ausentes y presupuestos no se convierten en datos vacíos corr
   const large=await executeReadFlow(flow(),{},async name=>name==='list'?{status:'ok',data:{items:[{id:'a'}]}}:{status:'ok',data:'x'.repeat(100001)});
   assert.equal(large.status,'response_too_large');assert.equal(large.data,undefined);
 });
+
+test('divide los 52 cuerpos del patrón del trabajo 104 y conserva un cursor verificable',async()=>{
+  const fn=flow();
+  fn.calls[1].foreach.max_items=8;
+  fn.batch={step:'details',identity:'/id',cursor_parameter:'page',next:{from:'/steps/list/data/next'}};
+  const pages=[Array.from({length:50},(_,i)=>({id:String(i+1)})),[{id:'51'},{id:'52'}]];
+  const call=async(name,args)=>name==='list'
+    ? {status:'ok',data:{items:pages[args.page-1],next:args.page<2}}
+    : {status:'ok',data:'x'.repeat(11000)};
+  fn.calls[0].arguments.page={from:'/input/page'};
+  let progress={cursor:1,offset:0}, ids=[];
+  for(let i=0;i<8;i++){
+    const result=await executeReadFlow(fn,{page:1},call,undefined,progress);
+    assert.equal(result.status,'ok');
+    ids.push(...result.checkpoint.identities);
+    progress=result.checkpoint.next;
+  }
+  assert.equal(progress,null);
+  assert.deepEqual(ids,pages.flat().map(item=>item.id));
+});
+
+test('reduce el lote por tamaño y mantiene el punto donde retomar',async()=>{
+  const fn=flow();
+  fn.batch={step:'details',identity:'/id'};
+  const invoke=async(name,args)=>name==='list'
+    ? {status:'ok',data:{items:[{id:'a'},{id:'b'}]}}
+    : {status:'ok',data:args.id.repeat(60000)};
+  const first=await executeReadFlow(fn,{},invoke,undefined,{offset:0});
+  assert.deepEqual(first.checkpoint.identities,['a']);
+  const second=await executeReadFlow(fn,{},invoke,undefined,first.checkpoint.next);
+  assert.deepEqual(second.checkpoint,{identities:['b'],next:null});
+});

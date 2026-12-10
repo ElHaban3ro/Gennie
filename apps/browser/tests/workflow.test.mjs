@@ -16,6 +16,32 @@ const fn = (steps, extra) => ({ name: 'read_all', description: 'Consulta las vis
 });
 const manifest = (origin, functions) => ({ id: 'workspace', name: 'Área de trabajo', origin, functions });
 
+test('una fila ausente al abrir la página no confirma que se movió a Papelera', async () => {
+  const origin='https://example.com';
+  const recipe=fn([{action:'click',selector:'button.trash'}],{
+    confirm:{selector:'.target-row',state:'hidden'},
+  });
+  recipe.read_only=false;
+  const page={
+    url:()=>origin+recipe.path, on(){}, route:async()=>{}, close:async()=>{}, goto:async()=>{},
+    locator:()=>({
+      first(){return this;},waitFor:async()=>{},isVisible:async()=>false,
+      click:async()=>assert.fail('No debe pulsar Papelera sin evidencia inicial'),
+    }),
+  };
+  const result=await executeWorkflow({newPage:async()=>page},origin+recipe.path,
+    manifest(origin,[recipe]),recipe,{});
+  assert.equal(result.status,'confirmation_precondition');
+  assert.equal(result.input_started,false);
+  assert.equal(result.diagnostic.phase,'prepare');
+  recipe.workflow.confirm.state='detached';
+  const detachedPage={...page,locator:()=>({...page.locator(),count:async()=>0})};
+  const detached=await executeWorkflow({newPage:async()=>detachedPage},origin+recipe.path,
+    manifest(origin,[recipe]),recipe,{});
+  assert.equal(detached.status,'confirmation_precondition');
+  assert.equal(detached.executed,false);
+});
+
 test('workflow rechaza escrituras en consulta, destinos ajenos y variables sin contexto', () => {
   for (const step of [
     { action: 'press', selector: 'button', key: 'Enter' },

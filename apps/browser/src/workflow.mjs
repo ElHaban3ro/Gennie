@@ -439,7 +439,22 @@ export async function executeWorkflow(context, target, manifest, fn, args, signa
     ensureActive();
     page = await register('main');
     await navigate(target, flow.ready);
-    if (flow.confirm && await check(flow.confirm)) return { status: 'already_satisfied', executed: false };
+    let confirmedAtStartup=false;
+    if (flow.confirm) {
+      startupTabs.add(page);
+      try { confirmedAtStartup=await check(flow.confirm); }
+      finally { startupTabs.delete(page); }
+    }
+    if (confirmedAtStartup) {
+      if (['hidden','detached'].includes(flow.confirm.state)) {
+        return {
+          status:'confirmation_precondition', executed:false, input_started:false,
+          diagnostic:{code:'postcondition_failed',phase:'prepare',cause:'confirmation_precondition'},
+          message:'La condición de ausencia ya se cumplía antes de actuar. Busca la identidad exacta en la vista de origen y confirma el efecto en la vista de destino.',
+        };
+      }
+      return {status:'already_satisfied',executed:false,input_started:false};
+    }
     await run(flow.steps);
     if (flow.confirm) { phase = 'verify'; stepAction = undefined; await wait(flow.confirm); }
     ensureActive();

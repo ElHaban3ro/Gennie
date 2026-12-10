@@ -838,6 +838,41 @@ impl Controller {
         self.0.store.list()
     }
     /// Propaga el contexto del consumidor a ejecuciones web y MCP.
+    pub fn observe_web_page(
+        &self,
+        plugin: &str,
+        function: &str,
+        revision: u64,
+        arguments: &Value,
+        prior: Option<(&str, u64)>,
+    ) -> Result<Value> {
+        self.check()?;
+        let mut request = json!({
+            "method": "plugin_run", "action": "run", "plugin_id": plugin,
+            "function_name": function, "expected_revision": revision, "arguments": arguments,
+        });
+        if let Some((id, index)) = prior {
+            request["batch"] = json!({"id":id,"index":index});
+        } else {
+            request["monitoring_page"] = json!(true);
+        }
+        self.0.browser.automate(request)
+    }
+    pub fn run_observed_gmail_action(
+        &self,
+        plugin: &str,
+        function: &str,
+        revision: u64,
+        arguments: &Value,
+        body_hash: &str,
+    ) -> Result<Value> {
+        self.check()?;
+        self.0.browser.automate(json!({
+            "method":"plugin_run","action":"run","plugin_id":plugin,
+            "function_name":function,"expected_revision":revision,"arguments":arguments,
+            "observed_body_hash":body_hash,
+        }))
+    }
     pub fn request_with_context(
         &self,
         request: Value,
@@ -1025,6 +1060,7 @@ fn ready_assignment_function<'a>(
                 | "gmail_inbox"
                 | "gmail_print"
                 | "gmail_archive"
+                | "gmail_trash"
                 | "gmail_importance"
                 | "linkedin_conversations"
                 | "linkedin_notifications" => "web",

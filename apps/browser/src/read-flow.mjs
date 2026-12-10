@@ -1,4 +1,5 @@
 // Composición acotada de lecturas: sin código del modelo ni dependencias recursivas.
+import {createHash as flowHash} from 'node:crypto';
 const flowObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const flowId = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
 function flowInvalid() { throw Object.assign(new Error('invalid_plugin'), {code:'invalid_plugin'}); }
@@ -49,6 +50,29 @@ export function validateReadFlow(manifest, fn, readable) {
     if (!flowId(key)) flowInvalid();
     reference(value,false,true);
   }
+  if (fn.batch !== undefined) {
+    const batch=fn.batch;
+    flowKeys(batch,['step','identity','cursor_parameter','next','tracking'],['step','identity']);
+    const iterations=fn.calls.filter(call=>call.foreach!==undefined);
+    if (iterations.length!==1 || iterations[0].name!==batch.step || fn.calls.at(-1)!==iterations[0]) flowInvalid();
+    flowTokens(batch.identity);
+    if ((batch.cursor_parameter===undefined)!==(batch.next===undefined)) flowInvalid();
+    if (batch.next!==undefined) {
+      if (!used.has(batch.cursor_parameter)) flowInvalid();
+      reference(batch.next,false,true);
+      if (batch.next.optional===true) flowInvalid();
+    }
+    if (batch.tracking!==undefined) {
+      const tracking=batch.tracking;
+      flowKeys(tracking,['collection','key','fields'],['collection','key','fields']);
+      if (!flowId(tracking.collection) || !flowId(tracking.key) || !flowObject(tracking.fields) ||
+          Object.keys(tracking.fields).length>20 || !Object.hasOwn(tracking.fields,tracking.key) ||
+          fn.output[tracking.collection]?.from!==`/steps/${batch.step}/data`) flowInvalid();
+      for (const [field,pointer] of Object.entries(tracking.fields)) {
+        if (!flowId(field) || !['item','data'].includes(flowTokens(pointer)[0])) flowInvalid();
+      }
+    }
+  }
   if (Object.keys(fn.parameters).some(key=>!used.has(key))) flowInvalid();
 }
 export function readDefinitionSignature(manifest, fn) {
@@ -67,9 +91,24 @@ function flowValue(reference, scope) {
   }
   return value;
 }
-export async function executeReadFlow(fn, args, invoke, signal) {
+export async function executeReadFlow(fn, args, invoke, signal, progress) {
   const checked=structuredClone(fn), scope={input:structuredClone(args),steps:Object.create(null)};
+  const batch=progress && checked.batch;
+  if (batch?.cursor_parameter && progress.cursor !== undefined) scope.input[batch.cursor_parameter]=progress.cursor;
+  let inventory, identities, next;
   let count=0, active=null, flowStep, itemIndex, stage='reference', truncated=false;
+  const output=()=>{
+    const data=Object.fromEntries(Object.entries(checked.output).map(([key,value])=>[key,flowValue(value,scope)]).filter(([,value])=>value!==undefined));
+    const tracking=batch?.tracking;
+    if (tracking) {
+      data[tracking.collection]=data[tracking.collection].map(row=>{
+        const fields=Object.fromEntries(Object.entries(tracking.fields).map(([key,from])=>[key,flowValue({from},row)]));
+        if (fields[tracking.key]!==flowValue({from:batch.identity},row.item)) throw new Error('tracking_identity');
+        return fields;
+      });
+    }
+    return data;
+  };
   const failure=(status='execution_failed',extra={})=>({status,diagnostic:{code:'program_error',phase:'read',stage,
     step_name:active,flow_step:flowStep,item_index:itemIndex,...extra},message:'No se completó la composición de lecturas.'});
   const call=async (step,item)=>{
@@ -94,21 +133,62 @@ export async function executeReadFlow(fn, args, invoke, signal) {
         stage='reference';
         const items=flowValue({from:step.foreach.from},scope);
         if (!Array.isArray(items)) throw new Error('collection_required');
-        const selected=items.slice(0,step.foreach.max_items), data=[];
+        const offset=batch ? progress.offset : 0;
+        const selected=items.slice(offset,offset+step.foreach.max_items), data=[];
+        let keys;
+        if (batch) {
+          keys=items.map(item=>flowValue({from:batch.identity},item));
+          if (keys.some(key=>typeof key!=='string' || !key || key.length>256) || new Set(keys).size!==keys.length)
+            return failure('batch_identity_invalid');
+          inventory=flowHash('sha256').update(JSON.stringify(keys)).digest('hex');
+          if (offset>items.length || (offset>0 && progress.inventory!==inventory)) return failure('batch_source_changed');
+        }
+        const state={data,input_count:items.length,processed_count:0,limited:true};
+        scope.steps[step.name]=state;
         for (const [index,item] of selected.entries()) {
           itemIndex=index+1;
           data.push({item,data:await call(step,item)});
+          state.processed_count=data.length;
+          state.limited=offset+data.length<items.length;
+          if (batch) {
+            if (truncated) return failure('batch_truncated');
+            stage='output';
+            if (Buffer.byteLength(JSON.stringify(output()))>100000) {
+              if (data.length===1) return failure('response_too_large');
+              data.pop();
+              state.processed_count=data.length;
+              state.limited=true;
+              break;
+            }
+          }
           if (Buffer.byteLength(JSON.stringify(data))>1024*1024) throw new Error('working_limit');
         }
-        scope.steps[step.name]={data,input_count:items.length,processed_count:selected.length,limited:selected.length<items.length};
+        state.limited=offset+data.length<items.length;
+        if (batch) {
+          identities=keys.slice(offset,offset+data.length);
+          if (state.limited) next={...progress,offset:offset+data.length,inventory};
+        }
       }
       if (Buffer.byteLength(JSON.stringify(scope.steps))>1024*1024) throw new Error('working_limit');
     }
     if (signal?.aborted) return {status:'cancelled'};
     stage='output';
     flowStep=itemIndex=undefined;
-    const data=Object.fromEntries(Object.entries(checked.output).map(([key,value])=>[key,flowValue(value,scope)]).filter(([,value])=>value!==undefined));
+    const data=output();
     if (Buffer.byteLength(JSON.stringify(data))>100000) return failure('response_too_large');
+    if (batch) {
+      if (truncated) return failure('batch_truncated');
+      if (!next && batch.next) {
+        const value=flowValue(batch.next,scope);
+        if (value!==null && value!==false) {
+          const cursor=value===true && Number.isSafeInteger(progress.cursor) ? progress.cursor+1 : value;
+          if (!(Number.isSafeInteger(cursor) || (typeof cursor==='string' && cursor.length>0 && cursor.length<=4000)) ||
+              cursor===progress.cursor) return failure('batch_cursor_invalid');
+          next={cursor,offset:0};
+        }
+      }
+      return {status:'ok',data,truncated:false,checkpoint:{identities,next:next??null}};
+    }
     return {status:'ok',data,truncated};
   } catch (error) {
     if (error.code==='cancelled' || signal?.aborted) return {status:'cancelled'};

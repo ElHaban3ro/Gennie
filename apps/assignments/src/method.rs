@@ -113,7 +113,7 @@ pub fn resolve(d: &Document, catalogue: &[Value]) -> Option<Value> {
     let routes: Vec<Value> = method.functions.iter().map(|name| {
         let function = functions.and_then(|fs| fs.iter().find(|f| f["name"] == *name));
         let route = match function.and_then(|f| f["transport"].as_str()) {
-            Some("http") => Some(Route::Http), Some("page" | "observe" | "sequence" | "read_flow" | "gmail_inbox" | "gmail_print" | "gmail_archive" | "gmail_importance" | "linkedin_conversations" | "linkedin_notifications") => Some(Route::Web), _ => None,
+            Some("http") => Some(Route::Http), Some("page" | "observe" | "sequence" | "read_flow" | "gmail_inbox" | "gmail_print" | "gmail_archive" | "gmail_trash" | "gmail_importance" | "linkedin_conversations" | "linkedin_notifications") => Some(Route::Web), _ => None,
         };
         let allowed = route.as_ref().is_some_and(|r| authorization.allowed_routes.contains(r));
         let verified = revision.as_u64().is_some_and(|r| r>0)

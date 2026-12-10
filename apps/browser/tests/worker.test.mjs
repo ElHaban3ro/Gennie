@@ -246,6 +246,51 @@ test('snapshot distingue nombre calculado de atributos DOM sin exponer valores',
   assert.equal((await browser.dispatch({method:'click',target:control.ref})).ok,true);
 });
 
+test('Archivo y Papelera mueven la conversación exacta mediante Chromium', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire}=await import('node:module');
+  const {createWebPlugins}=await import('../src/plugins.mjs');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-gmail-move-fixture-'));
+  const browser=await chromium.launch({headless:true,executablePath:path.join(runtime,'Gennie Web.app/Contents/MacOS/Google Chrome for Testing')});
+  t.after(async()=>{await browser.close();await rm(root,{recursive:true,force:true});});
+  const context=await browser.newContext();
+  const moved=[];
+  await context.exposeBinding('recordMove',(_,id,destination)=>{moved.push([id,destination]);});
+  await context.route('**/*',route=>{
+    assert.equal(new URL(route.request().url()).origin,'https://mail.google.com');
+    assert.equal(route.request().method(),'GET');
+    return route.fulfill({contentType:'text/html; charset=utf-8',body:`
+      <a href="https://accounts.google.com/" aria-label="Cuenta de Google: fixture@example.com">Cuenta</a>
+      <main role="main"></main><script>
+      const query=decodeURIComponent(location.hash.slice(8));
+      const id=BigInt(query.match(/threadid:(\\d+)/)[1]).toString(16);
+      const scope=query.startsWith('in:trash ')?'trash':query.startsWith('in:inbox ')?'inbox':'archive';
+      const main=document.querySelector('main');
+      if ((localStorage.getItem(id)||'inbox')!==scope) main.textContent='No hay mensajes que coincidan con tus criterios';
+      else {
+        main.innerHTML='<div role="grid"><div role="row" class="zE"><span data-legacy-thread-id="'+id+'">Prueba</span><button role="checkbox" aria-checked="false">Seleccionar</button></div></div>';
+        if(scope==='inbox') main.insertAdjacentHTML('afterbegin','<button aria-label="Archivar">Archivar</button><button aria-label="Borrar">Borrar</button>');
+        const box=main.querySelector('[role=checkbox]');
+        box.onclick=()=>box.setAttribute('aria-checked','true');
+        for(const [label,destination] of [['Archivar','archive'],['Borrar','trash']]){
+          const control=main.querySelector('[aria-label="'+label+'"]');
+          if(control) control.onclick=()=>{if(box.getAttribute('aria-checked')==='true'){localStorage.setItem(id,destination);window.recordMove(id,destination);}};
+        }
+      }
+      </script>`});
+  });
+  const plugins=createWebPlugins({directory:root,getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'fixture_moves',name:'Gmail ficticio',origin:'https://mail.google.com',
+    functions:['archive','trash'].map(name=>({name,description:'Mover conversación',parameters:{id:'string'},
+      transport:'gmail_'+name,path:'/mail/u/0/',result_type:'object'}))};
+  assert.equal((await plugins.dispatch({action:'save',expected_revision:0,manifest})).status,'saved');
+  const verify=(function_name,id)=>plugins.dispatch({action:'verify',plugin_id:manifest.id,expected_revision:1,function_name,arguments:{id}});
+  assert.deepEqual((await verify('archive','abc')).data,{id:'abc',archivada:true,ya_archivada:false,no_leida:true});
+  assert.deepEqual((await verify('trash','def')).data,{id:'def',en_papelera:true,no_leida:true});
+  assert.equal((await verify('trash','def')).status,'already_satisfied');
+  assert.deepEqual(moved,[['abc','archive'],['def','trash']]);
+});
+
 test('consulta controlada de Gmail conserva filtro, vacío explícito y paginación', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const {createRequire}=await import('node:module');
   const {createWebPlugins}=await import('../src/plugins.mjs');

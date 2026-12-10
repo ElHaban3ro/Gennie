@@ -326,9 +326,18 @@ impl Controller {
         if prepared["transport"] == "gmail_archive" {
             let mut observation = request.clone();
             observation["action"] = json!("gmail_evidence");
+            if let Some(fields) = observation.as_object_mut() {
+                fields.remove("observed_body_hash");
+            }
             let evidence = decode_response(session.request_with_context(&observation, context)?)?;
             if evidence["status"] == "ready" {
                 prepared["gmail_evidence"] = evidence;
+            } else if request["observed_body_hash"].is_string() {
+                return Ok((
+                    json!({"status":"archive_not_started","executed":false,
+                    "message":"No se pudo corroborar que la conversación siga en Recibidos."}),
+                    false,
+                ));
             }
         }
         context.check()?;

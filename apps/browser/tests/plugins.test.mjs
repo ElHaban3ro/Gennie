@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtemp, rm, readFile, readdir, stat, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -827,6 +828,100 @@ test('la lectura controlada de Gmail acepta paginación sin código arbitrario',
   for (const patch of [{origin:'https://example.com'},{functions:[{...manifest.functions[0],code:'await page.click("archive")'}]},{functions:[{...manifest.functions[0],path:'/mail/u/0/#spam'}]}]) assert.throws(()=>validateWebPlugin({...manifest,...patch}),{code:'invalid_plugin'});
 });
 
+test('trabajo 104: reanuda 52 conversaciones con el listado y la impresión de Gmail', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-job-104-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  const installed=process.env.GENNIE_TEST_JOB_104_MANIFEST;
+  const recorded=installed ? JSON.parse(await readFile(installed,'utf8')).manifest : null;
+  const list={name:'listar_recibidos',description:'Listar Recibidos',parameters:{pagina:'integer',consulta:'string'},
+    transport:'gmail_inbox',path:'/mail/u/0/',result_type:'object'};
+  const detail={name:'leer_impresion',description:'Leer cuerpo',parameters:{id:'string'},
+    transport:'gmail_print',path:'/mail/u/0/',result_type:'object'};
+  const batch={name:'leer_pagina_recibidos_desde',description:'Leer conversaciones',parameters:list.parameters,
+    transport:'read_flow',path:'/',result_type:'object',calls:[
+      {name:'recibidos',function:list.name,arguments:{pagina:{from:'/input/pagina'},consulta:{from:'/input/consulta'}}},
+      {name:'detalle',function:detail.name,arguments:{id:{from:'/item/id'}},foreach:{from:'/steps/recibidos/data/conversaciones',max_items:50}},
+    ],output:{detalle:{from:'/steps/detalle/data'}}};
+  const functions=[list,detail,batch].map(fn=>structuredClone(recorded?.functions.find(item=>item.name===fn.name) ?? fn));
+  const flow=functions[2];
+  flow.output=batch.output;
+  flow.calls.find(step=>step.name==='detalle').foreach.max_items=8;
+  flow.batch={step:'detalle',identity:'/id',cursor_parameter:'pagina',next:{from:'/steps/recibidos/data/siguiente'},
+    tracking:{collection:'detalle',key:'id',fields:{id:'/item/id',body:'/data/texto'}}};
+  const ids=Array.from({length:52},(_,i)=>(i+1).toString(16));
+  const detailCalls=[];
+  let rejectId=null, changed=false;
+  const context={
+    request:{get:async address=>{
+      const id=new URL(address).searchParams.get('th');
+      detailCalls.push(id);
+      return {status:()=>id===rejectId?403:200,headers:()=>({'content-type':'text/html'}),
+        body:async()=>Buffer.from('ficticio'),dispose:async()=>{}};
+    }},
+    newPage:async()=>{
+      let url='about:blank', page=0;
+      const marker={first:()=>marker,waitFor:async()=>{},getAttribute:async()=>ids[page*50]};
+      return {
+        url:()=>url, goto:async address=>{url=address;},close:async()=>{},route:async()=>{},locator:()=>marker,
+        waitForFunction:async()=>({jsonValue:async()=>({empty:false}),dispose:async()=>{}}),
+        getByRole:()=>({count:async()=>1,getAttribute:async()=>page?'true':null,click:async()=>{page++;}}),
+        evaluate:async()=>{
+          if(url==='about:blank') return 'x'.repeat(10900)+' Plazo. Se eliminarán los proyectos. Exporta una copia antes del cierre.';
+          const items=ids.slice(page*50,(page+1)*50);
+          if (changed && !page) items[0]='ff';
+          return {conversaciones:items.map(id=>({id})),siguiente:page===0};
+        },
+      };
+    },
+  };
+  const browser=()=>createWebPlugins({directory,getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  let plugins=browser();
+  const manifest={id:'job_104_fixture',name:'Recibidos de prueba',origin:'https://mail.google.com',functions};
+  assert.equal((await plugins.dispatch({action:'save',expected_revision:0,manifest})).status,'saved');
+  const request={method:'candidate',action:'verify',plugin_id:manifest.id,function_name:flow.name,expected_revision:1,
+    arguments:{consulta:'in:inbox after:1796400000 before:1796800000',pagina:1}};
+  const id='1234567890abcdef1234567890abcdef';
+  const verify=index=>plugins.dispatch({...request,batch:{id,index}});
+  assert.equal((await plugins.dispatch(request)).status,'batch_required');
+  assert.equal((await verify(1)).status,'batch_out_of_order');
+  const first=await verify(0);
+  assert.equal(first.status,'ok');
+  assert.equal(first.batch.complete,false);
+  assert.match(first.data.detalle[0].body,/Se eliminarán los proyectos. Exporta una copia/);
+  assert.deepEqual(first.tracking,{collection:'detalle',key:'id',identity:'stable',coverage:'complete'});
+  assert.equal((await plugins.dispatch({action:'get',plugin_id:manifest.id})).plugin.verified[flow.name],undefined);
+  plugins=browser();
+  assert.deepEqual(await verify(0),first);
+  assert.deepEqual(detailCalls,ids.slice(0,8));
+  changed=true;
+  assert.equal((await verify(1)).status,'batch_source_changed');
+  assert.deepEqual(detailCalls,ids.slice(0,8));
+  changed=false;
+  rejectId=ids[8];
+  assert.equal((await verify(1)).status,'access_denied');
+  rejectId=null;
+  const collected=first.data.detalle.map(item=>item.id);
+  for(let index=1;index<8;index++){
+    const result=await verify(index);
+    assert.equal(result.status,'ok',JSON.stringify(result.diagnostic));
+    assert.ok(Buffer.byteLength(JSON.stringify(result.data))<=100000);
+    collected.push(...result.data.detalle.map(item=>item.id));
+    assert.equal(result.batch.total_count,collected.length);
+    assert.equal(result.batch.complete,index===7);
+  }
+  assert.deepEqual(collected,ids);
+  assert.deepEqual(detailCalls,[...ids.slice(0,8),ids[8],...ids.slice(8)]);
+  assert.equal((await plugins.dispatch({action:'get',plugin_id:manifest.id})).plugin.verified[flow.name].revision,1);
+  const prepared=await plugins.dispatch({...request,action:'prepare'});
+  assert.equal(prepared.status,'ready');
+  assert.equal(prepared.monitoring_batch,true);
+  assert.deepEqual(prepared.monitoring_fields,['id','body']);
+  const newScan=await plugins.dispatch({...request,action:'run',monitoring_page:true});
+  assert.equal(newScan.status,'ok');
+  assert.equal(newScan.batch.index,0);
+  assert.notEqual(newScan.batch.id,id);
+});
+
 test('lectura de Gmail por impresión exige origen e identidad y no ejecuta código arbitrario', async t => {
   const directory=await mkdtemp(path.join(tmpdir(),'gennie-gmail-print-'));
   t.after(()=>rm(directory,{recursive:true,force:true}));
@@ -905,6 +1000,71 @@ test('consulta controlada de importancia de Gmail exige identidad y origen', () 
   assert.equal(validateWebPlugin(manifest).id,'gmail_importance');
   assert.throws(()=>validateWebPlugin({...manifest,origin:'https://example.com'}),{code:'invalid_plugin'});
   assert.throws(()=>validateWebPlugin({...manifest,functions:[{...manifest.functions[0],code:'return {};'}]}),{code:'invalid_plugin'});
+});
+
+test('Gmail verifica Archivo y Papelera por identidad y pulsa cada acción una sola vez', async t => {
+  const directory=await mkdtemp(path.join(tmpdir(),'gennie-gmail-move-'));
+  t.after(()=>rm(directory,{recursive:true,force:true}));
+  let location='inbox', action='trash', account='persona@example.com', selected=false, clicks=0, confirm=true;
+  let printed='Cuerpo original';
+  const context={request:{get:async()=>({
+    status:()=>200,headers:()=>({'content-type':'text/html'}),
+    body:async()=>Buffer.from(printed),dispose:async()=>{},
+  })},newPage:async()=>{
+    let url;
+    const box={count:async()=>1,getAttribute:async()=>String(selected),click:async()=>{selected=true;}};
+    return {
+      goto:async address=>{url=address;}, url:()=>url, waitForFunction:async()=>{}, close:async()=>{}, route:async()=>{},
+      evaluate:async (fn,id)=>{
+        if (fn.toString().includes('DOMParser')) return id;
+        if(id) {
+          const query=decodeURIComponent(url);
+          const scope=query.includes('#search/in:trash ')?'trash':query.includes('#search/in:inbox ')?'inbox':'archive';
+          return {found:scope===location,no_leida:true};
+        }
+        return fn.toString().includes('Google Account')?account:Number(selected);
+      },
+      locator(selector){
+        if(selector==='[role=grid]:visible [role=row]') return {filter:()=>({count:async()=>1,locator:()=>box})};
+        if(selector.startsWith('[data-legacy-thread-id=')) return {};
+        assert.ok(selector.includes(action==='trash'?'aria-label="Borrar"':'aria-label="Archivar"'));
+        assert.ok(!selector.includes('Eliminar definitivamente'));
+        return {count:async()=>1,getAttribute:async()=>null,click:async()=>{
+          clicks++;
+          if(confirm) location=action;
+        }};
+      },
+    };
+  }};
+  const plugins=createWebPlugins({directory,getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  const manifest={id:'move',name:'Gmail',origin:'https://mail.google.com',functions:['trash','archive'].map(name=>({
+    name,description:'Mover una conversación',parameters:{id:'string'},transport:'gmail_'+name,path:'/mail/u/0/',result_type:'object',
+  }))};
+  manifest.functions.push({
+    name:'read',description:'Leer conversación',parameters:{id:'string'},transport:'gmail_print',path:'/mail/u/0/',result_type:'object',
+  });
+  assert.equal((await plugins.dispatch({action:'save',expected_revision:0,manifest})).status,'saved');
+  const verify=function_name=>plugins.dispatch({action:'verify',plugin_id:'move',function_name,expected_revision:1,arguments:{id:'abcdef'}});
+  assert.deepEqual((await verify('trash')).data,{id:'abcdef',en_papelera:true,no_leida:true});
+  assert.equal((await verify('read')).status,'ok');
+  const hash=createHash('sha256').update(JSON.stringify(printed)).digest('hex');
+  const run=()=>plugins.dispatch({action:'run',plugin_id:'move',function_name:'trash',expected_revision:1,
+    arguments:{id:'abcdef'},observed_body_hash:hash});
+  assert.equal(clicks,1);
+  location='inbox'; selected=false; printed='Cuerpo con mensaje nuevo';
+  const stale=await run();
+  assert.equal(stale.status,'message_changed');
+  assert.equal(stale.executed,false);
+  assert.equal(clicks,1);
+  printed='Cuerpo original';
+  assert.equal((await run()).status,'ok');
+  assert.equal(clicks,2);
+  selected=false; location='inbox'; action='archive';
+  assert.deepEqual((await verify('archive')).data,{id:'abcdef',archivada:true,ya_archivada:false,no_leida:true});
+  assert.equal(clicks,3);
+  selected=false; location='inbox'; action='trash'; confirm=false;
+  assert.equal((await verify('trash')).status,'result_uncertain');
+  assert.equal(clicks,4);
 });
 
 test('evidencia de Gmail exige misma cuenta y estado de lectura para confirmar archivo', async t => {
