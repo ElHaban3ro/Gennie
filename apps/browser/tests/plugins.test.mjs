@@ -6,7 +6,7 @@ import path from 'node:path';
 import { createWebPlugins, validateWebPlugin } from '../src/plugins.mjs';
 import { debugRecorder } from '../src/worker.mjs';
 
-test('una prueba de candidato solo captura al pedirlo y no repite la interacción', async t => {
+test('una prueba de candidato captura por defecto solo si falla y no repite la interacción', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'gennie-candidate-screenshot-'));
   t.after(() => rm(root, {recursive:true, force:true}));
   let fail = false, captures = 0, clicks = 0, closes = 0;
@@ -40,16 +40,20 @@ test('una prueba de candidato solo captura al pedirlo y no repite la interacció
   }});
   const request = {method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',
     expected_revision:1,program_allowed:true};
-  assert.equal((await plugins.dispatch(request)).image, undefined);
-  const success = await plugins.dispatch({...request,screenshot:'on_failure'});
+  const success = await plugins.dispatch(request);
   assert.equal(success.status,'ok');
   assert.equal(success.screenshot_status,'not_needed');
+  assert.equal(success.image,undefined);
   assert.equal(captures,0);
   fail = true;
-  const failed = await plugins.dispatch({...request,screenshot:'on_failure'});
+  const failed = await plugins.dispatch(request);
   assert.equal(failed.status,'result_uncertain');
   assert.equal(failed.screenshot_status,'captured');
   assert.deepEqual(failed.image,{data:'/9j/2Q==',mime_type:'image/jpeg'});
+  const disabled = await plugins.dispatch({...request,screenshot:'off'});
+  assert.equal(disabled.status,'result_uncertain');
+  assert.equal(disabled.image,undefined);
+  assert.equal(captures,1);
   fail = false;
   const shown = await plugins.dispatch({...request,screenshot:'on_result'});
   assert.equal(shown.status,'ok');
@@ -98,7 +102,7 @@ test('diagnóstico registra cada paso y captura un timeout antes de cerrar la re
     id:'fixture',name:'Prueba',origin:'https://example.com',functions:[fn],
   }});
   const request = { method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',
-    expected_revision:1,program_allowed:true,debug_scope:'chat:fixture',debug_attempt:953 };
+    expected_revision:1,program_allowed:true,debug_scope:'chat:fixture',debug_attempt:953,screenshot:'off' };
   const running = plugins.dispatch({...request,debug_capture:debugRecorder(directory,request)});
   await navigationStarted;
   try {
@@ -202,6 +206,7 @@ test('timeout de extracción identifica la fase sin exponer detalles privados', 
   await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Prueba',origin:'https://example.com',functions:[{name:'read',description:'Prueba',parameters:{},transport:'page',path:'/',selector:'main',ready_selector:'[role="textbox"]',result_type:'string'}]}});
   const result=await plugins.dispatch({action:'verify',plugin_id:'fixture',function_name:'read',expected_revision:1,arguments:{}});
   assert.equal(result.status,'timeout');assert.equal(result.diagnostic.code,'timeout');assert.equal(result.diagnostic.phase,'read');assert.equal(result.diagnostic.stage,'ready');assert.ok(!JSON.stringify(result).includes('PRIVATE_SELECTOR'));
+  assert.ok(result.diagnostic.timeout_ms > 0);
 });
 test('observa el detalle de LinkedIn abierto con el identificador canónico', async t => {
   const directory = await mkdtemp(path.join(tmpdir(), 'gennie-linkedin-detail-'));
@@ -834,6 +839,51 @@ test('lectura de Gmail por impresión exige origen e identidad y no ejecuta cód
   await plugins.dispatch({action:'save',expected_revision:0,manifest});
   const result=await plugins.dispatch({action:'preflight',operation:'verify',plugin_id:'gmail_read',function_name:'leer_conversacion',expected_revision:1,arguments:{id:'../x'}});
   assert.equal(result.status,'invalid_arguments');assert.equal(calls,0);
+});
+
+test('la lectura de impresión conserva el diagnóstico sin fotografiar la pestaña vacía', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'gennie-print-capture-'));
+  t.after(() => rm(directory, {recursive:true, force:true}));
+  let captures = 0, closed = false;
+  const page = {
+    url: () => 'about:blank',
+    isClosed: () => closed,
+    frames: () => [],
+    route: async () => {},
+    evaluate: async () => 'Texto de prueba',
+    screenshot: async () => { captures++; return Buffer.from([255,216,255,217]); },
+    close: async () => { closed = true; },
+  };
+  const context = {
+    request: {get: async () => ({
+      status: () => 200,
+      headers: () => ({'content-type':'text/html'}),
+      body: async () => Buffer.from('<div class="maincontent">Texto de prueba</div>'),
+      dispose: async () => {},
+    })},
+    newPage: async () => page,
+  };
+  const plugins = createWebPlugins({directory:path.join(directory,'recipes'),getContext:()=>context,
+    interactionDelay:{choose:()=>0,wait:async()=>{}}});
+  await plugins.dispatch({action:'save',expected_revision:0,manifest:{
+    id:'fixture',name:'Gmail de prueba',origin:'https://mail.google.com',
+    functions:[{name:'read',description:'Leer detalle',parameters:{id:'string'},
+      transport:'gmail_print',path:'/mail/u/0/',result_type:'object'}],
+  }});
+  const debug = path.join(directory,'debug');
+  const request = {method:'candidate',action:'verify',plugin_id:'fixture',function_name:'read',
+    expected_revision:1,arguments:{id:'abcdef'},screenshot:'on_result'};
+  const result = await plugins.dispatch({...request,debug_capture:debugRecorder(debug,request)});
+  assert.equal(result.status,'ok');
+  assert.equal(result.data.texto,'Texto de prueba');
+  assert.equal(closed,true);
+  assert.equal(captures,0);
+  assert.equal(result.screenshot_status,'unavailable');
+  const entries = await readdir(debug);
+  assert.equal(entries.length,2);
+  const steps = await Promise.all(entries.map(async id => JSON.parse(await readFile(path.join(debug,id,'step.json'),'utf8'))));
+  assert.ok(steps.some(step=>step.action==='evaluate' && step.status==='ok'));
+  for (const id of entries) assert.deepEqual(await readdir(path.join(debug,id)),['step.json']);
 });
 
 test('archivo de Gmail exige identidad estable y solo admite el origen permitido', async t => {

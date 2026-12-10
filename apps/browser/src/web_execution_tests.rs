@@ -22,12 +22,17 @@ fn browser_debug_opt_in_filters_artifacts_by_chat_and_rejects_invalid_image_ids(
         (id, "chat:one", "failed", "job_104"),
         (other, "chat:two", "ok", "job_105"),
     ] {
-        let step = root.join(id);
+        let step = if candidate == "job_104" {
+            dir.0.join("debug-failures").join(id)
+        } else {
+            root.join(id)
+        };
         std::fs::create_dir_all(&step).unwrap();
         std::fs::write(
             step.join("step.json"),
-            json!({"scope":scope,"status":status,"plugin":"mail","candidate":candidate})
-                .to_string(),
+            json!({"scope":scope,"status":status,"plugin":"mail","candidate":candidate,
+                "url":"https://example.com/#search/fixture","recent_urls":["https://example.com/"]})
+            .to_string(),
         )
         .unwrap();
         std::fs::write(step.join("capture.jpg"), [255, 216, 255, 217]).unwrap();
@@ -45,6 +50,8 @@ fn browser_debug_opt_in_filters_artifacts_by_chat_and_rejects_invalid_image_ids(
     let step = &steps["steps"][0];
     assert_eq!(step["id"], id);
     assert!(step.get("scope").is_none());
+    assert!(step.get("url").is_none());
+    assert!(step.get("recent_urls").is_none());
     assert!(controller.is_debug_artifact(std::path::Path::new(
         step["artifact_path"].as_str().unwrap()
     )));
@@ -54,6 +61,12 @@ fn browser_debug_opt_in_filters_artifacts_by_chat_and_rejects_invalid_image_ids(
         .unwrap();
     assert_eq!(job.len(), 1);
     assert_eq!(job[0]["id"], id);
+    assert!(job[0].get("url").is_none());
+    let local = controller
+        .local_debug_steps(true, Some("mail"), Some(104))
+        .unwrap();
+    assert_eq!(local[0]["url"], "https://example.com/#search/fixture");
+    assert_eq!(local[0]["image"], true);
     assert!(
         controller
             .debug_steps(None, false, Some("other"), None)
@@ -263,11 +276,34 @@ fn read_timeout_explains_why_an_attempt_is_pending_without_saving_private_data()
     let db = db();
     let store = attempts::Store(db.clone());
     let attempt = store.reserve(&metadata(), "verify", Some("job_1")).unwrap();
-    store.finish_with_diagnostic(attempt["id"].as_i64().unwrap(), "reported_failure", Some(&json!({"code":"timeout","phase":"read","stage":"PRIVATE_CONTENT","read_attempts":3}))).unwrap();
+    store.finish_with_diagnostic(attempt["id"].as_i64().unwrap(), "reported_failure", Some(&json!({
+        "code":"timeout","phase":"read","stage":"PRIVATE_CONTENT","selector":"PRIVATE_SELECTOR",
+        "step_index":4,"step_action":"wait","step_stage":"wait_condition","timeout_ms":3500,
+        "actionability":"PRIVATE_ACTIONABILITY","blocked_since_action":3,
+        "blocked_near_failure":[{"path":"PRIVATE_NETWORK_PATH"}]
+    }))).unwrap();
     let pending = store.page("fixture", None).unwrap();
     assert_eq!(pending["attempts"][0]["failure_code"], "timeout");
     assert_eq!(pending["attempts"][0]["failure_phase"], "read");
+    assert_eq!(
+        pending["attempts"][0]["failure_detail"],
+        json!({
+            "step_index":4,"step_action":"wait","step_stage":"wait_condition","timeout_ms":3500,"blocked_since_action":3
+        })
+    );
     assert!(!pending.to_string().contains("PRIVATE_CONTENT"));
+    assert!(!pending.to_string().contains("PRIVATE_SELECTOR"));
+    assert!(!pending.to_string().contains("PRIVATE_NETWORK_PATH"));
+    assert_eq!(
+        store.candidate_failures("fixture", "job_1").unwrap()[0],
+        pending["attempts"][0]
+    );
+    assert!(
+        store
+            .candidate_failures("fixture", "job_2")
+            .unwrap()
+            .is_empty()
+    );
     db.close().unwrap();
 }
 
@@ -280,6 +316,7 @@ fn historical_attempts_upgrade_without_inventing_a_diagnostic() {
     let page = attempts::Store(db.clone()).page("fixture", None).unwrap();
     assert_eq!(page["attempts"][0]["failure_code"], Value::Null);
     assert_eq!(page["attempts"][0]["failure_phase"], Value::Null);
+    assert_eq!(page["attempts"][0]["failure_detail"], Value::Null);
     assert_eq!(page["attempts"][0]["state"], "uncertain");
     db.close().unwrap();
 }
@@ -2649,6 +2686,13 @@ try {
     assert_eq!(failed["input_started"], false);
     assert_eq!(failed["attempt"]["observation_only"], false);
     assert_eq!(failed["diagnostic"]["skipped_steps"][0]["step_index"], 2);
+    let detail = &failed["attempt"]["failure_detail"];
+    assert_eq!(failed["attempt"]["failure_code"], "timeout");
+    assert_eq!(detail["step_index"], 3);
+    assert_eq!(detail["step_action"], "click");
+    assert_eq!(detail["actionability"], "not_found");
+    assert!(detail["elapsed_ms"].as_u64().unwrap() >= 350);
+    assert!(!detail.to_string().contains(".missing"));
     assert_eq!(saved["status"], "saved");
     assert_eq!(corrected["status"], "ok", "{corrected}");
     assert_eq!(corrected["data"], "Resumen");

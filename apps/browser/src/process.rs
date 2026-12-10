@@ -15,6 +15,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Debug)]
+pub(crate) struct BrowserResponseTimeout;
+
+impl std::fmt::Display for BrowserResponseTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "El navegador dejó de responder; comprueba el efecto antes de repetir la operación",
+        )
+    }
+}
+
+impl std::error::Error for BrowserResponseTimeout {}
+
 // La URL data: del helper no resuelve imports relativos. Identificar cada
 // módulo por su ruta permite cambiar su lista de símbolos sin romper el arranque.
 fn worker_source() -> String {
@@ -390,7 +403,7 @@ impl Session {
                         input.take();
                     }
                 }
-                return Err("El navegador dejó de responder; comprueba el efecto antes de repetir la operación".into());
+                return Err(BrowserResponseTimeout.into());
             }
             let result = if let Some(legacy) = &legacy {
                 legacy.recv_timeout(wait)

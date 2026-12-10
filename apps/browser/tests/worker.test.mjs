@@ -21,10 +21,13 @@ test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', 
     const plugins=createWebPlugins({directory:path.join(root,'recetas'),getContext:()=>context,interactionDelay:{choose:()=>0,wait:async()=>{}}});
     const fn={name:'open_view',description:'Caso ficticio',parameters:{},transport:'sequence',path:'/',result_type:'object',steps:[{action:'navigate'},{action:'click',selector:'#missing'}]};
     await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'fixture',name:'Prueba',origin:'https://example.com',functions:[fn]}});
-    const request={method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',expected_revision:1,program_allowed:true};
+    const request={method:'candidate',action:'verify',plugin_id:'fixture',function_name:'open_view',expected_revision:1,program_allowed:true,debug_attempt:42};
     const directory=path.join(root,'debug');
-    const result=await plugins.dispatch({...request,debug_capture:debugRecorder(directory,request)});
+    const result=await plugins.dispatch({...request,screenshot:'off',debug_capture:debugRecorder(directory,request)});
     assert.equal(result.status,'result_uncertain');
+    assert.equal(result.diagnostic.step_index,2);
+    assert.equal(result.diagnostic.step_action,'click');
+    assert.equal(result.diagnostic.actionability,'not_found');
     const images=await Promise.all((await readdir(directory)).map(async id=>[
       JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8')),
       await readFile(path.join(directory,id,'capture.jpg')),
@@ -35,15 +38,168 @@ test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', 
     assert.ok(pixels.length>1024);
     assert.equal(pixels.readUInt16BE(0),0xffd8);
     const before=(await readdir(directory)).length;
-    const requested=await plugins.dispatch({...request,screenshot:'on_failure'});
+    const requested=await plugins.dispatch(request);
     assert.equal(requested.status,'result_uncertain');
     assert.equal(requested.screenshot_status,'captured');
     assert.equal(requested.image.mime_type,'image/jpeg');
     assert.equal(Buffer.from(requested.image.data,'base64').readUInt16BE(0),0xffd8);
     assert.equal(context.pages().length,0);
     assert.equal((await readdir(directory)).length,before);
+    const failureDirectory=path.join(root,'debug-failures');
+    const persisted=await plugins.dispatch({...request,screenshot:'off',debug_failure:debugRecorder(failureDirectory,request)});
+    assert.equal(persisted.status,'result_uncertain');
+    assert.equal(persisted.image,undefined);
+    const [id]=await readdir(failureDirectory);
+    const failure=JSON.parse(await readFile(path.join(failureDirectory,id,'step.json'),'utf8'));
+    assert.equal(failure.attempt,42);
+    assert.equal(failure.status,'failed');
+    assert.equal(failure.url,'https://example.com/');
+    assert.equal(failure.recipe_step,2);
+    assert.equal(failure.detail.actionability,'not_found');
+    assert.equal(failure.page_state.ready,'complete');
+    assert.equal((await readFile(path.join(failureDirectory,id,'capture.jpg'))).readUInt16BE(0),0xffd8);
   } finally { await browser.close(); }
 });
+
+test('el worker guarda un fallo de receta aunque la captura continua esté apagada', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-failure-evidence-'));
+  let posted=0;
+  const server=createServer((request,response)=>{
+    if (request.method==='POST') posted++;
+    response.setHeader('content-type','text/html');
+    response.end('<main>Vista ficticia<input value="private-value"><button>Abrir</button></main><script>history.replaceState(null,"","/search?access_token=private-fixture#search/fixture"); document.querySelector("button").onclick=()=>fetch("/details?trace=private-fixture",{method:"POST"}).catch(()=>{});</script>');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const browser=createBrowserSession({runtime,profile:path.join(root,'profile'),headless:true,homepage:origin,idleMs:0});
+  t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  const identity={method:'candidate',candidate_id:'job_11',plugin_id:'evidence'};
+  const saved=await browser.dispatch({...identity,action:'save',expected_revision:0,
+    manifest:{id:'evidence',name:'Evidencia',origin,functions:[{name:'read',description:'Leer vista',parameters:{},
+      transport:'sequence',read_only:true,path:'/search',result_type:'object',
+      workflow:{ready:{selector:'main'},timeout_ms:250,steps:[{action:'click',selector:'button'},{action:'wait',condition:{selector:'#missing'}},{action:'read',name:'content',selector:'main'}]}}]}});
+  assert.equal(saved.status,'saved',saved.code);
+  const result=await browser.dispatch({...identity,action:'verify',expected_revision:1,function_name:'read',
+    program_allowed:true,debug_attempt:42,debug_enabled:false,screenshot:'off'});
+  assert.equal(result.status,'timeout');
+  assert.equal(result.image,undefined);
+  const directory=path.join(root,'debug-failures');
+  const [id]=await readdir(directory);
+  const raw=await readFile(path.join(directory,id,'step.json'),'utf8');
+  assert.ok(!raw.includes('private-fixture'));
+  assert.ok(!raw.includes('private-value'));
+  const failure=JSON.parse(raw);
+  assert.equal(failure.attempt,42);
+  assert.equal(failure.candidate,'job_11');
+  assert.equal(failure.url,origin+'/search#search/fixture');
+  assert.equal(failure.detail.timeout_ms,250);
+    assert.equal(failure.detail.blocked_since_action,1);
+    assert.deepEqual(failure.detail.blocked_near_failure,[{
+      origin:origin+'/',path:'/details',method:'POST',type:'fetch',phase:'interaction',
+    }]);
+    assert.equal(posted,0);
+  assert.equal(failure.page_state.main,1);
+  assert.equal((await readFile(path.join(directory,id,'capture.jpg'))).readUInt16BE(0),0xffd8);
+  assert.equal(existsSync(path.join(root,'debug')),false);
+});
+
+test('la construcción conserva la ventana y las pestañas visibles durante la prueba', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-visible-builder-'));
+  const {createRequire}=await import('node:module');
+  const {chromium}=createRequire(path.join(runtime,'package.json'))('patchright');
+  const launch=chromium.launchPersistentContext.bind(chromium);
+  let context;
+  t.mock.method(chromium,'launchPersistentContext',async (...args)=>{
+    context=await launch(...args);
+    return context;
+  });
+  const server=createServer((_request,response)=>{
+    response.setHeader('content-type','text/html');
+    response.end('<main>Vista visible de prueba</main>');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const browser=createBrowserSession({runtime,profile:path.join(root,'profile'),homepage:origin,idleMs:0});
+  t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  const manual=await browser.dispatch({method:'open'});
+  assert.equal(manual.background,false);
+  const task={method:'task_page',action:'create',visible:true,candidate_id:'job_42',plugin_id:'fixture'};
+  const builder=await browser.dispatch(task);
+  assert.ok(builder.page_id);
+  assert.equal((await browser.dispatch({method:'open',background:true})).background,false);
+  assert.equal((await browser.dispatch({method:'open',scope:'independent'})).background,false);
+  assert.equal((await browser.dispatch({method:'navigate',page_id:builder.page_id,background_scope:true,
+    url:origin+'/builder?access_token=private-fixture#detail'})).status,200);
+  await browser.dispatch({method:'scope_end',scope:'independent'});
+  await browser.dispatch({method:'task_page',action:'close',page_id:builder.page_id});
+  const tabs=await browser.dispatch({method:'tabs',action:'list'});
+  assert.ok(tabs.tabs.some(tab=>tab.page_id===manual.page_id));
+  assert.ok(!tabs.tabs.some(tab=>tab.page_id===builder.page_id));
+  const external=await browser.dispatch(task);
+  const ownPage={page_id:external.page_id,background_scope:true};
+  const externalUrl=origin+'/external-close';
+  await browser.dispatch({...ownPage,method:'navigate',url:externalUrl});
+  await context.pages().find(page=>page.url()===externalUrl).close();
+  assert.equal((await browser.dispatch({...ownPage,method:'snapshot'})).code,'closed');
+  const active=await browser.dispatch(task);
+  await browser.close();
+  const directory=path.join(root,'debug-lifecycle');
+  const entries=await Promise.all((await readdir(directory)).sort().map(async id=>
+    JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8'))));
+  const events=entries.filter(entry=>entry.detail.tab_id===builder.page_id);
+  assert.deepEqual(events.map(entry=>entry.action),['task_tab_opened','task_tab_close_requested','task_tab_closed']);
+  assert.ok(events.every(entry=>entry.candidate==='job_42' && entry.plugin==='fixture'));
+  assert.equal(events[2].detail.cause,'task_cleanup');
+  assert.equal(events[2].url,origin+'/builder#detail');
+  const unexpected=entries.find(entry=>entry.action==='task_tab_closed' && entry.detail.tab_id===external.page_id);
+  assert.equal(unexpected.detail.cause,'close_unattributed');
+  assert.equal(unexpected.status,'failed');
+  assert.equal(unexpected.url,externalUrl);
+  const browserShutdown=entries.find(entry=>entry.action==='task_browser_closed' && entry.detail.tab_id===active.page_id);
+  assert.equal(browserShutdown.detail.tab_id,active.page_id);
+  assert.equal(browserShutdown.detail.cause,'worker_shutdown');
+  assert.equal(browserShutdown.detail.browser_session,events[0].detail.browser_session);
+});
+
+test('una prueba visible conserva solo la última pestaña fallida para inspección', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-visible-failure-'));
+  const server=createServer((_request,response)=>{
+    response.setHeader('content-type','text/html');
+    response.end('<main>Vista de la prueba</main>');
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const browser=createBrowserSession({runtime,profile:path.join(root,'profile'),homepage:origin,idleMs:0});
+  t.after(async()=>{await browser.close();await new Promise(resolve=>server.close(resolve));await rm(root,{recursive:true,force:true});});
+  await browser.dispatch({method:'open'});
+  const identity={method:'candidate',candidate_id:'job_43',plugin_id:'fixture'};
+  const lookup=(name,path,fail=false)=>({name,path,description:'Consultar vista',parameters:{},transport:'sequence',
+    read_only:true,result_type:'object',workflow:{ready:{selector:'main'},timeout_ms:200,steps:[
+      ...(fail ? [{action:'wait',condition:{selector:'#missing'}}] : []),
+      {action:'read',name:'content',selector:'main'},
+    ]}});
+  const saved=await browser.dispatch({...identity,action:'save',expected_revision:0,
+    manifest:{id:'fixture',name:'Prueba',origin,functions:[
+      lookup('first','/first',true),lookup('second','/second',true),lookup('success','/success'),
+      {name:'observe',description:'Observar vista',parameters:{},transport:'observe',path:'/first',selector:'main',result_type:'string'},
+    ]}});
+  assert.equal(saved.status,'saved',saved.code);
+  const verify=(function_name,debug_attempt)=>browser.dispatch({...identity,action:'verify',expected_revision:1,function_name,
+    program_allowed:true,screenshot:'off',debug_attempt});
+  const urls=async()=>(await browser.dispatch({method:'tabs',action:'list'})).tabs.map(tab=>tab.url).sort();
+  assert.equal((await verify('first',1)).status,'timeout');
+  assert.deepEqual(await urls(),[origin+'/',origin+'/first']);
+  assert.equal((await verify('observe',2)).status,'page_not_available');
+  assert.equal((await verify('success',3)).status,'ok');
+  assert.deepEqual(await urls(),[origin+'/',origin+'/first']);
+  assert.equal((await verify('second',4)).status,'timeout');
+  assert.deepEqual(await urls(),[origin+'/',origin+'/second']);
+  const directory=path.join(root,'debug-failures');
+  const entries=await Promise.all((await readdir(directory)).map(async id=>
+    JSON.parse(await readFile(path.join(directory,id,'step.json'),'utf8'))));
+  assert.deepEqual(entries.filter(entry=>entry.detail.page_retained).map(entry=>entry.attempt).sort(),[1,4]);
+});
+
 test('snapshot distingue nombre calculado de atributos DOM sin exponer valores', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const root=await mkdtemp(path.join(tmpdir(),'gennie-selector-evidence-'));
   const server=createServer((request,response)=>{response.setHeader('content-type','text/html; charset=utf-8');response.end('<main id="scope" class="scope-root" role="main"><button id="toggle" class="state-trigger" aria-expanded="false" aria-labelledby="label" onclick="this.classList.add(\'changed\')"><span id="label">Nombre calculado</span></button><input type="password" name="password" value="fixture-secret" data-token="fixture-token"><div role="button" aria-disabled="true">Control ARIA desactivado</div></main>');});
@@ -234,6 +390,11 @@ test('detalle conserva descripciones alternativas de imágenes sin descargarlas'
   const wrapped={request:{get:async()=>({status:()=>200,headers:()=>({'content-type':'text/html'}),body:async()=>Buffer.from(html),dispose:async()=>{}})},newPage:()=>context.newPage()};
   const plugins=createWebPlugins({directory:path.join(root,'recipes'),getContext:()=>wrapped,interactionDelay:{choose:()=>0,wait:async()=>{}}});
   await plugins.dispatch({action:'save',expected_revision:0,manifest:{id:'description',name:'Detalle ficticio',origin:'https://mail.google.com',functions:[{name:'read',description:'Leer texto disponible',parameters:{id:'string'},transport:'gmail_print',path:'/mail/u/0/',result_type:'object'}]}});
-  const result=await plugins.dispatch({action:'verify',plugin_id:'description',expected_revision:1,function_name:'read',arguments:{id:'abcdef'}});
+  const debug=path.join(root,'debug');
+  const request={method:'candidate',action:'verify',plugin_id:'description',function_name:'read',expected_revision:1,arguments:{id:'abcdef'},screenshot:'on_result'};
+  const result=await plugins.dispatch({...request,debug_capture:debugRecorder(debug,request)});
+  assert.equal(result.screenshot_status,'unavailable');
+  assert.equal(result.image,undefined);
+  for(const id of await readdir(debug)) assert.deepEqual(await readdir(path.join(debug,id)),['step.json']);
   assert.equal(result.status,'ok');assert.match(result.data.texto,/Antes[\s\S]*Oferta ficticia: 25 unidades hasta el viernes[\s\S]*Después/);assert.ok(!result.data.texto.includes('PRIVATE_SCRIPT'));assert.equal(downloads,0);assert.equal(context.pages().length,0);
 });

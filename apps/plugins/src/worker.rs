@@ -301,10 +301,12 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
         .recover_deleted_web_attempts(&job.plugin_id)?;
     controller.0.store.report(job.id,"Estoy explorando la web y preparando funciones reutilizables; conservaré la versión publicada hasta verificar el candidato.")?;
     controller.notify();
+    let candidate_id = format!("job_{}", job.id);
     let page = controller
         .0
         .browser
-        .automate(json!({"method":"task_page","action":"create"}))?;
+        .automate(json!({"method":"task_page","action":"create","visible":true,
+            "candidate_id":candidate_id,"plugin_id":job.plugin_id,"debug_scope":build_debug_scope(controller, job)}))?;
     let task = TaskPage {
         browser: controller.0.browser.clone(),
         id: page["page_id"]
@@ -315,7 +317,6 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
             .as_u64()
             .ok_or("Falta la sesión de la pestaña de trabajo")?,
     };
-    let candidate_id = format!("job_{}", job.id);
     let candidate=controller.0.browser.automate(json!({"method":"candidate","action":"get","plugin_id":job.plugin_id,"candidate_id":candidate_id}))?;
     if candidate["plugin"].is_null() && job.base_revision > 0 {
         let published = controller
@@ -491,7 +492,12 @@ fn build(controller: &Controller, job: &Job) -> Result<()> {
             .browser
             .web_attempts(&current.plugin_id, None)
             .ok();
-        let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. Para seguir cambios, workflow.tracking permite a Encargos guardar la primera lectura y compararla con las siguientes. La falta de historial previo del sitio o de ejemplos actuales no impide verificar la fuente del estado actual e iniciar el seguimiento autorizado. Describe los límites de la lectura y de la identidad. No declares verificadas funciones que aún falten.","publication_feedback":publication_feedback.take(),"checkpoint":checkpoint,"instruction":instruction,"stop_review":review}).to_string();
+        let recent_web_failures = controller
+            .0
+            .browser
+            .recent_candidate_failures(&current.plugin_id, current.id)
+            .ok();
+        let prompt=json!({"plugin_id":current.plugin_id,"origin":current.origin,"objective":current.objective,"base_revision":current.base_revision,"execution_state":"running","user_corrections":messages.iter().map(|(_,message)|message).collect::<Vec<_>>(),"corrections_instruction":"Las correcciones proceden del usuario a través de su bot: incorpóralas antes de continuar; prevalecen sobre instrucciones anteriores incompatibles, sin ampliar permisos.","web_attempt_status":web_status,"recent_web_failures":recent_web_failures,"web_attempt_instruction":"Este estado viene del diario actual y prevalece sobre mensajes antiguos. Si hay intentos inciertos, no repitas ni cambies la operación afectada: el host protege las interacciones con posibles efectos. Investiga otras capacidades con observaciones independientes autorizadas; no declares listo el candidato con intentos pendientes. Solo después de agotar alternativas útiles presenta un bloqueo con evidencia y explica la intervención indispensable. Una revisión unknown ya cerrada conserva el efecto desconocido: no pidas otra revisión del mismo intento.","continuation":"El host autoriza continuar este trabajo ahora. El Goal nativo permanece paused exclusivamente para impedir turnos automáticos de Codex; no representa una pausa solicitada por el usuario. Esta petición reanuda el trabajo frente a mensajes anteriores de pausa. Consulta el candidato y la interfaz con tus herramientas y ejecuta el siguiente experimento autorizado; no respondas únicamente que el trabajo sigue pausado.","construction_scope":"Construye y verifica capacidades reutilizables. Para seguir cambios, workflow.tracking permite a Encargos guardar la primera lectura y compararla con las siguientes. La falta de historial previo del sitio o de ejemplos actuales no impide verificar la fuente del estado actual e iniciar el seguimiento autorizado. Describe los límites de la lectura y de la identidad. No declares verificadas funciones que aún falten.","publication_feedback":publication_feedback.take(),"checkpoint":checkpoint,"instruction":instruction,"stop_review":review}).to_string();
         let mut steering_disabled = !messages.is_empty();
         let mut feedback = |event| -> Result<Option<String>> {
             use gennie_llm::codex::builder::FeedbackEvent;
@@ -657,6 +663,115 @@ fn candidate_readiness(candidate: &Value) -> Value {
     json!({"status":status,"candidate_revision":plugin["revision"],"unverified_functions":unverified,
         "legacy_functions":legacy,"instruction":"Usa el contrato técnico actual de las herramientas. Migra las funciones program a transportes controlados. Verifica las funciones indicadas dentro de la autorización; ready_for_promotion solo acredita las verificaciones, la cobertura del objetivo debe comprobarse por separado."})
 }
+pub(super) fn web_failure_description(attempt: &Value) -> String {
+    let detail = &attempt["failure_detail"];
+    let explanation = match (
+        attempt["failure_code"].as_str(),
+        attempt["failure_phase"].as_str(),
+        detail["cause"].as_str(),
+    ) {
+        (_, _, Some("browser_response_timeout")) => {
+            "Gennie agotó el plazo para recibir la respuesta del navegador."
+        }
+        (Some("timeout"), Some("read"), _) => {
+            "La prueba agotó el tiempo de espera durante una lectura."
+        }
+        (Some("timeout"), _, _) | (_, _, Some("timeout")) => "La prueba agotó el tiempo de espera.",
+        (_, _, Some("target_ambiguous")) => "La receta encontró más de un control que coincidía.",
+        (_, _, Some("target_missing")) => "La receta no encontró el control esperado.",
+        (_, _, Some("authentication_required")) => "El sitio pidió iniciar sesión.",
+        (_, _, Some("access_denied")) => "El sitio denegó el acceso.",
+        (_, _, Some("redirect_blocked")) => "La navegación salió del origen permitido.",
+        (_, _, Some("site_changed")) => "La vista no devolvió los datos esperados.",
+        (Some("page_unavailable"), _, _) => {
+            "La consulta no encontró una página siguiente disponible."
+        }
+        (Some("connection_failed"), _, _) => "La prueba perdió la conexión.",
+        (Some("postcondition_failed"), _, _) => {
+            "La prueba no pudo comprobar el resultado de una acción."
+        }
+        (Some("result_type_mismatch"), _, _) => {
+            "La función devolvió un tipo distinto del declarado."
+        }
+        (Some("type_error" | "reference_error" | "program_error"), _, _) => {
+            "La función encontró un error al ejecutarse."
+        }
+        _ if attempt["reason"] == "transport_error" => "El navegador no devolvió la respuesta.",
+        _ if attempt["reason"] == "interrupted" => {
+            "La ejecución se interrumpió antes de devolver su resultado."
+        }
+        _ => "No se conservó una causa específica para este intento.",
+    };
+    let function = attempt["tool"].as_str().unwrap_or("función desconocida");
+    let mut description = format!("Función: {function}. {explanation}");
+    if let Some(index) = detail["flow_step"].as_u64() {
+        description.push_str(&format!(" Lectura {index} de la composición."));
+    }
+    if let Some(index) = detail["item_index"].as_u64() {
+        description.push_str(&format!(" Elemento {index} de esa lectura."));
+    }
+    if let Some(index) = detail["step_index"].as_u64() {
+        description.push_str(&format!(" Paso {index}."));
+    }
+    let stage = match (
+        detail["step_stage"].as_str(),
+        detail["step_action"].as_str(),
+    ) {
+        (Some("resolve_target"), _) => Some("Buscaba el control de la interfaz."),
+        (Some("wait_condition"), _) if attempt["failure_phase"] == "verify" => {
+            Some("Esperaba la confirmación del resultado.")
+        }
+        (Some("wait_condition" | "ready"), _)
+        | (_, Some("wait" | "wait_visible" | "expect_text")) => {
+            Some("Esperaba que se cumpliera una condición de la página.")
+        }
+        (Some("navigate"), _) | (_, Some("navigate" | "open_tab" | "follow")) => {
+            Some("Estaba abriendo la página.")
+        }
+        (Some("search"), _) => Some("Estaba preparando la búsqueda de correo."),
+        (Some("rows"), _) => Some("Esperaba las filas de conversaciones."),
+        (Some("pagination"), _) => Some("Intentaba pasar a la siguiente página de conversaciones."),
+        (_, Some("click")) => Some("Estaba intentando pulsar un control."),
+        (Some("extract"), _) | (_, Some("read")) => Some("Estaba extrayendo datos de la vista."),
+        (_, Some("fill" | "press" | "check" | "select")) => {
+            Some("Estaba interactuando con un control.")
+        }
+        _ => None,
+    };
+    if let Some(stage) = stage {
+        description.push(' ');
+        description.push_str(stage);
+    }
+    if let Some(timeout) = detail["timeout_ms"].as_u64() {
+        description.push_str(&format!(" Plazo del paso {timeout} ms."));
+    }
+    if let Some(count) = detail["blocked_since_action"].as_u64() {
+        description.push_str(&format!(
+            " El filtro bloqueó {count} solicitudes desde la última navegación o interacción."
+        ));
+    }
+    let observed = match detail["actionability"].as_str() {
+        Some("pointer_intercepted") => Some("Otro elemento interceptaba el clic."),
+        Some("not_visible") => Some("El control estaba oculto."),
+        Some("outside_viewport") => Some("El control estaba fuera de la vista."),
+        Some("not_stable") => Some("El control seguía moviéndose."),
+        Some("detached") => Some("El control desapareció del documento."),
+        Some("not_found") => Some("Playwright esperaba un control que no encontró."),
+        _ => None,
+    };
+    if let Some(observed) = observed {
+        description.push(' ');
+        description.push_str(observed);
+    }
+    if let Some(elapsed) = detail["elapsed_ms"].as_u64() {
+        description.push_str(&format!(" Duración total de la prueba {elapsed} ms."));
+    }
+    if detail["screenshot_status"] == "captured" {
+        description.push_str(" El navegador obtuvo una captura de la prueba.");
+    }
+    description
+}
+
 fn pause_for_web_review(controller: &Controller, job: &Job) -> Result<bool> {
     let attempts = controller.0.browser.web_attempts(&job.plugin_id, None)?;
     let Some(attempt) = attempts["attempts"]
@@ -665,27 +780,9 @@ fn pause_for_web_review(controller: &Controller, job: &Job) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let explanation = match (
-        attempt["failure_code"].as_str(),
-        attempt["failure_phase"].as_str(),
-    ) {
-        (Some("timeout"), Some("read")) => {
-            "La prueba agotó el tiempo de espera durante una lectura."
-        }
-        (Some("timeout"), _) => "La prueba agotó el tiempo de espera.",
-        (Some("connection_failed"), _) => "La prueba perdió la conexión.",
-        (Some("postcondition_failed"), _) => {
-            "La prueba no pudo comprobar el resultado de una acción."
-        }
-        (Some("result_type_mismatch"), _) => "La función devolvió un tipo distinto del declarado.",
-        (Some("type_error" | "reference_error" | "program_error"), _) => {
-            "La función encontró un error al ejecutarse."
-        }
-        _ => "No se conservó una causa específica para este intento.",
-    };
-    let function = attempt["tool"].as_str().unwrap_or("función desconocida");
+    let explanation = web_failure_description(attempt);
     let summary = format!(
-        "Una prueba web quedó sin resultado confirmado. Función: {function}. {explanation} El bot puede comprobar el intento desde el chat. Si sigue sin confirmarse, puedes pedirle que continúe conservando el resultado como desconocido. La operación queda protegida contra reenvíos."
+        "Una prueba web quedó sin resultado confirmado. {explanation} El bot puede comprobar el intento desde el chat. Si sigue sin confirmarse, puedes pedirle que continúe conservando el resultado como desconocido. La operación queda protegida contra reenvíos."
     );
     controller.transition(job.id, "waiting_user", &summary)?;
     Ok(true)
@@ -783,6 +880,18 @@ fn prior_candidate(
         json!({"job_id":source.id,"candidate":candidate,"verification_current":false,"instruction":"Son hallazgos de referencia, no evidencia vigente ni autorización de efectos. Copia solo lo pertinente al candidato actual y vuelve a verificarlo dentro del objetivo y autorización actuales."}),
     )
 }
+fn build_debug_scope(controller: &Controller, job: &Job) -> Option<String> {
+    controller
+        .0
+        .store
+        .presentation_origin(job.id)
+        .ok()
+        .flatten()
+        .filter(|(_, legacy)| !legacy)
+        .and_then(|(origin, _)| origin.provider_thread)
+        .map(|thread| format!("chat:{thread}"))
+}
+
 fn scoped_tools(
     controller: &Controller,
     job: &Job,
@@ -792,15 +901,7 @@ fn scoped_tools(
     strategy: Arc<Mutex<strategy::BuildStrategy>>,
 ) -> Vec<gennie_mcp::ContextTool> {
     use gennie_mcp::ContextTool as Tool;
-    let debug_scope = controller
-        .0
-        .store
-        .presentation_origin(job.id)
-        .ok()
-        .flatten()
-        .filter(|(_, legacy)| !legacy)
-        .and_then(|(origin, _)| origin.provider_thread)
-        .map(|thread| format!("chat:{thread}"));
+    let debug_scope = build_debug_scope(controller, job);
     let mut result = Vec::new();
     for tool in gennie_browser::tools(controller.0.browser.clone()) {
         let name = tool.definition["name"].as_str().unwrap_or("");
@@ -992,8 +1093,8 @@ fn scoped_tools(
         }
         if name == "plugin_candidate_test" {
             definition["inputSchema"]["properties"]["screenshot"] = json!({
-                "type":"string","enum":["on_failure","on_result"],
-                "description":"Opcional y para esta llamada. on_failure pide una imagen solo si falla la prueba. on_result la pide también si termina correctamente. Omite el campo cuando baste el resultado estructurado. La imagen es transitoria y procede de la última pestaña propia de esta prueba antes de cerrarla, si existe."
+                "type":"string","enum":["on_failure","on_result","off"],"default":"on_failure",
+                "description":"Por defecto la prueba devuelve una captura transitoria solo al fallar si hay una vista disponible. on_result permite verla también después de un éxito. off desactiva la captura de esta llamada. La imagen procede de la última pestaña propia de la prueba antes de cerrarla."
             });
         }
         let schema = definition["inputSchema"].clone();
@@ -1056,7 +1157,7 @@ fn scoped_tools(
         "failures":{"type":"boolean"}
     },"required":["action"],"additionalProperties":false});
     result.push(Tool {
-        definition: json!({"name":"plugin_build_screenshots","description":"Consulta capturas guardadas de tu propia construcción cuando estés explorando, verificando o diagnosticando. action=list devuelve pasos recientes y el ID de cada captura, con filtros opcionales attempt_id y failures. action=view devuelve los píxeles como imagen MCP de un ID obtenido en list. El historial requiere que el diagnóstico haya estado activo al ejecutar el paso. previous_image indica que la captura procede de un paso anterior. Para la vista actual usa browser_screenshot. Esta herramienta no navega ni repite acciones. Si orquestas mediante exec, emite content de type=image con image(bloque).","inputSchema":visual_schema,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
+        definition: json!({"name":"plugin_build_screenshots","description":"Consulta capturas guardadas de tu propia construcción cuando estés explorando, verificando o diagnosticando. action=list devuelve pasos recientes y el ID de cada captura, con filtros opcionales attempt_id y failures. action=view devuelve los píxeles como imagen MCP de un ID obtenido en list. Los fallos de recetas guardan evidencia aunque la traza continua esté apagada. previous_image indica que la captura procede de un paso anterior. Para la vista actual usa browser_screenshot. Esta herramienta no navega ni repite acciones. Si orquestas mediante exec, emite content de type=image con image(bloque).","inputSchema":visual_schema,"annotations":{"readOnlyHint":true,"destructiveHint":false,"openWorldHint":false}}),
         call: Box::new(move |args, context| {
             use base64::{Engine as _, engine::general_purpose::STANDARD};
             context.check()?;
@@ -1979,7 +2080,8 @@ mod retry_tests {
         assert!(!pause_for_web_review(&controller, &job).unwrap());
         store.0.with_connection(|c| { c.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason) VALUES('other','Other','read',1,'job_2','verify','uncertain','interrupted')", [])?; Ok(()) }).unwrap();
         assert!(!pause_for_web_review(&controller, &job).unwrap());
-        store.0.with_connection(|c| { c.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason,failure_code,failure_phase) VALUES('mail','Mail','read',1,'job_1','verify','uncertain','reported_failure','timeout','read')", [])?; Ok(()) }).unwrap();
+        let detail = json!({"step_index":4,"step_action":"wait","step_stage":"wait_condition","timeout_ms":3500});
+        store.0.with_connection(|c| { c.execute("INSERT INTO browser_web_attempts(plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason,failure_code,failure_phase,failure_detail) VALUES('mail','Mail','read',1,'job_1','verify','uncertain','reported_failure','timeout','read',?1)", [detail.to_string()])?; Ok(()) }).unwrap();
         assert!(pause_for_web_review(&controller, &job).unwrap());
         let saved = store.get(job.id).unwrap();
         assert_eq!(saved.state, "waiting_user");
@@ -1990,6 +2092,21 @@ mod retry_tests {
                 .contains("agotó el tiempo de espera durante una lectura")
         );
         assert!(saved.summary.contains("comprobar el intento desde el chat"));
+        assert!(saved.summary.contains("Paso 4"));
+        assert!(saved.summary.contains("Plazo del paso 3500 ms"));
+        let tool = tools::tools(controller.clone())
+            .into_iter()
+            .find(|tool| tool.definition["name"] == "plugin_build_jobs")
+            .unwrap();
+        let presented = (tool.call)(json!({"action":"get","job_id":saved.id})).unwrap();
+        assert_eq!(
+            presented["recent_web_failures"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            presented["recent_web_failures"][0]["failure_detail"],
+            detail
+        );
         assert!(
             saved
                 .summary

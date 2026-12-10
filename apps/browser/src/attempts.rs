@@ -31,10 +31,15 @@ pub(crate) const MIGRATIONS: &[gennie_core::Migration] = &[
         version: 7,
         sql: include_str!("../migrations/0007_browser_debug.sql"),
     },
+    gennie_core::Migration {
+        version: 8,
+        sql: include_str!("../migrations/0008_attempt_failure_detail.sql"),
+    },
 ];
-const COLUMNS: &str = "id,plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason,CASE WHEN closed_unconfirmed_at IS NOT NULL THEN 'unknown' ELSE resolution END,created_at,updated_at,reviewed_at,COALESCE(failure_code_extended,failure_code),COALESCE(failure_phase_extended,failure_phase),observation_only,closed_unconfirmed_at,(SELECT auto_resolution FROM browser_gmail_archive_evidence WHERE attempt_id=id)";
+const COLUMNS: &str = "id,plugin_id,plugin_name,function_name,plugin_revision,candidate_id,operation,state,reason,CASE WHEN closed_unconfirmed_at IS NOT NULL THEN 'unknown' ELSE resolution END,created_at,updated_at,reviewed_at,COALESCE(failure_code_extended,failure_code),COALESCE(failure_phase_extended,failure_phase),observation_only,closed_unconfirmed_at,(SELECT auto_resolution FROM browser_gmail_archive_evidence WHERE attempt_id=id),failure_detail";
 macro_rules! attempt_row { () => { |r| {
-    Ok(json!({"id":r.get::<_,i64>(0)?,"plugin_id":r.get::<_,String>(1)?,"server_name":r.get::<_,String>(2)?,"tool":r.get::<_,String>(3)?,"source_revision":r.get::<_,i64>(4)?,"candidate_id":r.get::<_,Option<String>>(5)?,"operation":r.get::<_,String>(6)?,"state":r.get::<_,String>(7)?,"reason":r.get::<_,String>(8)?,"resolution":r.get::<_,Option<String>>(9)?,"created_at":r.get::<_,String>(10)?,"updated_at":r.get::<_,String>(11)?,"reviewed_at":r.get::<_,Option<String>>(12)?,"failure_code":r.get::<_,Option<String>>(13)?,"failure_phase":r.get::<_,Option<String>>(14)?,"observation_only":r.get::<_,bool>(15)?,"closed_unconfirmed_at":r.get::<_,Option<String>>(16)?,"automatic_resolution":r.get::<_,Option<String>>(17)?}))
+    let detail = r.get::<_,Option<String>>(18)?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    Ok(json!({"id":r.get::<_,i64>(0)?,"plugin_id":r.get::<_,String>(1)?,"server_name":r.get::<_,String>(2)?,"tool":r.get::<_,String>(3)?,"source_revision":r.get::<_,i64>(4)?,"candidate_id":r.get::<_,Option<String>>(5)?,"operation":r.get::<_,String>(6)?,"state":r.get::<_,String>(7)?,"reason":r.get::<_,String>(8)?,"resolution":r.get::<_,Option<String>>(9)?,"created_at":r.get::<_,String>(10)?,"updated_at":r.get::<_,String>(11)?,"reviewed_at":r.get::<_,Option<String>>(12)?,"failure_code":r.get::<_,Option<String>>(13)?,"failure_phase":r.get::<_,Option<String>>(14)?,"observation_only":r.get::<_,bool>(15)?,"closed_unconfirmed_at":r.get::<_,Option<String>>(16)?,"automatic_resolution":r.get::<_,Option<String>>(17)?,"failure_detail":detail}))
 } }; }
 #[derive(Clone)]
 pub(crate) struct Store(pub Database);
@@ -45,7 +50,118 @@ fn identifier(s: &str) -> bool {
         && s.bytes()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_')
 }
+fn failure_detail(diagnostic: &Value) -> Option<String> {
+    let mut detail = serde_json::Map::new();
+    for (key, max) in [
+        ("step_index", 1200),
+        ("flow_step", 200),
+        ("item_index", 200),
+        ("timeout_ms", 120000),
+        ("elapsed_ms", 3600000),
+        ("blocked_since_action", 1000000),
+    ] {
+        if let Some(number) = diagnostic[key]
+            .as_u64()
+            .filter(|number| (1..=max).contains(number))
+        {
+            detail.insert(key.into(), json!(number));
+        }
+    }
+    for (key, allowed) in [
+        (
+            "step_action",
+            &[
+                "navigate",
+                "open_tab",
+                "use_tab",
+                "follow",
+                "click",
+                "fill",
+                "press",
+                "check",
+                "select",
+                "scroll",
+                "hover",
+                "move",
+                "wait",
+                "wait_visible",
+                "expect_text",
+                "read",
+                "when",
+                "for_each",
+                "repeat",
+            ][..],
+        ),
+        (
+            "step_stage",
+            &[
+                "navigate",
+                "wait_condition",
+                "resolve_target",
+                "interact",
+                "extract",
+                "reference",
+                "call",
+                "output",
+                "search",
+                "rows",
+                "pagination",
+                "ready",
+            ][..],
+        ),
+        (
+            "actionability",
+            &[
+                "pointer_intercepted",
+                "not_visible",
+                "outside_viewport",
+                "not_stable",
+                "detached",
+                "not_found",
+            ][..],
+        ),
+        (
+            "cause",
+            &[
+                "timeout",
+                "browser_response_timeout",
+                "connection_failed",
+                "authentication_required",
+                "access_denied",
+                "redirect_blocked",
+                "target_ambiguous",
+                "target_missing",
+                "tab_missing",
+                "tab_limit",
+                "operation_limit",
+                "response_too_large",
+                "site_changed",
+                "reference_missing",
+                "read_limit",
+                "working_limit",
+                "postcondition_failed",
+            ][..],
+        ),
+        ("screenshot_status", &["captured", "unavailable"][..]),
+    ] {
+        if let Some(value) = diagnostic[key]
+            .as_str()
+            .filter(|value| allowed.contains(value))
+        {
+            detail.insert(key.into(), json!(value));
+        }
+    }
+    (!detail.is_empty()).then(|| Value::Object(detail).to_string())
+}
 impl Store {
+    pub fn candidate_failures(&self, plugin: &str, candidate: &str) -> Result<Vec<Value>> {
+        self.0.with_connection(|c| {
+            let mut query = c.prepare(&format!(
+                "SELECT {COLUMNS} FROM browser_web_attempts WHERE plugin_id=?1 AND candidate_id=?2 AND reason IN ('reported_failure','transport_error','interrupted') ORDER BY id DESC LIMIT 5"
+            ))?;
+            Ok(query.query_map(params![plugin,candidate],attempt_row!())?.collect::<std::result::Result<Vec<_>,_>>()?)
+        })
+    }
     pub fn get(&self, plugin: &str, id: i64, revision: i64) -> Result<Option<Value>> {
         self.0.with_connection(|c| {
             let mut query = c.prepare(&format!(
@@ -266,6 +382,9 @@ impl Store {
         let extended_phase = diagnostic
             .and_then(|v| v["phase"].as_str())
             .filter(|v| *v == "execute");
+        let detail = diagnostic
+            .filter(|_| reason != "reported_success")
+            .and_then(failure_detail);
         if !matches!(
             reason,
             "reported_success" | "reported_failure" | "transport_error"
@@ -274,7 +393,7 @@ impl Store {
         }
         self.0.with_connection(|c|{
             let tx=c.transaction()?;
-            let changed=tx.execute("UPDATE browser_web_attempts SET state=CASE WHEN observation_only=1 THEN 'completed' ELSE ?2 END,reason=?3,failure_code=?4,failure_phase=?5,failure_code_extended=?6,failure_phase_extended=?7,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND state='running'",params![id,if reason=="reported_success" || failure_confirmed_without_new_effect {"completed"}else{"uncertain"},reason,code,phase,extended_code,extended_phase])?;
+            let changed=tx.execute("UPDATE browser_web_attempts SET state=CASE WHEN observation_only=1 THEN 'completed' ELSE ?2 END,reason=?3,failure_code=?4,failure_phase=?5,failure_code_extended=?6,failure_phase_extended=?7,failure_detail=?8,updated_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1 AND state='running'",params![id,if reason=="reported_success" || failure_confirmed_without_new_effect {"completed"}else{"uncertain"},reason,code,phase,extended_code,extended_phase,detail])?;
             if changed!=1 {return Err("El intento web ya no está en curso".into());}
             let attempt=tx.query_row(&format!("SELECT {COLUMNS} FROM browser_web_attempts WHERE id=?1"),[id],attempt_row!())?;
             tx.commit()?;Ok(attempt)

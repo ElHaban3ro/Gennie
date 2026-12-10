@@ -785,7 +785,6 @@ impl Controller {
         {
             return Err("El trabajo cambió antes de actualizar su revisión base".into());
         }
-        self.0.browser.automate(json!({"method":"background"}))?;
         self.0.store.transition(
             id,
             "queued",

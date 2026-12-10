@@ -1,6 +1,11 @@
 //! Un solo paso con reserva durable para todos los consumidores de recetas web.
 use super::*;
 impl Controller {
+    pub fn recent_candidate_failures(&self, plugin: &str, job: i64) -> Result<Vec<Value>> {
+        self.attempt_store()?
+            .candidate_failures(plugin, &format!("job_{job}"))
+    }
+
     /// Inspecciona el recibo exacto y solo reconcilia efectos con evidencia verificable.
     pub fn inspect_web_attempt(
         &self,
@@ -343,9 +348,7 @@ impl Controller {
         self.execution_changed();
         // Vincula la ejecución al tipo comprobado antes de crear la reserva.
         let mut execution_request = request.clone();
-        if request["debug_enabled"] == true {
-            execution_request["debug_attempt"] = reserved["id"].clone();
-        }
+        execution_request["debug_attempt"] = reserved["id"].clone();
         execution_request["checked_transport"] = prepared["transport"].clone();
         if prepared["observation_only"].is_boolean() {
             execution_request["checked_observation_only"] = prepared["observation_only"].clone();
@@ -357,6 +360,7 @@ impl Controller {
         if prepared["gmail_evidence"].is_object() {
             execution_request["gmail_evidence"] = prepared["gmail_evidence"].clone();
         }
+        let started = std::time::Instant::now();
         let result = session
             .request_with_context(&execution_request, context)
             .and_then(decode_response);
@@ -367,10 +371,36 @@ impl Controller {
             Ok(_) => "reported_failure",
             Err(_) => "transport_error",
         };
-        let diagnostic = result
+        let mut diagnostic = result
             .as_ref()
             .ok()
-            .and_then(|value| value.get("diagnostic"));
+            .and_then(|value| value["diagnostic"].as_object())
+            .cloned()
+            .unwrap_or_default();
+        if reason != "reported_success" {
+            diagnostic.insert(
+                "elapsed_ms".into(),
+                json!(started.elapsed().as_millis() as u64),
+            );
+            if let Some(status) = result.as_ref().ok().and_then(|value| value.get("status")) {
+                diagnostic.entry("cause").or_insert_with(|| status.clone());
+            } else if result
+                .as_ref()
+                .is_err_and(|error| error.is::<process::BrowserResponseTimeout>())
+            {
+                diagnostic.insert("cause".into(), json!("browser_response_timeout"));
+            }
+            if let Some(status) = result
+                .as_ref()
+                .ok()
+                .and_then(|value| value.get("screenshot_status"))
+            {
+                diagnostic.insert("screenshot_status".into(), status.clone());
+            }
+            if let Some(stage) = diagnostic.get("stage").cloned() {
+                diagnostic.entry("step_stage").or_insert(stage);
+            }
+        }
         let not_started = !context.is_cancelled()
             && result.as_ref().is_ok_and(|v| {
                 (v["executed"] == false
@@ -396,7 +426,7 @@ impl Controller {
         let saved = store.finish_with_outcome(
             reserved["id"].as_i64().unwrap(),
             reason,
-            diagnostic,
+            Some(&Value::Object(diagnostic)),
             not_started || guarded_failure,
         );
         self.execution_changed();

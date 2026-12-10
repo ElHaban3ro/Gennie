@@ -18,10 +18,64 @@ function debugCode(value) {
   return typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value) ? value : 'playwright_error';
 }
 
+function debugUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048) return undefined;
+  try {
+    const url = new URL(value);
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return undefined;
+    const credential = /(?:^|_)(?:access|auth|code|credential|key|password|secret|session|signature|state|token)(?:_|$)/i;
+    const containsCredential = key => credential.test(key.replace(/([a-z])([A-Z])/g, '$1_$2').replaceAll('-', '_'));
+    for (const key of [...url.searchParams.keys()]) {
+      if (containsCredential(key)) url.searchParams.delete(key);
+    }
+    if ([...new URLSearchParams(url.hash.slice(1).replace(/^.*?\?/u, '')).keys()]
+      .some(key => containsCredential(key.split('/').at(-1)))) url.hash = '';
+    return url.href;
+  } catch { return undefined; }
+}
+
+async function debugPageState(page) {
+  try {
+    if (!page || page.isClosed()) return undefined;
+    return await page.locator('html').evaluate(() => ({
+      ready: document.readyState,
+      main: document.querySelectorAll('main,[role="main"]').length,
+      headings: document.querySelectorAll('h1,h2,h3,[role="heading"]').length,
+      alerts: document.querySelectorAll('[role="alert"]').length,
+      busy: document.querySelectorAll('[aria-busy="true"],[role="progressbar"]').length,
+    }), undefined, {timeout:400});
+  } catch { return undefined; }
+}
+
+function debugFailureDetail(diagnostic) {
+  const detail = {};
+  for (const key of ['cause','step_action','step_stage','stage','actionability','flow_function']) {
+    if (typeof diagnostic[key] === 'string') detail[key] = debugCode(diagnostic[key]);
+  }
+  for (const key of ['timeout_ms','flow_step','item_index','blocked_since_action']) {
+    if (Number.isSafeInteger(diagnostic[key])) detail[key] = diagnostic[key];
+  }
+  if (Array.isArray(diagnostic.step_position)) {
+    detail.step_position = diagnostic.step_position.slice(0,24).map(part => Number.isSafeInteger(part) ? part : debugCode(part));
+  }
+  for (const key of ['blocked_near_failure','blocked_requests']) {
+    if (!Array.isArray(diagnostic[key])) continue;
+    detail[key] = diagnostic[key].slice(0,12).map(item => ({
+      origin: debugUrl(item.origin),
+      ...(typeof item.path === 'string' && /^\/[a-zA-Z0-9_./:-]{0,200}$/.test(item.path) ? {path:item.path} : {}),
+      method: typeof item.method === 'string' && /^[A-Z]{1,12}$/.test(item.method) ? item.method : undefined,
+      type: debugCode(item.resource_type),
+      ...(item.phase ? {phase:debugCode(item.phase)} : {}),
+      ...(Number.isSafeInteger(item.count) ? {count:item.count} : {}),
+    }));
+  }
+  return detail;
+}
+
 export function debugRecorder(directory, request) {
   const run = randomUUID();
   let number = 0, lastImage;
-  async function record(page, action, status, reason, existing, diagnostic) {
+  async function record(page, action, status, reason, existing, diagnostic, evidence) {
     if (!existing) lastDebugTimestamp = Math.max(Date.now(), lastDebugTimestamp + 1);
     const id = existing?.id ?? `${lastDebugTimestamp}-${randomUUID()}`;
     const staging = path.join(directory, `.${id}`);
@@ -39,7 +93,21 @@ export function debugRecorder(directory, request) {
     };
     try {
       let image;
-      if (status !== 'cancelled') image = await captureViewport(page);
+      if (evidence?.lifecycle) {
+        entry.url = debugUrl(evidence.url);
+        entry.detail = evidence.lifecycle;
+      } else if (evidence) {
+        image = evidence.image;
+        entry.url = debugUrl(evidence.url);
+        entry.requested_url = debugUrl(evidence.requestedUrl);
+        entry.recent_urls = [...new Set(evidence.recentUrls.map(debugUrl).filter(Boolean))];
+        entry.detail = debugFailureDetail(diagnostic ?? {});
+        if (evidence.retained) entry.detail.page_retained = true;
+        if (evidence.networkFailures.length) entry.detail.network_failures = evidence.networkFailures;
+        entry.elapsed_ms = evidence.elapsedMs;
+        entry.revision = request.expected_revision;
+        entry.page_state = await debugPageState(page);
+      } else if (status !== 'cancelled') image = await captureViewport(page);
       if (image) lastImage = image;
       if (!image && status === 'failed' && lastImage) {
         image = lastImage;
@@ -134,10 +202,11 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
   const taskPages = new Set();
   const scopes = new Map();
   const deferredTasks = new Set(), deferredScopes = new Set();
+  const lifecycleWrites = new Set(), recentTaskClosures = [];
   const downloads = new Map();
   const documentRequests = new Set();
   const downloadWaiters = new Set();
-  let context, selected, nextPage = 0, nextSnapshot = 0, closing = false;
+  let context, browserId, selected, failurePage, nextPage = 0, nextSnapshot = 0, closing = false;
   let backgroundMode = headless, switchingMode = false, network, restoreVisible = false, visibleTabs, visibleSession;
   const scopeNetworks = new Map();
   let idleTimer, restoreTimer, cleanupTimer, cleanupRunning, cleanupErrorReported = false, idleClosing, idleError;
@@ -152,7 +221,18 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
   const plugins = createWebPlugins({
     directory: path.join(path.dirname(profile), 'plugins'),
     getContext: async () => { if (!context) await open({ background: true }); return context; },
+    canObservePage: page => failurePage?.page !== page,
   });
+  async function retainFailurePage(page) {
+    if (backgroundMode || page.isClosed() || !debugUrl(page.url())) return false;
+    try { await page.route('**/*', route => route.abort()); }
+    catch { return false; }
+    const previous = failurePage;
+    failurePage = remember(page);
+    await page.bringToFront().catch(() => {});
+    if (previous && previous !== failurePage) await previous.page.close().catch(() => {});
+    return !page.isClosed();
+  }
   function observeNetwork(response) {
     let owner;
     try { const page = response.request().frame().page(); owner = [...pages.values()].find(state => state.page === page)?.owner; } catch { /* Peticiones sin frame no se atribuyen. */ }
@@ -165,12 +245,52 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (observation.entries.length > 100) { observation.entries.shift(); observation.truncated = true; }
   }
 
+  function recordTask(state, event, cause, failed = false) {
+    const tracking = state.taskDebug;
+    if (!tracking) return;
+    const write = tracking.record(null, event, failed ? 'failed' : 'ok', failed ? cause : null,
+      undefined, undefined, {
+        url: tracking.url,
+        lifecycle: {tab_id:state.id,browser_session:tracking.browserId,cause,
+          ...(tracking.url === 'about:blank' ? {last_view:'about:blank'} : {})},
+      });
+    lifecycleWrites.add(write);
+    void write.finally(() => lifecycleWrites.delete(write));
+  }
+
+  function requestTaskClose(state, cause) {
+    if (!state?.taskDebug || state.taskDebug.closeReason) return;
+    state.taskDebug.closeReason = cause;
+    recordTask(state, 'task_tab_close_requested', cause);
+  }
+
   function remember(page) {
     for (const state of pages.values()) if (state.page === page) return state;
     const state = { id: String(++nextPage), page, owner: null, title: '', refs: new Map(), frames: new Map(), fullSnapshot: '', refsValid: false, dialog: null, chooser: null, pendingAction: null, onModal: null };
     pages.set(state.id, state);
-    page.on('framenavigated', () => { state.refsValid = false; });
-    page.on('close', () => { pages.delete(state.id); taskPages.delete(state.id); if (selected === state) selected = undefined; });
+    page.on('framenavigated', frame => {
+      state.refsValid = false;
+      if (state.taskDebug && frame === page.mainFrame()) state.taskDebug.url = frame.url();
+    });
+    page.on('crash', () => {
+      if (!state.taskDebug) return;
+      state.taskDebug.crashed = true;
+      recordTask(state, 'task_tab_crashed', 'renderer_crash', true);
+    });
+    page.on('close', () => {
+      if (state.taskDebug) {
+        const cause = state.taskDebug.closeReason ?? (closing ? 'worker_shutdown' :
+          switchingMode ? 'mode_change' : state.taskDebug.crashed ? 'renderer_crash' : 'close_unattributed');
+        recordTask(state, 'task_tab_closed', cause, cause === 'close_unattributed');
+        if (!state.taskDebug.closeReason) {
+          if (recentTaskClosures.length === 32) recentTaskClosures.shift();
+          recentTaskClosures.push({state:{id:state.id,taskDebug:state.taskDebug},at:Date.now(),cause});
+        }
+      }
+      pages.delete(state.id); taskPages.delete(state.id);
+      if (selected === state) selected = undefined;
+      if (failurePage === state) failurePage = undefined;
+    });
     page.on('popup', popup => { const child = remember(popup); child.owner = state.owner; if (state.owner) scopes.get(state.owner)?.pages.add(child.id); });
     page.on('dialog', dialog => { state.dialog = dialog; state.onModal?.({ kind: 'modal' }); });
     page.on('filechooser', chooser => { state.chooser = chooser; state.onModal?.({ kind: 'modal' }); });
@@ -445,6 +565,8 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         args: backgroundMode ? [] : ['--restore-last-session', '--window-size=1280,800', `--load-extension=${windowExtension}`],
       });
       context = launched;
+      const launchedId = randomUUID();
+      browserId = launchedId;
       context.setDefaultTimeout(6000);
       context.setDefaultNavigationTimeout(8000);
       context.on('page', remember);
@@ -453,6 +575,15 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       context.on('requestfinished', request => { if (documentRequests.delete(request)) onActivity('navigation_end'); });
       context.on('requestfailed', request => { if (documentRequests.delete(request)) onActivity('navigation_end'); });
       context.on('close', () => {
+        const cause = closing ? 'worker_shutdown' : switchingMode ? 'mode_change' : 'context_close_unattributed';
+        const recent = recentTaskClosures.filter(item => Date.now() - item.at < 2000
+          && (cause === 'context_close_unattributed' || item.cause === cause));
+        const related = new Set([...pages.values()].filter(state => state.taskDebug)
+          .concat(recent.map(item => item.state)));
+        for (const state of related) {
+          if (state.taskDebug.browserId === launchedId) recordTask(state, 'task_browser_closed', cause, !closing && !switchingMode);
+        }
+        recentTaskClosures.length = 0;
         if (context === launched) { context = undefined; selected = undefined; pages.clear(); taskPages.clear(); scopes.clear(); deferredTasks.clear(); deferredScopes.clear(); clearTimeout(cleanupTimer); scopeNetworks.clear(); documentRequests.clear(); if (!switchingMode) { onBrowserClose(); if (!activeRequests) scheduleIdle(); } }
       });
       context.pages().forEach(remember);
@@ -578,7 +709,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       deferredScopes.delete(owner);
       scope = scopes.get(owner);
       if (scope) return;
-      if (context && !backgroundMode) await execute({ method: 'background' });
+      if (context && !backgroundMode && !taskPages.size && !failurePage) await execute({ method: 'background' });
       try {
         if (!context) await open({ background: true });
         const state = remember(await context.newPage());
@@ -595,7 +726,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     for (const id of scope.pages) if (!pages.has(id)) scope.pages.delete(id);
     if (!scope.pages.has(scope.selected)) scope.selected = scope.pages.values().next().value;
     if (request.page_id && !scope.pages.has(request.page_id)) fail('closed');
-    if (request.method === 'open') return { open: true, page_id: scope.selected, background: true };
+    if (request.method === 'open') return { open: true, page_id: scope.selected, background: backgroundMode };
     if (request.method === 'tabs') {
       const operation = request.action || 'list';
       if (operation === 'create') {
@@ -623,7 +754,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (request.method === 'open') return open(request);
     if (request.method === 'background') {
       if (context && !backgroundMode) {
-        if (taskPages.size || scopes.size) fail('task_active');
+        if (taskPages.size || scopes.size || failurePage) fail('task_active');
         if (documentRequests.size || [...downloads.values()].some(item => item.status === 'pending') || [...pages.values()].some(state => state.pendingAction || modal(state))) fail('action_pending');
         const current = [...pages.values()].filter(state => !state.page.isClosed());
         const readiness = await Promise.all(current.map(state => bounded(state.page.evaluate(() => document.readyState).catch(() => null), 1000)));
@@ -646,12 +777,21 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     }
     if (request.method === 'task_page') {
       if (request.action === 'create') {
-        if (context && !backgroundMode) await execute({ method: 'background' });
+        const visible = request.visible === true;
+        if (!visible && context && !backgroundMode) await execute({ method: 'background' });
         try {
-          if (!context) await open({ background: true });
+          if (!context || (visible && backgroundMode)) await open({ background: !visible });
           const state = remember(await context.newPage());
           state.owner = `task:${state.id}`;
           taskPages.add(state.id);
+          if (request.candidate_id && request.plugin_id) {
+            state.taskDebug = {
+              record: debugRecorder(path.join(path.dirname(profile), 'debug-lifecycle'), request),
+              browserId,
+              url: state.page.url(),
+            };
+            recordTask(state, 'task_tab_opened', 'constructor');
+          }
           return { page_id: state.id };
         } catch (error) {
           if (!taskPages.size && restoreVisible) {
@@ -662,6 +802,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       }
       const state = pages.get(request.page_id);
       if (state && !taskPages.has(state.id)) fail('closed');
+      requestTaskClose(state, 'task_cleanup');
       if (state && pendingFor([state])) {
         deferredTasks.add(state.id); scheduleDeferredCleanup();
         if (modal(state)) onWarning('cleanup_pending');
@@ -675,8 +816,12 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (request.method === 'candidate') {
       if (!/^job_[0-9]+$/.test(request.candidate_id || '')) fail('invalid_arguments');
       const base = (await plugins.dispatch({ action: 'get', plugin_id: request.plugin_id || request.manifest?.id })).plugin;
-      const candidate = createWebPlugins({ directory: path.join(path.dirname(profile), 'plugins', 'candidates', request.candidate_id), verificationBase: base, getContext: async () => { if (!context) await open({ background: true }); return context; } });
-      return candidate.dispatch(request, signal);
+      const candidate = createWebPlugins({ directory: path.join(path.dirname(profile), 'plugins', 'candidates', request.candidate_id), verificationBase: base, getContext: async () => { if (!context) await open({ background: true }); return context; }, canObservePage:page => failurePage?.page !== page });
+      const inspectFailure = ['run','verify'].includes(request.action) && !backgroundMode;
+      return candidate.dispatch(inspectFailure ? {
+        ...request,
+        retain_failure_page: page => signal?.aborted ? false : retainFailurePage(page),
+      } : request, signal);
     }
     if (request.method === 'plugin_run' && !request.scope && ['run', 'verify'].includes(request.action)) {
       const scope = `manual:${randomUUID()}`;
@@ -713,7 +858,10 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       }
       const state = stateFor(request);
       if (operation === 'select') await state.page.bringToFront();
-      else if (operation === 'close') { await clearRefs(state); await state.page.close(); }
+      else if (operation === 'close') {
+        requestTaskClose(state, 'browser_tool_close');
+        await clearRefs(state); await state.page.close();
+      }
       else fail('invalid_arguments');
       return { open: !!context, tabs: await tabList(), page_id: selected?.id || null };
     }
@@ -950,6 +1098,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     const states = [...pages.values()];
     for (const record of downloads.values()) if (record.status === 'pending') await record.download.cancel().catch(() => {});
     await context?.close();
+    await Promise.all(lifecycleWrites);
     await Promise.all([...downloads.values()].map(record => record.task));
     await Promise.all(states.map(state => state.pendingAction).filter(Boolean));
   }
@@ -966,6 +1115,9 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         && (!recipe || ['run', 'verify'].includes(request.action))
         ? debugRecorder(path.join(path.dirname(profile), 'debug'), request) : null;
       if (trace) request = { ...request, debug_capture: trace };
+      if (recipe && Number.isSafeInteger(request.debug_attempt) && ['run','verify'].includes(request.action)) {
+        request = { ...request, debug_failure: debugRecorder(path.join(path.dirname(profile), 'debug-failures'), request) };
+      }
       const activeStep = trace && !recipe ? await trace.begin(operation) : null;
       try {
         // La comprobación del encargo solo lee el catálogo publicado.

@@ -72,9 +72,19 @@ pub fn tools(controller: Controller) -> Vec<Tool> {
                 }
                 Some("get") => {
                     let job_id = value["job_id"].as_i64().ok_or("Falta job_id")?;
-                    Ok(
-                        json!({"job":controller.0.store.get(job_id)?,"builder_messages":controller.0.store.message_counts(job_id)?}),
-                    )
+                    let job = controller.0.store.get(job_id)?;
+                    let mut result = json!({"job":job,"builder_messages":controller.0.store.message_counts(job_id)?});
+                    if let Ok(mut failures) = controller
+                        .0
+                        .browser
+                        .recent_candidate_failures(&job.plugin_id, job.id)
+                    {
+                        for attempt in &mut failures {
+                            attempt["summary"] = json!(worker::web_failure_description(attempt));
+                        }
+                        result["recent_web_failures"] = json!(failures);
+                    }
+                    Ok(result)
                 }
                 Some("cancel") => Ok(
                     json!({"job":controller.cancel(value["job_id"].as_i64().ok_or("Falta job_id")?)?}),

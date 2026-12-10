@@ -528,22 +528,33 @@ function programRuntime(signal) {
 
 export async function captureViewport(page) {
   try {
-    if (!page || page.isClosed()) return undefined;
+    // Las pestañas auxiliares pueden analizar HTML sin renderizar un documento.
+    if (!page || page.isClosed() || page.url() === 'about:blank') return undefined;
     const mask = page.frames().map(frame => frame.locator('input, textarea, [contenteditable]:not([contenteditable="false"])'));
     const bytes = await page.screenshot({type:'jpeg',quality:55,scale:'css',timeout:600,mask});
     if (bytes.length <= 512 * 1024) return bytes;
   } catch { /* La captura es evidencia opcional y no cambia el resultado de la receta. */ }
 }
 
-function candidateScreenshot(mode, signal) {
+function candidateScreenshot(mode, signal, request) {
   const owned = new WeakSet();
-  let current, held;
+  const recentUrls = [];
+  const networkFailures = [];
+  const started = performance.now();
+  let current, held, requestedUrl;
+  function remember(page) {
+    const url = page?.url?.();
+    if (!url || url === 'about:blank' || recentUrls.at(-1) === url) return;
+    recentUrls.push(url);
+    if (recentUrls.length > 4) recentUrls.shift();
+  }
   async function release() {
     const previous = held;
     held = undefined;
     if (previous) await previous.close().catch(() => {});
   }
   return {
+    target(url) { requestedUrl = url; },
     async beforeOpen() {
       await release();
       current = undefined;
@@ -551,25 +562,53 @@ function candidateScreenshot(mode, signal) {
     opened(page) {
       owned.add(page);
       current = page;
+      if (request.debug_failure) {
+        const record = (resource, status) => {
+          if (networkFailures.length === 16) networkFailures.shift();
+          networkFailures.push({resource:resource.resourceType(),status});
+        };
+        page.on?.('response', response => {
+          if (response.status() >= 400) record(response.request(), response.status());
+        });
+        page.on?.('requestfailed', resource => record(resource, 'failed'));
+      }
     },
     use(page) {
-      if (owned.has(page)) current = page;
+      if (owned.has(page)) {
+        current = page;
+        if (request.debug_failure) remember(page);
+      }
     },
+    observe(page) { if (request.debug_failure) { current = page; remember(page); } },
     async close(page, close) {
       if (page !== current || !owned.has(page) || signal?.aborted) return close();
       // Conserva solo la última pestaña propia hasta conocer el resultado.
       held = {page,close};
     },
-    async finish(result) {
+    async finish(result, verificationIncomplete) {
       try {
         if (!result || signal?.aborted || result.status === 'cancelled') return;
-        if (mode === 'on_failure' && ['ok','already_satisfied'].includes(result.status)) {
-          result.screenshot_status = 'not_needed';
-          return;
+        const failed = !['ok','already_satisfied'].includes(result.status) || verificationIncomplete;
+        const deliver = mode === 'on_result' || (mode === 'on_failure' && failed);
+        if (mode && !deliver) result.screenshot_status = 'not_needed';
+        if (!deliver && !(failed && (request.debug_failure || request.retain_failure_page))) return;
+        const page = held?.page ?? current;
+        const elapsedMs = Math.round(performance.now() - started);
+        const bytes = await captureViewport(page);
+        let retained = false;
+        if (failed && held && request.retain_failure_page && !signal?.aborted) {
+          retained = await request.retain_failure_page(held.page);
+          if (retained) held = undefined;
         }
-        const bytes = await captureViewport(held?.page);
-        result.screenshot_status = bytes ? 'captured' : 'unavailable';
-        if (bytes) result.image = {data:bytes.toString('base64'),mime_type:'image/jpeg'};
+        if (failed && request.debug_failure) {
+          await request.debug_failure(page, request.action, 'failed',
+            result.diagnostic?.code || (result.status === 'ok' ? 'result_truncated' : result.status),
+            undefined, result.diagnostic, {image:bytes,url:page?.url?.(),requestedUrl,recentUrls,elapsedMs,networkFailures,retained});
+        }
+        if (deliver) {
+          result.screenshot_status = bytes ? 'captured' : 'unavailable';
+          if (bytes) result.image = {data:bytes.toString('base64'),mime_type:'image/jpeg'};
+        }
       } finally {
         await release();
       }
@@ -620,7 +659,9 @@ function pacedContext(context, signal, override = {}) {
       if (key === 'close' && override.screenshot && target === page) {
         return (...args) => override.screenshot.close(page, () => member.apply(target,args));
       }
-      if (key === 'pages' || key === 'frames') return (...args) => member.apply(target,args).map(item => wrap(item, key === 'pages' ? item : page));
+      if (key === 'pages') return (...args) => member.apply(target,args)
+        .filter(override.canObservePage ?? (() => true)).map(item => wrap(item, item));
+      if (key === 'frames') return (...args) => member.apply(target,args).map(item => wrap(item, page));
       if (factories.has(key)) return (...args) => {
         const result = member.apply(target,args);
         const wrapResult = item => Array.isArray(item) ? item.map(child => wrap(child, page)) : wrap(item, page);
@@ -848,7 +889,7 @@ function readFailure(result, blocked) {
   return result.status === 'ok' || !blocked?.length ? result : {...result,diagnostic:{code:'program_error',phase:'read',...result.diagnostic,blocked_requests:blocked}};
 }
 
-export function createWebPlugins({ directory, getContext, verificationBase, interactionDelay }) {
+export function createWebPlugins({ directory, getContext, verificationBase, interactionDelay, canObservePage }) {
   async function prepare() {
     await pluginFs.mkdir(directory, { recursive: true, mode: 0o700 });
     const info = await pluginFs.lstat(directory);
@@ -906,12 +947,13 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       return result;
     },signal);
     const target = pluginTarget(manifest, fn, args);
+    screenshot?.target(target);
     let context;
     try { context = await getContext(); }
     catch (error) { return {status:'browser_unavailable',executed:false,diagnostic:{code:programErrorCode(error),phase:'prepare'},message:'No se pudo preparar el navegador; la función no se ejecutó.'}; }
     if (!context) return { status: 'browser_unavailable', executed:false, diagnostic:{code:'program_error',phase:'prepare'}, message:'El navegador no está disponible; la función no se ejecutó.' };
     if (signal?.aborted) return {status:'cancelled',executed:false};
-    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace,screenshot});
+    context = pacedContext(context, signal, {...interactionDelay,onInteraction:()=>{interaction.started=true;},trace,screenshot,canObservePage});
     if (['linkedin_notifications','linkedin_conversations'].includes(fn.transport)) return linkedinRead(context,manifest,fn,args,signal);
     if (fn.workflow !== undefined) return executeWorkflow(context,target,manifest,fn,args,signal,interaction);
     if (fn.transport === 'sequence') {
@@ -924,6 +966,7 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         const data=await runSequenceSteps(page,manifest,fn,args,signal,fn.steps,true,index=>{stepIndex=index;stage=fn.steps[index-1]?.action==='read'?'read':'action';},state);
         if (fn.selector !== undefined) {
           stage='read';
+          stepIndex=0;
           const read=readFailure(await extractPluginText(page,fn,()=>15000,manifest.origin),blocked);
           if (read.status !== 'ok' && (observation || !state.action_started)) return {...read,...(!state.action_started ? {input_started:false} : {})};
           if (read.status !== 'ok') return {...read,status:'result_uncertain',diagnostic:{code:'program_error',phase:'read',...read.diagnostic},message:'La extracción final no confirmó el resultado de la secuencia; comprueba su efecto antes de repetirla.'};
@@ -932,8 +975,12 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return {status:'ok',data};
       } catch (error) {
         const noAction=fn.selector!==undefined && !state.action_started;
+        const stepAction=error.code === 'postcondition_failed' ? undefined : fn.steps[stepIndex-1]?.action;
         return readFailure({...(noAction ? {input_started:false} : {}),status:observation || noAction ? (error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed') : 'result_uncertain',diagnostic:{code:programErrorCode(error),...error.read_diagnostic,
-          phase:error.code === 'postcondition_failed' ? 'verify' : stage,...(state.skipped_steps.length ? {skipped_steps:state.skipped_steps} : {}),...(stage === 'action' && error.code !== 'postcondition_failed' ? {step_index:stepIndex,...(fn.steps[stepIndex-1]?.action === 'click' ? {actionability:clickActionability(error)} : {})} : {})},
+          phase:error.code === 'postcondition_failed' ? 'verify' : stage,...(state.skipped_steps.length ? {skipped_steps:state.skipped_steps} : {}),
+          ...(stepAction ? {step_index:stepIndex,step_action:stepAction} : {}),
+          ...(stepAction === 'click' ? {actionability:clickActionability(error)} : {}),
+          ...(error.name === 'TimeoutError' && ['wait_visible','expect_text'].includes(stepAction) ? {timeout_ms:15000} : {})},
           message:observation || noAction ? 'No se completó la lectura; corrige la receta con evidencia de la vista.' : 'La secuencia no confirmó su resultado; comprueba su efecto antes de repetirla.'},blocked);
       } finally { await page?.close().catch(()=>{}); }
     }
@@ -993,12 +1040,13 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
     if (fn.transport === 'gmail_inbox') {
       if (!Number.isSafeInteger(args.pagina) || args.pagina < 1 || args.pagina > 100) return {status:'invalid_arguments',executed:false};
       const page = await context.newPage();
-      let stage='open';
+      let stage='navigate', timeoutMs=20000;
       const searchQuery=args.consulta?.trim();
       try {
         await page.goto(searchQuery === undefined ? target : target+'#search/'+encodeURIComponent(searchQuery),{waitUntil:'domcontentloaded',timeout:20000});
         if (new URL(page.url()).origin !== manifest.origin) return pluginAuth(manifest);
         stage='search';
+        timeoutMs=undefined;
         if (searchQuery === undefined) {
           const search=page.getByRole('textbox',{name:'Buscar en el correo electrónico',exact:true});
           await search.waitFor({timeout:15000});
@@ -1021,20 +1069,27 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         }
         if (new URL(page.url()).origin !== manifest.origin) return pluginAuth(manifest);
         stage='rows';
+        timeoutMs=15000;
         await page.locator('[aria-label="Mostrar más mensajes"]:visible').first().waitFor({state:'visible',timeout:15000});
         const rows=page.locator('[role=grid]:visible [role=row] [data-legacy-thread-id]');
         await rows.first().waitFor({state:'attached',timeout:15000});
         stage='pagination';
+        timeoutMs=undefined;
         for (let i=1;i<args.pagina;i++) {
+          timeoutMs=undefined;
           const next=page.getByRole('button',{name:/^(Resultados siguientes|Anterior)$/});
           const matches=await next.count();
           const disabled=matches === 1 ? await next.getAttribute('aria-disabled') === 'true' : null;
-          if (matches !== 1 || disabled) return {status:'page_not_available',diagnostic:{code:'page_unavailable',phase:'read',matches,disabled},message:'No se encontró una página siguiente disponible.'};
+          if (matches !== 1 || disabled) return {status:'page_not_available',diagnostic:{code:'page_unavailable',phase:'read',stage,matches,disabled},message:'No se encontró una página siguiente disponible.'};
           const before=await rows.first().getAttribute('data-legacy-thread-id');
-          await next.click({timeout:10000});
+          timeoutMs=10000;
+          await next.click({timeout:timeoutMs});
           if (new URL(page.url()).origin !== manifest.origin) return {status:'redirect_blocked'};
-          await page.waitForFunction(old=>{const grids=Array.from(document.querySelectorAll('[role=grid]'));const grid=grids.find(node=>node.getClientRects().length>0);const first=grid?.querySelector('[role=row] [data-legacy-thread-id]');return first && first.getAttribute('data-legacy-thread-id') !== old;},before,{timeout:15000});
+          timeoutMs=15000;
+          await page.waitForFunction(old=>{const grids=Array.from(document.querySelectorAll('[role=grid]'));const grid=grids.find(node=>node.getClientRects().length>0);const first=grid?.querySelector('[role=row] [data-legacy-thread-id]');return first && first.getAttribute('data-legacy-thread-id') !== old;},before,{timeout:timeoutMs});
         }
+        stage='extract';
+        timeoutMs=undefined;
         const data=await page.evaluate(()=>{
           const visible=selector=>Array.from(document.querySelectorAll(selector)).find(node=>node.getClientRects().length>0);
           const grid=visible('[role=grid]');
@@ -1046,13 +1101,16 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         if (Buffer.byteLength(JSON.stringify(data)) > 100000) return {status:'response_too_large'};
         return {status:'ok',data};
       } catch (error) {
-        return {status:error?.name === 'TimeoutError' ? 'timeout' : 'execution_failed', diagnostic:{code:programErrorCode(error),phase:'read',stage}, message:'No se completó la consulta de Recibidos.'};
+        return {status:error?.name === 'TimeoutError' ? 'timeout' : 'execution_failed',
+          diagnostic:{code:programErrorCode(error),phase:'read',stage,...(error?.name === 'TimeoutError' && timeoutMs !== undefined ? {timeout_ms:timeoutMs} : {})},
+          message:'No se completó la consulta de Recibidos.'};
       } finally { await page.close(); }
     }
     if (fn.transport === 'observe') {
       // No abre ni navega: lee únicamente una página ya presente, sin código del plugin.
       const page = context.pages().find(candidate => observationUrlMatches(candidate.url(), target));
       if (!page) return { status:'page_not_available', message:'La página necesaria no está abierta.' };
+      screenshot?.observe(page);
       const openedUrl = page.url();
       if (fn.ready_selector) await locate(page, fn.ready_selector).first().waitFor({state:'visible',timeout:6500});
       const values = await locate(page, fn.selector).allTextContents({timeout:6500});
@@ -1100,19 +1158,22 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       return { status: 'redirect_limit' };
     }
     const page = await context.newPage();
-    let stage = 'navigate',blocked;
+    let stage = 'navigate', blocked, timeoutMs;
+    const recordTimeout = () => { timeoutMs=timeout(); return timeoutMs; };
     try {
       // La extracción usa una pestaña propia, sin cambiar la seleccionada por el usuario.
       blocked=await guardReadRequests(page,manifest,fn);
-      const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: timeout() });
+      const response = await page.goto(target, { waitUntil: 'domcontentloaded', timeout: recordTimeout() });
       if (pluginLogin(manifest, page.url()) || response?.status() === 401) return pluginAuth(manifest);
       if (response?.status() === 403) return { status: 'access_denied', http_status: 403 };
       if (new URL(page.url()).origin !== manifest.origin) return { status: 'redirect_blocked' };
       if (response && !response.ok()) return { status: 'http_error', http_status: response.status() };
       if (fn.login_selector && await page.locator(fn.login_selector).first().isVisible()) return pluginAuth(manifest);
-      return readFailure(await extractPluginText(page, fn, timeout, manifest.origin, next => { stage=next; }),blocked);
+      return readFailure(await extractPluginText(page, fn, recordTimeout, manifest.origin, next => { stage=next; timeoutMs=undefined; }),blocked);
     } catch (error) {
-      return readFailure({ status: error?.name === 'TimeoutError' ? 'timeout' : 'execution_failed', diagnostic:{code:programErrorCode(error),phase:'read',stage}, message:'No se completó la extracción de la página.' },blocked);
+      return readFailure({ status: error?.name === 'TimeoutError' ? 'timeout' : 'execution_failed',
+        diagnostic:{code:programErrorCode(error),phase:'read',stage,...(error?.name === 'TimeoutError' && timeoutMs !== undefined ? {timeout_ms:timeoutMs} : {})},
+        message:'No se completó la extracción de la página.' },blocked);
     } finally { await page.close(); }
   }
   async function catalogueRecords() {
@@ -1185,13 +1246,16 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
       if (['prepare','preflight','inspect_read'].includes(request.action)) return { status: 'ready', executed: false, plugin_id: record.manifest.id, plugin_name: record.manifest.name, function_name: fn.name, revision: record.revision, transport: fn.transport, observation_only: observationOnly(fn, record.manifest), ...(request.action === 'prepare' ? { monitoring_fields: monitoringFields(fn), monitoring_tracking: fn.workflow?.tracking } : {}), ...(fn.workflow || fn.transport === 'read_flow' ? { guarded_workflow_steps: guardedReadSteps(fn, record.manifest) } : {}) };
       let result;
       const interaction={started:false};
-      const screenshot = request.method === 'candidate' && ['on_failure','on_result'].includes(request.screenshot)
-        ? candidateScreenshot(request.screenshot, signal) : null;
+      const screenshotMode = request.screenshot ?? 'on_failure';
+      const deliveryMode = request.method === 'candidate' && ['on_failure','on_result'].includes(screenshotMode)
+        ? screenshotMode : null;
+      const screenshot = deliveryMode || request.debug_failure || request.retain_failure_page
+        ? candidateScreenshot(deliveryMode, signal, request) : null;
       try { result = await execute(record.manifest, fn, args, request.gmail_evidence, signal, interaction, request.debug_capture, screenshot); }
       catch (error) {
         if (error.code === 'invalid_plugin_arguments') throw error;
         result = fn.transport === 'program' ? { status: 'result_uncertain', message: 'El bloque pudo realizar cambios antes de fallar. Comprueba el resultado antes de repetirlo.' } : { status: error.code === 'response_too_large' ? 'response_too_large' : error.code === 'site_changed' ? 'site_changed' : error.name === 'TimeoutError' ? 'timeout' : 'execution_failed' };
-      } finally { if (screenshot) await screenshot.finish(result); }
+      } finally { if (screenshot) await screenshot.finish(result, request.action === 'verify' && fn.workflow && result?.truncated === true); }
       if (fn.transport !== 'program' && result.status !== 'ok' && !interaction.started) {
         result.executed=false;
         result.diagnostic={...result.diagnostic,code:result.diagnostic?.code || 'program_error',phase:'prepare'};
