@@ -305,7 +305,10 @@ impl Flow {
                 "Comparando las filas con la referencia del análisis",
             );
             let reference = reference_rows(plan, &capture.reads);
-            let check = check_list(plan, reference.as_deref(), actual);
+            if let Err(detail) = &reference {
+                self.activity.record("Ca2Web", detail.clone());
+            }
+            let check = check_list(plan, reference.as_deref().map_err(String::as_str), actual);
             if check.status != CheckStatus::Match {
                 return review(Some(artifact), check.status, check.detail);
             }
@@ -362,34 +365,47 @@ impl Flow {
 fn reference_rows(
     plan: &ListCheck,
     reads: &BTreeMap<String, String>,
-) -> Option<Vec<BTreeMap<String, String>>> {
+) -> std::result::Result<Vec<BTreeMap<String, String>>, String> {
     let mut used = HashSet::new();
-    plan.rows
+    let mut missing = 0;
+    let mut repeated = 0;
+    let rows: Vec<BTreeMap<String, String>> = plan
+        .rows
         .iter()
         .map(|row| {
             row.iter()
-                .map(|(field, selector)| {
+                .filter_map(|(field, selector)| {
                     if !used.insert(selector) {
+                        repeated += 1;
                         return None;
                     }
-                    Some((field.clone(), reads.get(selector)?.clone()))
+                    let Some(value) = reads.get(selector) else {
+                        missing += 1;
+                        return None;
+                    };
+                    Some((field.clone(), value.clone()))
                 })
                 .collect()
         })
-        .collect()
+        .collect();
+    if missing == 0 && repeated == 0 {
+        return Ok(rows);
+    }
+    let confirmed = rows.iter().map(BTreeMap::len).sum::<usize>();
+    let required = confirmed + missing + repeated;
+    Err(format!(
+        "La rutina devolvió un resultado. La referencia DOM acredita {confirmed} de {required} campos del plan. Sin lectura registrada: {missing}. Selectores repetidos: {repeated}."
+    ))
 }
 
 fn check_list(
     plan: &ListCheck,
-    reference: Option<&[BTreeMap<String, String>]>,
+    reference: std::result::Result<&[BTreeMap<String, String>], &str>,
     actual: &Value,
 ) -> Check {
     let (status, detail) = match reference {
-        None => (
-            CheckStatus::Inconclusive,
-            "Faltan lecturas DOM independientes y completas de la lista.",
-        ),
-        Some(expected) => {
+        Err(detail) => (CheckStatus::Inconclusive, detail),
+        Ok(expected) => {
             let rows = actual
                 .pointer(&plan.result_pointer)
                 .and_then(Value::as_array);
@@ -653,31 +669,32 @@ mod tests {
         let reference = reference_rows(&plan, &reads).unwrap();
         let mut actual = json!({"entries":values});
         assert_eq!(
-            check_list(&plan, Some(&reference), &actual).status,
+            check_list(&plan, Ok(&reference), &actual).status,
             CheckStatus::Match
         );
         actual["entries"].as_array_mut().unwrap().swap(3, 4);
         assert_eq!(
-            check_list(&plan, Some(&reference), &actual).status,
+            check_list(&plan, Ok(&reference), &actual).status,
             CheckStatus::Mismatch
         );
         actual["entries"].as_array_mut().unwrap().swap(3, 4);
 
         plan.continuation_pointer = Some("/next".into());
         assert_eq!(
-            check_list(&plan, Some(&reference), &actual).status,
+            check_list(&plan, Ok(&reference), &actual).status,
             CheckStatus::Mismatch
         );
         actual["next"] = json!("synthetic-cursor");
         assert_eq!(
-            check_list(&plan, Some(&reference), &actual).status,
+            check_list(&plan, Ok(&reference), &actual).status,
             CheckStatus::Inconclusive
         );
 
         reads.remove(".row:nth-child(5) .sender");
-        assert!(reference_rows(&plan, &reads).is_none());
+        let incomplete = reference_rows(&plan, &reads).unwrap_err();
+        assert!(incomplete.contains("9 de 10 campos"));
         assert_eq!(
-            check_list(&plan, None, &actual).status,
+            check_list(&plan, Err(&incomplete), &actual).status,
             CheckStatus::Inconclusive
         );
     }

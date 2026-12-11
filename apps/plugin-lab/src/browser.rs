@@ -206,6 +206,15 @@ fn monitored(
                 arguments["page_id"] = json!(page_id);
             }
             if name == "browser_navigate" {
+                if !evidence.reads.is_empty() {
+                    activity.record(
+                        "Ca2Web",
+                        format!(
+                            "La navegación descartó {} lecturas de la referencia anterior",
+                            evidence.reads.len()
+                        ),
+                    );
+                }
                 *evidence = VisualEvidence {
                     dom_calls: evidence.dom_calls,
                     ..VisualEvidence::default()
@@ -254,7 +263,7 @@ fn monitored(
                     arguments["action"].as_str(),
                     Some("create" | "select" | "close")
                 );
-            let reply = call(arguments, context);
+            let mut reply = call(arguments, context);
             if changes_tab && reply.is_ok() {
                 *evidence = VisualEvidence {
                     dom_calls: evidence.dom_calls,
@@ -272,19 +281,28 @@ fn monitored(
                 evidence.inspected = false;
                 evidence.reads.clear();
             }
-            if let Ok(value) = &reply
+            if let Ok(value) = &mut reply
                 && inspect
-                && evidence.page_id.as_deref() == value["page_id"].as_str()
             {
-                if let Some(selector) = read_selector
-                    && value["url"].as_str() == evidence.url.as_deref()
-                    && let Some(data) = value["data"].as_str()
-                    && data.encode_utf16().count() < 1024
-                    && !data.trim().is_empty()
-                {
-                    evidence.reads.insert(selector, data.to_owned());
-                    evidence.inspected = true;
+                if let Some(selector) = read_selector {
+                    let registered = evidence.record_read(selector, value);
+                    if let Err(reason) = registered {
+                        activity.record(
+                            "Ca2Web",
+                            format!("Lectura excluida de la referencia · {reason}"),
+                        );
+                    }
+                    if let Some(fields) = value.as_object_mut() {
+                        fields.insert(
+                            "ca2web_reference".into(),
+                            json!({
+                                "registered": registered.is_ok(),
+                                "reason": registered.err(),
+                            }),
+                        );
+                    }
                 } else if name == "browser_find"
+                    && evidence.page_id.as_deref() == value["page_id"].as_str()
                     && value["targets"]
                         .as_array()
                         .is_some_and(|targets| !targets.is_empty())
@@ -331,6 +349,31 @@ impl WebSession {
 }
 
 impl VisualEvidence {
+    fn record_read(
+        &mut self,
+        selector: String,
+        response: &serde_json::Value,
+    ) -> Result<(), &'static str> {
+        if self.page_id.as_deref() != response["page_id"].as_str() {
+            return Err("otra pestaña");
+        }
+        if self.url.as_deref() != response["url"].as_str() {
+            return Err("la dirección cambió desde la navegación");
+        }
+        let text = response["data"]
+            .as_str()
+            .ok_or("la respuesta no fue textual")?;
+        if text.encode_utf16().count() >= 1024 {
+            return Err("el texto alcanzó el límite de lectura");
+        }
+        if text.trim().is_empty() {
+            return Err("el campo estaba vacío");
+        }
+        self.reads.insert(selector, text.to_owned());
+        self.inspected = true;
+        Ok(())
+    }
+
     pub(crate) fn renew_inspection_budget(&mut self) {
         self.dom_calls = 0;
     }
@@ -393,11 +436,22 @@ mod tests {
         navigate(url, Default::default())?;
         assert!(screenshot(json!({"page_id":"2"}), Default::default()).is_err());
         screenshot(json!({}), Default::default())?;
-        read(cell.clone(), Default::default())?;
+        assert_eq!(
+            read(cell.clone(), Default::default())?["ca2web_reference"]["registered"],
+            true
+        );
         {
-            let state = evidence.lock().unwrap();
+            let mut state = evidence.lock().unwrap();
             assert!(state.inspected);
             assert_eq!(state.reads[".row .subject"], "Asunto sintético");
+            assert_eq!(
+                state.record_read(
+                    ".row .sender".into(),
+                    &json!({"page_id":"1","url":"https://example.test/other","data":"Remitente sintético"}),
+                ),
+                Err("la dirección cambió desde la navegación")
+            );
+            assert_eq!(state.reads.len(), 1);
         }
         screenshot(json!({}), Default::default())?;
         assert!(evidence.lock().unwrap().reads.is_empty());
