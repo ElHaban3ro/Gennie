@@ -224,15 +224,23 @@ impl Controller {
             Some("plugin_run" | "candidate" | "plugins")
         ) && matches!(
             request["action"].as_str(),
-            Some("run" | "verify" | "prepare" | "save" | "delete" | "promote")
+            Some("run" | "verify" | "prepare" | "save" | "delete" | "promote" | "import")
         );
         if !guarded {
             return Ok(None);
         }
-        let Some(plugin) = request["plugin_id"]
-            .as_str()
-            .or_else(|| request.pointer("/manifest/id").and_then(Value::as_str))
-        else {
+        let plugin = if request["action"] == "import" {
+            request["new_id"].as_str().or_else(|| {
+                request
+                    .pointer("/package/manifest/id")
+                    .and_then(Value::as_str)
+            })
+        } else {
+            request["plugin_id"]
+                .as_str()
+                .or_else(|| request.pointer("/manifest/id").and_then(Value::as_str))
+        };
+        let Some(plugin) = plugin else {
             return Ok(None);
         };
         let store = self.attempt_store()?;

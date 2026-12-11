@@ -146,6 +146,14 @@ pub(super) enum PluginChange {
         manifest: Value,
         expected_revision: i64,
     },
+    Export {
+        plugin_id: String,
+        expected_revision: i64,
+    },
+    Import {
+        package: Value,
+        new_id: String,
+    },
     McpGet {
         server_id: String,
     },
@@ -395,10 +403,12 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
         }
         Command::PluginChange { change } => {
             let expected = match change {
-                PluginChange::Save { .. } => Some("saved"),
+                PluginChange::Save { .. } | PluginChange::Import { .. } => Some("saved"),
                 PluginChange::Delete { .. } => Some("deleted"),
+                PluginChange::Export { .. } => Some("exported"),
                 _ => None,
             };
+            let importing = matches!(change, PluginChange::Import { .. });
             let source_details = matches!(change, PluginChange::McpGet { .. });
             let mut result = catalogue_result(api::plugin_request, json!(change))?;
             if source_details {
@@ -412,6 +422,12 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
                 && result["status"] != expected
             {
                 return Err(match result["status"].as_str() {
+                    Some("revision_conflict") if importing => {
+                        "Ya existe un plugin con ese identificador. Elige otro para importar una copia."
+                    }
+                    Some("review_required") if importing => {
+                        "Ese identificador tiene un intento pendiente. Revísalo en Plugins o elige otro identificador."
+                    }
                     Some("revision_conflict") => {
                         "El plugin cambió. Actualiza el catálogo antes de continuar."
                     }

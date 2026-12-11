@@ -86,7 +86,7 @@ export type Message = {
 }
 export type History = { messages: Message[]; before: Cursor | null; assistant: string }
 export type LogoSource = { kind: "web"; url: string } | { kind: "desktop"; name: string }
-export type Plugin = { revision: number; manifest: { id: string; origin?: string; name?: string; title?: string; display_name?: string; description?: string; functions?: { name: string }[] } }
+export type Plugin = { revision: number; verified?: Record<string, { revision: number }>; manifest: { id: string; origin?: string; name?: string; title?: string; display_name?: string; description?: string; functions?: { name: string }[] } }
 export type McpSource = { id: string; revision: number; label?: string; name?: string; enabled?: boolean; allowed_tools?: string[]; specification?: Record<string, unknown> }
 export type PluginCatalogue = {
   catalogue_status?: string

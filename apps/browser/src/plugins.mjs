@@ -7,6 +7,7 @@ import { randomUUID as pluginUUID, createHash as pluginHash, randomInt } from 'n
 import { setTimeout as delayTimer } from 'node:timers/promises';
 
 const PLUGIN_LIMIT = 128 * 1024;
+const PORTABLE_PLUGIN_FORMAT = 'gennie.web-plugin';
 const activeReadBatches = new Set();
 const pluginId = value => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
 const pluginObject = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -1284,6 +1285,15 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
   async function capacity(previous) {
     if ((!previous || previous.deleted) && (await catalogueRecords()).length >= 50) pluginFail('plugin_storage_error');
   }
+  async function saveManifest(manifest, expectedRevision) {
+    const previous = await load(manifest.id);
+    if (expectedRevision !== (previous && !previous.deleted ? previous.revision : 0))
+      return { status: 'revision_conflict' };
+    await capacity(previous);
+    const record = { manifest, revision: (previous?.revision || 0) + 1, updated_at: new Date().toISOString(), verified: {} };
+    await store(record);
+    return { status: 'saved', plugin: record };
+  }
   return {
     async dispatch(request, signal) {
       if (request.action === 'list') return { plugins: await catalogueRecords() };
@@ -1302,16 +1312,25 @@ export function createWebPlugins({ directory, getContext, verificationBase, inte
         return { status: 'promoted', plugin: record };
       }
       if (request.action === 'save') {
-        const manifest = validateWebPlugin(request.manifest);
-        const previous = await load(manifest.id);
-        if (request.expected_revision !== (previous && !previous.deleted ? previous.revision : 0)) return { status: 'revision_conflict' };
-        await capacity(previous);
-        const record = { manifest, revision: (previous?.revision || 0) + 1, updated_at: new Date().toISOString(), verified: {} };
-        await store(record);
-        return { status: 'saved', plugin: record };
+        return saveManifest(validateWebPlugin(request.manifest), request.expected_revision);
+      }
+      if (request.action === 'import') {
+        const portable = request.package;
+        if (!pluginObject(portable) || portable.format !== PORTABLE_PLUGIN_FORMAT ||
+            portable.version !== 1 || !Object.hasOwn(portable, 'manifest') ||
+            Object.keys(portable).length !== 3) pluginFail('invalid_plugin_package');
+        const original = validateWebPlugin(portable.manifest);
+        const id = request.new_id ?? original.id;
+        if (!pluginId(id)) pluginFail('invalid_plugin_import_id');
+        const manifest = id === original.id ? original : validateWebPlugin({ ...original, id });
+        return saveManifest(manifest, 0);
       }
       const record = await load(request.plugin_id);
       if (!record || record.deleted) return { status: 'plugin_not_found', revision: record?.revision || 0 };
+      if (request.action === 'export') {
+        if (request.expected_revision !== record.revision) return { status: 'revision_conflict' };
+        return { status: 'exported', package: { format: PORTABLE_PLUGIN_FORMAT, version: 1, manifest: record.manifest } };
+      }
       if (request.action === 'delete') {
         if (request.expected_revision !== record.revision) return { status: 'revision_conflict' };
         await store({ id: record.manifest.id, revision: record.revision + 1, deleted: true });

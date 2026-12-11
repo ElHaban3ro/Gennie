@@ -10,6 +10,24 @@ fn metadata() -> Value {
     json!({"plugin_id":"fixture","plugin_name":"Prueba","function_name":"send","revision":1})
 }
 #[test]
+fn plugin_import_preserves_web_attempt_review_for_the_destination_id() {
+    let (controller, db, _) = fixture();
+    let store = attempts::Store(db);
+    let attempt = store.reserve(&metadata(), "verify", None).unwrap();
+    store
+        .finish(attempt["id"].as_i64().unwrap(), "reported_failure")
+        .unwrap();
+    let mut import =
+        json!({"method":"plugins","action":"import","package":{"manifest":{"id":"fixture"}}});
+    assert_eq!(
+        controller.web_gate(&import).unwrap().unwrap()["status"],
+        "review_required"
+    );
+    import["new_id"] = json!("fixture_copy");
+    assert!(controller.web_gate(&import).unwrap().is_none());
+}
+
+#[test]
 fn browser_debug_opt_in_filters_artifacts_by_chat_and_rejects_invalid_image_ids() {
     let (controller, db, dir) = fixture();
     assert!(!controller.debug_enabled().unwrap());

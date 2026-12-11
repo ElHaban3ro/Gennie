@@ -1,6 +1,6 @@
 import type { AssistantChat } from "./bridge"
 import { useEffect, useState } from "react"
-import { Boxes, CheckCircle2, ClipboardCheck, ClipboardList, Eye, Globe2, Hammer, History, EyeOff, Network, Pencil, Play, Plug, PlugZap, Plus, RefreshCw, RotateCcw, Save, Square, Unplug, UserPlus, Users, Wrench } from "lucide-react"
+import { Boxes, CheckCircle2, ClipboardCheck, ClipboardList, Download, Eye, Globe2, Hammer, History, EyeOff, Network, Pencil, Play, Plug, PlugZap, Plus, RefreshCw, RotateCcw, Save, Square, Unplug, Upload, UserPlus, Users, Wrench } from "lucide-react"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Select } from "@/components/ui/select"
@@ -18,6 +18,7 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
 import { BrowserDebug } from "./browser-debug"
+import { downloadPlugin, PluginImport } from "./plugin-transfer"
 
 function useCatalogue<T>(kind: "plugins" | "employees") {
   const [data, setData] = useState<T>()
@@ -47,13 +48,15 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
   browserEnabled: boolean; diagnosticsAllowed: boolean; busy: boolean; onBrowser: () => void; activeChat: string | null
 }) {
   const { data, error, loading, reload } = useCatalogue<PluginCatalogue>("plugins")
-  const [detail, setDetail] = useState<{ label: string; description: string; website?: string; plugin?: string; job?: number; attempt?: number } | null>(null)
+  const [detail, setDetail] = useState<{ label: string; description: string; website?: string; plugin?: string; pluginRevision?: number; job?: number; attempt?: number } | null>(null)
   const [mcp, setMcp] = useState<McpSource | null>(null)
   const [operationError, setOperationError] = useState("")
   const [pending, setPending] = useState(false)
+  const [importOpen, setImportOpen] = useState(false)
+  const [imported, setImported] = useState("")
   const [editor, setEditor] = useState<{ title: string; text: string; save: (value: unknown) => Record<string, unknown>; showResult?: boolean } | null>(null)
   const [pluginTools, setPluginTools] = useState<{ id: string; label: string; revision: number; origin?: string; functions: string[] } | null>(null)
-  async function change(change: Record<string, unknown>, refresh = true) {
+  async function change(change: Record<string, unknown>, refresh = true, showError = true) {
     setPending(true)
     setOperationError("")
     try {
@@ -61,10 +64,18 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
       if (refresh) reload()
       return result
     } catch (error) {
-      setOperationError((error as Error).message)
+      if (showError) setOperationError((error as Error).message)
       throw error
     } finally {
       setPending(false)
+    }
+  }
+  async function exportPlugin(id: string, revision: number) {
+    try {
+      const result = await change({ action: "export", plugin_id: id, expected_revision: revision }, false)
+      downloadPlugin(result.package)
+    } catch (error) {
+      setOperationError((error as Error).message)
     }
   }
   async function openSource(id: string) {
@@ -104,11 +115,19 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && <Tabs defaultValue="web" className="gap-0">
         <div className="border-b p-2"><TabsList className="h-auto max-w-full flex-wrap justify-start"><TabsTrigger value="web"><Globe2 /> Web</TabsTrigger><TabsTrigger value="mcp"><Network /> Fuentes MCP</TabsTrigger><TabsTrigger value="builds"><Hammer /> Construcciones</TabsTrigger></TabsList></div>
         <TabsContent value="web">
+          {webAvailable && <div className="border-b px-4 py-2">
+            <Button size="sm" variant="outline" disabled={pending} onClick={() => { setImported(""); setOperationError(""); setImportOpen(true) }}><Upload /> Importar plugin</Button>
+            {imported && <p role="status" className="mt-2 text-sm text-muted-foreground">{imported}</p>}
+          </div>}
           {!webAvailable ? <Empty icon={Globe2} title="Catálogo web no disponible" description="Actualiza el catálogo para comprobar su estado." />
             : !plugins.length ? <Empty icon={Globe2} title="Sin plugins web publicados" description="Puedes pedir a Gennie que prepare uno desde el chat." />
-            : <div className="divide-y">{plugins.map(({ manifest, revision }) => {
+            : <div className="divide-y">{plugins.map(({ manifest, revision, verified }) => {
               const label = manifest.name || manifest.title || manifest.display_name || manifest.id
-              const open = () => setDetail({ label, description: manifest.description ?? "", website: manifest.origin ?? "", plugin: manifest.id })
+              const needsVerification = manifest.functions?.some(fn => verified?.[fn.name]?.revision !== revision)
+              const open = () => {
+                setOperationError("")
+                setDetail({ label, description: manifest.description ?? "", website: manifest.origin ?? "", plugin: manifest.id, pluginRevision: revision })
+              }
               const actions: RowAction[] = [
                 { label: "Funciones", icon: Wrench, disabled: pending, run: () => setPluginTools({
                   id: manifest.id, label, revision, origin: manifest.origin, functions: manifest.functions?.map(item => item.name) ?? [],
@@ -123,6 +142,7 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
                   title: "Editar manifiesto", text: JSON.stringify(manifest, null, 2),
                   save: value => ({ action: "save", manifest: { ...(value as Record<string, unknown>), id: manifest.id }, expected_revision: revision }),
                 }) },
+                { label: "Exportar plugin", icon: Download, disabled: pending, run: () => exportPlugin(manifest.id, revision) },
                 { label: "Eliminar plugin", disabled: pending || !revision, confirm: {
                   description: `Se retirará «${label}» del catálogo web.`,
                   run: async () => {
@@ -135,7 +155,7 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
                 <div className="flex items-center gap-2 px-3 py-1">
                   <Button variant="ghost" className="h-auto min-h-10 min-w-0 flex-1 justify-start gap-3 px-2 hover:bg-transparent" onClick={open}>
                     <SourceLogo source={webLogo(manifest.origin)} name={label} />
-                    <span className="min-w-0 flex-1 truncate text-left">{label}</span><Status label="Publicado" tone="good" />
+                    <span className="min-w-0 flex-1 truncate text-left">{label}</span><Status label={needsVerification ? "Por verificar" : "Publicado"} tone={needsVerification ? "warn" : "good"} />
                   </Button>
                   {control}
                 </div>
@@ -238,6 +258,12 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
         </TabsContent>
       </Tabs>}
     </Card>
+    {importOpen && <PluginImport existingIds={plugins.map(plugin => plugin.manifest.id)} onClose={() => setImportOpen(false)}
+      onImport={async (portable, id) => {
+        await change({ action: "import", package: portable, new_id: id }, true, false)
+        setImported(`Plugin importado como «${id}».`)
+        setImportOpen(false)
+      }} />}
     <Dialog open={!!detail} onOpenChange={open => { if (!open) setDetail(null) }}>
       {detail && <DialogContent className={detail.plugin && diagnosticsAllowed ? "max-h-[90dvh] overflow-y-auto p-3 sm:max-w-5xl sm:p-5" : undefined}>
         <DialogHeader className="flex-row items-start gap-3 pr-8 text-left">
@@ -247,6 +273,13 @@ export function Plugins({ browserEnabled, diagnosticsAllowed, busy, onBrowser, a
             <DialogDescription className="max-h-[65vh] overflow-auto break-words whitespace-pre-wrap">{detail.description || detail.plugin}</DialogDescription>
           </div>
         </DialogHeader>
+        {detail.pluginRevision !== undefined && <div className="grid gap-2">
+          <Button size="sm" variant="outline" className="w-fit" disabled={pending}
+            onClick={() => {
+              if (detail.plugin && detail.pluginRevision !== undefined) void exportPlugin(detail.plugin, detail.pluginRevision)
+            }}><Download /> Exportar plugin</Button>
+          {operationError && <p role="alert" className="text-sm text-destructive">{operationError}</p>}
+        </div>}
         {detail.plugin && diagnosticsAllowed && <BrowserDebug key={`${detail.plugin}:${detail.job ?? ""}`} plugin={detail.plugin} job={detail.job} attempt={detail.attempt} />}
       </DialogContent>}
     </Dialog>

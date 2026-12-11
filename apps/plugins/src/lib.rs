@@ -922,6 +922,12 @@ impl Controller {
             Some("mcp_run")=>self.0.mcp.execute(request["server_id"].as_str().ok_or("Falta servidor MCP")?,request["tool"].as_str().ok_or("Falta herramienta MCP")?,request["expected_revision"].as_i64().ok_or("Falta revisión MCP")?,request["arguments"].clone()),
             Some("mcp_prepare")=>self.0.mcp.prepare_execution(request["server_id"].as_str().ok_or("Falta servidor MCP")?,request["tool"].as_str().ok_or("Falta herramienta MCP")?,request["expected_revision"].as_i64().ok_or("Falta revisión MCP")?,request["arguments"].clone()),
             Some("list")=>self.catalogue(),
+            Some("export")=>self.0.browser.call(json!({"method":"plugins","action":"export","plugin_id":request["plugin_id"],"expected_revision":request["expected_revision"]})),
+            Some("import")=>{
+                let result=self.0.browser.call(json!({"method":"plugins","action":"import","package":request["package"],"new_id":request["new_id"]}))?;
+                if result["status"]=="saved" { self.touch(); }
+                Ok(result)
+            }
             Some("save")=>{
                 let result=self.0.browser.call(json!({"method":"plugins","action":"save","manifest":request["manifest"],"expected_revision":request["expected_revision"]}))?;
                 self.touch();Ok(result)

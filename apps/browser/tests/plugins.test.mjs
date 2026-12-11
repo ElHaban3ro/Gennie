@@ -1,11 +1,68 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, readFile, readdir, stat, symlink } from 'node:fs/promises';
+import { mkdtemp, rm, readFile, readdir, stat, symlink, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createWebPlugins, validateWebPlugin } from '../src/plugins.mjs';
 import { debugRecorder } from '../src/worker.mjs';
+
+test('exporta e importa completo el plugin de Gmail sin heredar las verificaciones', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'gennie-portable-plugin-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const installed = process.env.GENNIE_TEST_JOB_104_MANIFEST;
+  const fallback = { id: 'gmail', name: 'Gmail', origin: 'https://mail.google.com',
+    functions: ['gmail_print', 'gmail_archive', 'gmail_trash'].map(transport => ({
+      name: transport, description: 'Receta de Gmail', parameters: { id: 'string' },
+      transport, path: '/mail/u/0/', result_type: 'object',
+    })) };
+  const record = installed ? JSON.parse(await readFile(installed, 'utf8')) : {
+    manifest: fallback, revision: 2,
+    verified: Object.fromEntries(fallback.functions.map(fn => [fn.name, { revision: 2 }])),
+  };
+  const { manifest, revision } = record;
+  if (installed) {
+    assert.equal(manifest.origin, 'https://mail.google.com');
+    assert.ok(manifest.functions.some(fn => fn.transport === 'read_flow' && fn.batch?.tracking));
+    assert.ok(manifest.functions.some(fn => fn.transport === 'gmail_archive'));
+    assert.ok(manifest.functions.some(fn => fn.transport === 'gmail_trash'));
+    assert.ok(manifest.functions.every(fn => record.verified[fn.name]?.revision === revision));
+  }
+  const sourceDir = path.join(directory, 'source');
+  await mkdir(sourceDir);
+  await writeFile(path.join(sourceDir, `${manifest.id}.json`), JSON.stringify(record), { mode: 0o600 });
+  const openStore = directory => createWebPlugins({ directory, getContext: () => assert.fail('La transferencia abrió el navegador') });
+  const source = openStore(sourceDir);
+  const destination = openStore(path.join(directory, 'destination'));
+  const exportRequest = { action: 'export', plugin_id: manifest.id, expected_revision: revision };
+  assert.equal((await source.dispatch({ ...exportRequest, expected_revision: revision - 1 })).status, 'revision_conflict');
+  const exported = await source.dispatch(exportRequest);
+  assert.equal(exported.status, 'exported');
+  assert.deepEqual(exported.package, { format: 'gennie.web-plugin', version: 1, manifest });
+  const file = path.join(directory, 'gmail.gennie-plugin.json');
+  await writeFile(file, JSON.stringify(exported.package), { mode: 0o600 });
+  const portable = JSON.parse(await readFile(file, 'utf8'));
+  const importRequest = { action: 'import', package: portable };
+  await assert.rejects(destination.dispatch({ ...importRequest, package: { ...portable, version: 2 } }),
+    { code: 'invalid_plugin_package' });
+  await assert.rejects(destination.dispatch({ ...importRequest, package: { ...portable, verified: record.verified } }),
+    { code: 'invalid_plugin_package' });
+  assert.equal((await source.dispatch(importRequest)).status, 'revision_conflict');
+  assert.deepEqual((await source.dispatch({ action: 'get', plugin_id: manifest.id })).plugin, record);
+  const result = await destination.dispatch(importRequest);
+  assert.equal(result.status, 'saved');
+  assert.equal(result.plugin.revision, 1);
+  assert.deepEqual(result.plugin.verified, {});
+  assert.deepEqual(result.plugin.manifest, manifest);
+  const copied = await destination.dispatch({ ...importRequest, new_id: 'gmail_copia' });
+  assert.deepEqual(copied.plugin.manifest, { ...manifest, id: 'gmail_copia' });
+  assert.deepEqual((await openStore(path.join(directory, 'destination')).dispatch({ ...exportRequest, expected_revision: 1 })).package, portable);
+  const archive = manifest.functions.find(fn => fn.transport === 'gmail_archive');
+  assert.equal((await destination.dispatch({
+    action: 'run', plugin_id: manifest.id, expected_revision: 1,
+    function_name: archive.name, arguments: { id: 'abcdef' },
+  })).status, 'verification_required');
+});
 
 test('una prueba de candidato captura por defecto solo si falla y no repite la interacción', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'gennie-candidate-screenshot-'));

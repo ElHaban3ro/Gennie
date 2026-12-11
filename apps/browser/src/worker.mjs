@@ -1258,3 +1258,5 @@ async function runWorker() {
   } finally { await stop(); }
 }
 if (process.argv.includes('--gennie-browser-worker')) await runWorker();
+    invalid_plugin_package: 'El archivo no tiene un formato de plugin web de Gennie compatible.',
+    invalid_plugin_import_id: 'El identificador debe empezar por una letra minúscula y admite hasta 64 letras minúsculas, números o guiones bajos.',

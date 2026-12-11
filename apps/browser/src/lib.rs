@@ -543,7 +543,7 @@ impl Controller {
         let _catalogue_gate = if matches!(request["method"].as_str(), Some("plugins" | "candidate"))
             && matches!(
                 request["action"].as_str(),
-                Some("save" | "delete" | "promote")
+                Some("save" | "delete" | "promote" | "import")
             ) {
             Some(
                 self.inner
