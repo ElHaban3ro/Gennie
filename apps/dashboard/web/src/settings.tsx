@@ -50,8 +50,8 @@ export function Settings({ snapshot, diagnosticsAllowed, busy, onAction }: {
     )
     return () => { current = false }
   }, [hasAccounts])
-  return <div className="max-w-5xl">
-    <Tabs defaultValue="voice" className="gap-4">
+  return <div className="flex min-w-0 grow flex-col">
+    <Tabs defaultValue="voice" className="min-w-0 grow gap-4">
       <TabsList aria-label="Secciones de ajustes" className="h-auto! w-full flex-wrap justify-start gap-1 p-1.5">
         {sections.map(({ id, label, icon: Icon }) => <TabsTrigger key={id} value={id} className="h-8 flex-none px-2.5">
           <Icon /> {label}
@@ -62,9 +62,8 @@ export function Settings({ snapshot, diagnosticsAllowed, busy, onAction }: {
           ? <VoiceForm settings={snapshot.voice_settings} snapshot={snapshot} busy={busy} onAction={onAction} />
           : <Card className="surface"><Empty icon={AudioLines} title="Narración desactivada" description="Puedes activarla desde Integraciones y reiniciar Gennie." /></Card>}
       </TabsContent>
-      <TabsContent value="integrations" className={panelClass}>
+      <TabsContent value="integrations" className={panelClass + " xl:grid-cols-2"}>
         <Services snapshot={snapshot} showConversationModel={false} onConnect={() => void onAction({ action: "connect" })} busy={busy} />
-        {diagnosticsAllowed && <BrowserDebug />}
         {snapshot.general && <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><Settings2 size={15} className="subtle" /> Integraciones</h2><Button size="sm" variant="outline" disabled={busy} onClick={() => setGeneral(snapshot.general)}><Pencil /> Editar integraciones</Button></div>
           <dl className="divide-y">{Object.keys(snapshot.general.integrations).map(key => {
@@ -76,14 +75,15 @@ export function Settings({ snapshot, diagnosticsAllowed, busy, onAction }: {
             </div>)
           })}</dl>
         </Card>}
-        {snapshot.timezone && <Card className="surface">
+        {diagnosticsAllowed && <div className="min-w-0 xl:col-span-full"><BrowserDebug /></div>}
+        {snapshot.timezone && <Card className="surface xl:col-span-full">
           <dl className="flex min-h-11 items-center justify-between gap-3 px-4">
             <dt className="font-medium">Zona horaria de Gennie</dt>
             <dd className="subtle">{snapshot.timezone}</dd>
           </dl>
         </Card>}
       </TabsContent>
-      <TabsContent value="telegram" className={panelClass}>
+      <TabsContent value="telegram" className="grid min-w-0">
         <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><Radio size={15} className="subtle" /> Acceso a Telegram</h2>
             {!!snapshot.telegram.uncertain && <Status tone="warn" label={`${snapshot.telegram.uncertain} entregas inciertas`} />}</div>
@@ -114,7 +114,7 @@ export function Settings({ snapshot, diagnosticsAllowed, busy, onAction }: {
             })}</div>}
         </Card>
       </TabsContent>
-      <TabsContent value="models" className={panelClass}>
+      <TabsContent value="models" className="grid min-w-0">
         <Card className="surface">
           <div className="surface-header"><h2 className="section-title">Modelos y apariencia</h2></div>
           <div className="grid gap-2 p-4">

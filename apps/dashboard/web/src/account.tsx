@@ -44,7 +44,7 @@ export function AccountPage({ session, onSession }: {
     })
   }
 
-  return <div className="w-full max-w-3xl">
+  return <div className="w-full min-w-0">
     <header className="flex items-center gap-4 border-b pt-1 pb-6 sm:gap-5">
       <span className="icon-tile size-13 sm:size-14"><UserRound className="size-6" aria-hidden /></span>
       <div className="min-w-0 flex-1">

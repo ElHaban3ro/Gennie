@@ -175,7 +175,7 @@ function AssistantChats({ assistants, zone, onOpen, onAll }: {
   assistants: AssistantChat[]; zone: string; onOpen: (id: string) => void; onAll: () => void
 }) {
   const ordered = [...assistants].sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
-  return <Card className="surface">
+  return <Card className="surface grow">
     <div className="surface-header"><h2 className="section-title"><MessageSquareText size={15} className="subtle" /> Conversaciones</h2>
       <Button variant="ghost" size="sm" className="subtle" onClick={onAll}>Abrir chats <ArrowRight /></Button>
     </div>
@@ -206,7 +206,7 @@ export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpen
   const upcoming = scheduled[0]
   const priority = [...snapshot.assignments].sort((a, b) =>
     Number(b.status === "active") - Number(a.status === "active") || b.updated_at.localeCompare(a.updated_at))
-  return <div className="grid gap-5">
+  return <div className="flex min-w-0 grow flex-col gap-5">
     <Card className="surface overview-metrics grid grid-cols-1 divide-y sm:grid-cols-3 sm:divide-x sm:divide-y-0" aria-label="Resumen del espacio">
       {[
         { name: "Encargos activos", icon: ClipboardList, value: snapshot.assignments_enabled ? String(active.length) : "—", detail: snapshot.assignments_enabled ? `${snapshot.assignments.length} registrados` : "Módulo desactivado", action: onAssignments },
@@ -218,8 +218,8 @@ export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpen
         <span className="subtle max-w-full truncate text-xs font-normal">{detail}</span>
       </Button>)}
     </Card>
-    <div className="work-grid">
-      <div className="grid min-w-0 gap-5">
+    <div className="work-grid grow">
+      <div className="flex min-w-0 flex-col gap-5">
         <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><ClipboardList size={15} className="subtle" /> Encargos</h2>
             <Button variant="ghost" size="sm" className="subtle" onClick={onAssignments}>Ver todos <ArrowRight /></Button>
@@ -231,9 +231,9 @@ export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpen
         </Card>
         <AssistantChats assistants={snapshot.assistant_chats} zone={snapshot.timezone} onOpen={onOpenChat} onAll={onChats} />
       </div>
-      <div className="grid min-w-0 gap-5">
+      <div className="flex min-w-0 flex-col gap-5">
         <Services snapshot={snapshot} onConnect={onConnect} onSettings={onSettings} busy={busy} />
-        <Card className="surface">
+        <Card className="surface grow">
           <div className="surface-header"><h2 className="section-title"><Clock3 size={15} className="subtle" /> Agenda</h2></div>
           {scheduled.length ? <div className="divide-y">{scheduled.slice(0, 3).map(item =>
             <RowActions key={item.id} label={item.title || "Encargo"} actions={assignmentActions(item)} onOpen={() => onOpenAssignment(item)}>{control =>

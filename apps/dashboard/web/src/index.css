@@ -72,7 +72,7 @@
   .message-content blockquote { @apply my-2 border-l-2 pl-3 text-muted-foreground; }
 }
 
-.work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, .40fr); gap: 20px; align-items: start; }
+.work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(235px, .40fr); gap: 20px; }
 @media (max-width: 1040px) { .work-grid { grid-template-columns: minmax(0, 1fr); } }
 
 .surface { @apply gap-0 overflow-hidden rounded-[16px] bg-card py-0 shadow-none; }

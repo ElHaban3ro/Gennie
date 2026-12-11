@@ -52,7 +52,7 @@ export function UsersPage() {
       if (next) setFormError("")
     }
   }}>
-    <Card className="surface w-full">
+    <Card className="surface w-full min-w-0 grow">
       <div className="surface-header flex-wrap py-2">
         <p className="text-sm text-muted-foreground">Estas cuentas tienen acceso al espacio de trabajo compartido.</p>
         <DialogTrigger asChild><Button size="sm" disabled={pending || !users}>
