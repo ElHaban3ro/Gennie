@@ -14,8 +14,8 @@ use std::{
     },
 };
 pub use tools::{
-    ChatPermissions, contextual_tools, scoped_contextual_tools, scoped_tools, tool_output, tools,
-    validate as validate_arguments,
+    ChatPermissions, contextual_tools, plugin_schema, scoped_contextual_tools, scoped_tools,
+    tool_output, tools, validate as validate_arguments,
 };
 
 /// Transportes de consulta implementados por Gennie, sin pasos de escritura del plugin.
@@ -87,6 +87,9 @@ pub struct Controller {
 }
 struct Inner {
     root: PathBuf,
+    profile: PathBuf,
+    runtime_root: PathBuf,
+    benchmark: bool,
     enabled: AtomicBool,
     stopping: Arc<AtomicBool>,
     automation_allowed: AtomicBool,
@@ -115,9 +118,42 @@ impl Controller {
     }
 
     pub fn new(root: PathBuf) -> Self {
+        Self::with_runtime(root.clone(), root.join("profile"), root, false)
+    }
+
+    /// Comparte el perfil indicado, con catálogo y diario proyectados al banco.
+    pub fn for_benchmark(
+        root: PathBuf,
+        profile: PathBuf,
+        runtime_root: PathBuf,
+        database: gennie_db::Database,
+    ) -> Result<Self> {
+        database.migrate("browser", attempts::MIGRATIONS)?;
+        let controller = Self::with_runtime(root, profile, runtime_root, true);
+        let store = attempts::Store(database);
+        store.recover()?;
+        *controller
+            .inner
+            .attempts
+            .lock()
+            .map_err(|_| "Diario web inválido")? = Some(store);
+        controller.inner.enabled.store(true, Ordering::Release);
+        controller.set_automation_allowed(true);
+        Ok(controller)
+    }
+
+    fn with_runtime(
+        root: PathBuf,
+        profile: PathBuf,
+        runtime_root: PathBuf,
+        benchmark: bool,
+    ) -> Self {
         Self {
             inner: Arc::new(Inner {
                 root,
+                profile,
+                runtime_root,
+                benchmark,
                 enabled: AtomicBool::new(false),
                 stopping: Arc::new(AtomicBool::new(false)),
                 automation_allowed: AtomicBool::new(false),
@@ -137,6 +173,10 @@ impl Controller {
             }),
         }
     }
+    pub fn check_runtime(&self) -> Result<()> {
+        process::checked_runtime(&self.inner.runtime_root).map(|_| ())
+    }
+
     pub fn open(&self) -> Result<()> {
         self.call(json!({"method":"open"})).map(|_| ())
     }
@@ -241,6 +281,18 @@ impl Controller {
     }
     /// Libera el ámbito de un turno sin arrancar el navegador si no se utilizó.
     pub fn release_scope(&self, scope: &str) -> Result<()> {
+        self.finish_scope(scope, false)
+    }
+
+    /// Desvincula las pestañas de una ejecución del banco para su revisión manual.
+    pub fn retain_benchmark_scope(&self, scope: &str) -> Result<()> {
+        if !self.inner.benchmark {
+            return Err("Solo el banco puede conservar las pestañas de ejecución".into());
+        }
+        self.finish_scope(scope, true)
+    }
+
+    fn finish_scope(&self, scope: &str, retain_tabs: bool) -> Result<()> {
         let context = gennie_mcp::CallContext::default().with_shutdown(self.inner.stopping.clone());
         let mut guard = loop {
             context.check()?;
@@ -271,7 +323,11 @@ impl Controller {
         }
         let _active = Active(&self.inner.active_scoped);
         drop(guard);
-        match session.request_with_context(&json!({"method":"scope_end","scope":scope}), &context) {
+        let mut request = json!({"method":"scope_end","scope":scope});
+        if retain_tabs {
+            request["retain_tabs"] = json!(true);
+        }
+        match session.request_with_context(&request, &context) {
             Ok(value) => {
                 let value = decode_response(value)?;
                 if value["modal_pending"] == true {
@@ -408,7 +464,12 @@ impl Controller {
         }
         if guard.is_none() {
             self.clear_owned_task_pages()?;
-            *guard = Some(process::Session::start(&self.inner.root)?);
+            *guard = Some(process::Session::start(
+                &self.inner.root,
+                &self.inner.profile,
+                &self.inner.runtime_root,
+                self.inner.benchmark,
+            )?);
             self.inner.session_generation.fetch_add(1, Ordering::AcqRel);
         }
         if let Err(error) = self.flush_owned_task_pages(
@@ -496,6 +557,13 @@ impl Controller {
         context.check()?;
         if let Some(object) = request.as_object_mut() {
             object.remove("debug_enabled");
+            object.remove("highlight_targets");
+            if self.inner.benchmark {
+                object.insert("highlight_targets".into(), json!(true));
+            } else {
+                object.remove("routine_origin");
+                object.remove("retain_tabs");
+            }
             if self.inner.debug_enabled.load(Ordering::Acquire) {
                 object.insert("debug_enabled".into(), json!(true));
             }
@@ -559,7 +627,12 @@ impl Controller {
         }
         if guard.is_none() {
             self.clear_owned_task_pages()?;
-            *guard = Some(process::Session::start(&self.inner.root)?);
+            *guard = Some(process::Session::start(
+                &self.inner.root,
+                &self.inner.profile,
+                &self.inner.runtime_root,
+                self.inner.benchmark,
+            )?);
             self.inner.session_generation.fetch_add(1, Ordering::AcqRel);
         }
         if let Err(error) = self.flush_owned_task_pages(
@@ -673,7 +746,7 @@ impl Controller {
             }
         }
     }
-    fn stop(&self) -> Result<()> {
+    pub fn stop(&self) -> Result<()> {
         self.inner.stopping.store(true, Ordering::Release);
         self.inner.enabled.store(false, Ordering::Release);
         let mut guard = self

@@ -15,6 +15,56 @@ async function activeTab(context) {
     return tab.id;
   });
 }
+test('el banco conserva las pestañas al liberar una generación y las aísla del intento siguiente', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-retained-scope-'));
+  const browser = createBrowserSession({ runtime, profile: path.join(root, 'profile'), headless: true, preserveVisibleScopes: true, idleMs: 0 });
+  t.after(async () => {
+    await browser.close();
+    await rm(root, { recursive: true, force: true });
+  });
+  const original = await browser.dispatch({ method: 'open', scope: 'generation:1' });
+  assert.ok(original.page_id, original.error);
+  assert.equal((await browser.dispatch({ method: 'scope_end', scope: 'generation:1', retain_tabs: true })).status, 'retained');
+  const next = await browser.dispatch({ method: 'tabs', action: 'list', scope: 'generation:2' });
+  assert.equal(next.tabs.length, 1);
+  assert.notEqual(next.page_id, original.page_id);
+  const all = await browser.dispatch({ method: 'tabs', action: 'list' });
+  assert.ok(all.tabs.some(tab => tab.page_id === original.page_id));
+});
+test('cerrar una prueba del banco conserva la otra y distingue un selector ambiguo', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const server = createServer((_, response) => {
+    response.writeHead(200, {'content-type': 'text/html'});
+    response.end('<main role="main"><table><tr class="zA"><td>Primero</td></tr><tr class="zA"><td>Segundo</td></tr></table></main>');
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-close-scope-'));
+  const browser = createBrowserSession({ runtime, profile: path.join(root, 'profile'), homepage: origin, headless: true, preserveVisibleScopes: true, idleMs: 0 });
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, {recursive:true, force:true});
+  });
+  const request = {scope:'routine:second', routine_origin:origin};
+  const first = await browser.dispatch({method:'navigate', scope:'routine:first', routine_origin:origin, url:origin});
+  const second = await browser.dispatch({...request, method:'navigate', url:origin});
+  assert.ok(first.page_id && second.page_id && first.page_id !== second.page_id);
+  const selector = '[role="main"] tr.zA:visible, [role="main"] td:visible:has-text("No messages matched")';
+  const ambiguousBefore = await browser.dispatch({...request, method:'wait_for', kind:'element', selector, timeout_ms:300});
+  assert.equal((await browser.dispatch({method:'scope_end', scope:'routine:first'})).status, 'closed');
+  const ambiguousAfter = await browser.dispatch({...request, method:'wait_for', kind:'element', selector, timeout_ms:300});
+  assert.deepEqual(ambiguousAfter, ambiguousBefore);
+  const tabs = await browser.dispatch({method:'tabs', action:'list'});
+  assert.ok(tabs.tabs.some(tab => tab.page_id === second.page_id));
+  assert.ok(!tabs.tabs.some(tab => tab.page_id === first.page_id));
+  const firstRow = `${selector} >> nth=0`;
+  assert.equal((await browser.dispatch({...request, method:'wait_for', kind:'element', selector:firstRow})).ok, true);
+  assert.equal((await browser.dispatch({...request, method:'read', selector:firstRow})).data, 'Primero');
+  const absent = await browser.dispatch({...request, method:'read', selector:'main [data-empty]'});
+  assert.equal(absent.code, 'timeout');
+  assert.equal(ambiguousAfter.code, 'ambiguous_selector');
+  assert.match(ambiguousAfter.error, /más de un elemento/);
+});
 test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const {createRequire}=await import('node:module');
   const {createWebPlugins}=await import('../src/plugins.mjs');
@@ -469,4 +519,96 @@ test('detalle conserva descripciones alternativas de imágenes sin descargarlas'
   assert.equal(result.image,undefined);
   for(const id of await readdir(debug)) assert.deepEqual(await readdir(path.join(debug,id)),['step.json']);
   assert.equal(result.status,'ok');assert.match(result.data.texto,/Antes[\s\S]*Oferta ficticia: 25 unidades hasta el viernes[\s\S]*Después/);assert.ok(!result.data.texto.includes('PRIVATE_SCRIPT'));assert.equal(downloads,0);assert.equal(context.pages().length,0);
+});
+
+test('el ámbito del banco conserva la ventana visible y su pestaña manual', {skip: !existsSync(path.join(runtime, 'package.json'))}, async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-lab-visible-'));
+  const server = createServer((_request, response) => {
+    response.setHeader('content-type', 'text/html');
+    response.end('<main>Página controlada del banco</main>');
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = createBrowserSession({
+    runtime, profile: path.join(root, 'profile'), homepage: origin, idleMs: 0,
+    preserveVisibleScopes: true,
+  });
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, {recursive: true, force: true});
+  });
+
+  const manual = await browser.dispatch({method: 'open'});
+  assert.equal(manual.background, false);
+  const scope = 'plugin-lab-codex';
+  const working = await browser.dispatch({method: 'open', scope});
+  assert.equal(working.background, false);
+  assert.notEqual(working.page_id, manual.page_id);
+  assert.equal((await browser.dispatch({method: 'navigate', scope, url: origin})).status, 200);
+  await browser.dispatch({method: 'scope_end', scope});
+  const {tabs} = await browser.dispatch({method: 'tabs', action: 'list'});
+  assert.ok(tabs.some(tab => tab.page_id === manual.page_id));
+  assert.ok(!tabs.some(tab => tab.page_id === working.page_id));
+});
+
+test('la verificación manual abre Chromium visible y enfoca su pestaña', {skip: !existsSync(path.join(runtime, 'package.json'))}, async t => {
+  const {createRequire} = await import('node:module');
+  const {chromium} = createRequire(path.join(runtime, 'package.json'))('patchright');
+  const launch = chromium.launchPersistentContext.bind(chromium);
+  const modes = [];
+  let context, observed;
+  t.mock.method(chromium, 'launchPersistentContext', async (profile, options) => {
+    modes.push(options.headless);
+    context = await launch(profile, options);
+    return context;
+  });
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-manual-visible-'));
+  const server = createServer((request, response) => {
+    if (request.url !== '/visible') { response.writeHead(404).end(); return; }
+    observed = (async () => {
+      const extension = context.serviceWorkers().find(item => item.url().endsWith('/gennie-browser-window.js'));
+      assert.ok(extension);
+      return extension.evaluate(async () => {
+        const tabs = await chrome.tabs.query({currentWindow: true});
+        return {active: tabs.find(tab => tab.active)?.id, ids: tabs.map(tab => tab.id)};
+      });
+    })();
+    observed.then(() => {
+      response.setHeader('content-type', 'text/html');
+      response.end('<main>Prueba visible</main>');
+    }, () => response.end('<main>Prueba visible</main>'));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const browser = createBrowserSession({runtime, profile: path.join(root, 'profile'), homepage: origin, idleMs: 0});
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, {recursive: true, force: true});
+  });
+
+  const scope = 'fixture_previous_scope';
+  assert.equal((await browser.dispatch({method: 'open', scope})).background, true);
+  await browser.dispatch({method: 'scope_end', scope});
+  const candidate = {method: 'candidate', candidate_id: 'job_44'};
+  const manifest = {
+    id: 'visible', name: 'Prueba visible', origin,
+    functions: [{
+      name: 'leer', description: 'Lee la página', parameters: {}, transport: 'page',
+      path: '/visible', result_type: 'string', selector: 'main',
+    }],
+  };
+  assert.equal((await browser.dispatch({...candidate, action: 'save', manifest, expected_revision: 0})).status, 'saved');
+  const result = await browser.dispatch({
+    ...candidate, action: 'verify', plugin_id: 'visible', function_name: 'leer',
+    expected_revision: 1, arguments: {}, show_test_page: true, screenshot: 'off',
+  });
+  assert.equal(result.status, 'ok', JSON.stringify(result));
+  assert.equal(result.data, 'Prueba visible');
+  assert.deepEqual(modes, [true, false]);
+  const tabs = await observed;
+  assert.ok(tabs.ids.length > 1);
+  assert.equal(tabs.active, Math.max(...tabs.ids));
+  assert.equal((await browser.dispatch({method: 'open', skipHomepage: true})).background, false);
 });

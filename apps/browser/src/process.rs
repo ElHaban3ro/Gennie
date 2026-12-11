@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     io::{BufRead, BufReader, Read},
     os::unix::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         Arc, Mutex,
@@ -97,31 +97,44 @@ pub struct Session {
     restore_warning: Arc<AtomicBool>,
     cleanup_warning: Arc<AtomicBool>,
 }
+pub(crate) fn checked_runtime(runtime_root: &Path) -> Result<PathBuf> {
+    if !runtime_root.is_absolute() {
+        return Err("No se encuentra el directorio de datos de Gennie".into());
+    }
+    let runtime = runtime_root.join("runtime-patchright-1.64.2");
+    if !runtime.join("node").is_file()
+        || !runtime
+            .join("Gennie Web.app/Contents/MacOS/Google Chrome for Testing")
+            .is_file()
+        || !runtime
+            .join("node_modules/patchright/package.json")
+            .is_file()
+    {
+        return Err("Falta preparar Patchright. Ejecuta scripts/setup_browser.sh y vuelve a abrir el navegador".into());
+    }
+    Ok(runtime)
+}
+
 impl Session {
-    pub fn start(root: &Path) -> Result<Arc<Self>> {
-        if !root.is_absolute() {
-            return Err("No se encuentra el directorio de datos de Gennie".into());
+    pub fn start(
+        root: &Path,
+        profile: &Path,
+        runtime_root: &Path,
+        preserve_visible_scopes: bool,
+    ) -> Result<Arc<Self>> {
+        if !root.is_absolute() || !profile.is_absolute() {
+            return Err("No se encuentra el directorio de datos del navegador".into());
         }
-        let runtime = root.join("runtime-patchright-1.64.2");
-        if !runtime.join("node").is_file()
-            || !runtime
-                .join("Gennie Web.app/Contents/MacOS/Google Chrome for Testing")
-                .is_file()
-            || !runtime
-                .join("node_modules/patchright/package.json")
-                .is_file()
-        {
-            return Err("Falta preparar Patchright. Ejecuta scripts/setup_browser.sh y vuelve a abrir el navegador".into());
-        }
+        let runtime = checked_runtime(runtime_root)?;
         let mut command = Command::new(runtime.join("node"));
-        worker_arguments(
-            &mut command,
-            &runtime,
-            &root.join("profile"),
-            &worker_source(),
-        );
+        worker_arguments(&mut command, &runtime, profile, &worker_source());
         let child = command
-            .env("PLAYWRIGHT_BROWSERS_PATH", root.join("browsers"))
+            .env("GENNIE_BROWSER_STORAGE_ROOT", root)
+            .env(
+                "GENNIE_BROWSER_KEEP_VISIBLE",
+                if preserve_visible_scopes { "1" } else { "0" },
+            )
+            .env("PLAYWRIGHT_BROWSERS_PATH", runtime_root.join("browsers"))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

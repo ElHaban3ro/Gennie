@@ -164,6 +164,12 @@ function httpUrl(value) {
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) fail('invalid_url');
   return url.href;
 }
+function inRoutineOrigin(value, origin) {
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && url.origin === new URL(origin).origin && !url.username && !url.password;
+  } catch { return false; }
+}
 // Esta función se serializa en la página: no depende de variables del helper.
 function elementInfo(node) {
   const visible = !!node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
@@ -192,10 +198,10 @@ async function bounded(promise, milliseconds) {
   try { return await Promise.race([promise, new Promise(resolve => { timer = setTimeout(() => resolve(null), milliseconds); })]); }
   finally { clearTimeout(timer); }
 }
-export function createBrowserSession({ runtime, profile, headless = false, homepage = 'https://gennie.io/', onBrowserClose = () => {}, idleMs = 600000, restoreMs = 1500, onActivity = () => {}, onWarning = () => {} }) {
+export function createBrowserSession({ runtime, profile, storage = path.dirname(profile), headless = false, preserveVisibleScopes = false, homepage = 'https://gennie.io/', onBrowserClose = () => {}, idleMs = 600000, restoreMs = 1500, onActivity = () => {}, onWarning = () => {} }) {
   const require = createRequire(path.join(runtime, 'package.json'));
   const { chromium } = require('patchright');
-  const artifacts = path.join(path.dirname(profile), 'artifacts');
+  const artifacts = path.join(storage, 'artifacts');
   const recoveryDirectory = path.join(profile, '.gennie-visible-restore');
   const windowExtension = path.join(profile, '.gennie-window-extension-v2');
   const managerId = randomUUID();
@@ -219,7 +225,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     await previous;
     try { return await run(); } finally { release(); }
   }
-  async function openAutomationPage(browserContext) {
+  async function openAutomationPage(browserContext, active = false) {
     if (backgroundMode) return browserContext.newPage();
     const isWindowWorker = worker => {
       const url = new URL(worker.url());
@@ -229,9 +235,9 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       await browserContext.waitForEvent('serviceworker', { predicate: isWindowWorker, timeout: 6000 });
     const url = `about:blank#${randomUUID()}`;
     const opened = browserContext.waitForEvent('page', { predicate: page => page.url() === url, timeout: 6000 });
-    const [page] = await Promise.all([opened, worker.evaluate(async target => {
-      await chrome.tabs.create({ active: false, url: target });
-    }, url)]);
+    const [page] = await Promise.all([opened, worker.evaluate(async ({target, active}) => {
+      await chrome.tabs.create({ active, url: target });
+    }, {target: url, active})]);
     try {
       await page.goto('about:blank', { waitUntil: 'commit' });
       return page;
@@ -241,7 +247,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     }
   }
   const plugins = createWebPlugins({
-    directory: path.join(path.dirname(profile), 'plugins'),
+    directory: path.join(storage, 'plugins'),
     getContext: async () => { if (!context) await open({ background: true }); return context; },
     createPage: openAutomationPage,
     canObservePage: page => failurePage?.page !== page,
@@ -385,7 +391,37 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (!selector) fail('missing_target');
     const frame = request.frame_id ? state.frames.get(request.frame_id) : state.page.mainFrame();
     if (!frame || frame.isDetached()) fail('stale_reference');
+    if (request.routine_origin && !inRoutineOrigin(frame.url(), request.routine_origin)) fail('routine_origin');
     return frame.locator(selector);
+  }
+  async function highlightTargets(page, elements, action = false) {
+    // Las marcas se dibujan aparte para no cambiar el tamaño ni el estilo del elemento.
+    const drawn = await bounded((async () => {
+      const boxes = (await Promise.all(elements.slice(0, 6).map(element =>
+        element.boundingBox({ timeout: 250 }).catch(() => null))))
+        .filter(box => box && box.width > 0 && box.height > 0);
+      if (!boxes.length) return false;
+      return page.evaluate(({ boxes, action }) => {
+        for (const { x, y, width, height } of boxes) {
+          const left = Math.max(2, x), top = Math.max(2, y);
+          const right = Math.min(innerWidth - 2, x + width);
+          const bottom = Math.min(innerHeight - 2, y + height);
+          if (right <= left || bottom <= top) continue;
+          const marker = document.createElement('gennie-lab-highlight');
+          marker.setAttribute('aria-hidden', 'true');
+          Object.assign(marker.style, {
+            position: 'fixed', pointerEvents: 'none', zIndex: '2147483647', boxSizing: 'border-box',
+            left: `${left}px`, top: `${top}px`, width: `${right - left}px`, height: `${bottom - top}px`,
+            border: `3px solid ${action ? '#ffc750' : '#53d6ff'}`, borderRadius: '4px',
+            boxShadow: '0 0 0 1px #17202b',
+          });
+          document.documentElement.append(marker);
+          setTimeout(() => marker.remove(), 1500);
+        }
+        return true;
+      }, { boxes, action }).catch(() => false);
+    })(), 400).catch(() => false);
+    if (drawn && action) await new Promise(resolve => setTimeout(resolve, 160));
   }
   async function action(state, run) {
     ready(state);
@@ -649,7 +685,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       const page = context.pages().find(p => [homepage, 'https://www.gennie.io/'].includes(p.url()))
         || context.pages().find(p => p.url() === 'about:blank') || (options.recovery ? context.pages()[0] : null) || await openAutomationPage(context);
       selected = remember(page);
-      try { if (!options.background && !options.restore) await page.goto(httpUrl(homepage), { waitUntil: 'domcontentloaded', timeout: Math.max(1, Math.min(8000, 11000 - (Date.now() - started))) }); }
+      try { if (!options.background && !options.restore && !options.skipHomepage) await page.goto(httpUrl(homepage), { waitUntil: 'domcontentloaded', timeout: Math.max(1, Math.min(8000, 11000 - (Date.now() - started))) }); }
       catch { fail('homepage'); }
     }
     selected = selected && !selected.page.isClosed() ? selected : pages.values().next().value || remember(await openAutomationPage(context));
@@ -675,6 +711,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     const targets = [], frames = [], full = [];
     for (const [index, frame] of state.page.frames().slice(0, 16).entries()) {
       if (Date.now() - started > 7000) break;
+      if (request.routine_origin && !inRoutineOrigin(frame.url(), request.routine_origin)) continue;
       const frameId = `f${index}`;
       state.frames.set(frameId, frame);
       let tree = '';
@@ -706,7 +743,10 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     const tabs = [];
     for (const id of scope.pages) {
       const state = pages.get(id);
-      if (state && !state.page.isClosed()) tabs.push({ page_id: id, url: state.page.url(), title: state.title, selected: id === scope.selected });
+      if (!state || state.page.isClosed()) continue;
+      const url = state.page.url();
+      if (scope.origin && url !== 'about:blank' && !inRoutineOrigin(url, scope.origin)) continue;
+      tabs.push({ page_id: id, url, title: state.title, selected: id === scope.selected });
     }
     return tabs;
   }
@@ -718,6 +758,11 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       scope = scopes.get(owner);
       if (!scope) return { status: 'closed' };
       const owned = [...scope.pages].map(id => pages.get(id)).filter(Boolean);
+      if (preserveVisibleScopes && request.retain_tabs === true) {
+        for (const state of owned) { await clearRefs(state); state.owner = null; }
+        scopes.delete(owner); scopeNetworks.delete(owner); deferredScopes.delete(owner);
+        return { status: 'retained' };
+      }
       if (pendingFor(owned)) {
         deferredScopes.add(owner); scheduleDeferredCleanup();
         return { status: 'deferred', modal_pending: owned.some(state => !!modal(state)) };
@@ -731,12 +776,12 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       deferredScopes.delete(owner);
       scope = scopes.get(owner);
       if (scope) return;
-      if (context && !backgroundMode && !taskPages.size && !failurePage) await execute({ method: 'background' });
+      if (!preserveVisibleScopes && context && !backgroundMode && !taskPages.size && !failurePage) await execute({ method: 'background' });
       try {
-        if (!context) await open({ background: true });
-        const state = remember(await openAutomationPage(context));
+        if (!context) await open({ background: !preserveVisibleScopes, skipHomepage: preserveVisibleScopes, focus: false });
+        const state = remember(await openAutomationPage(context, preserveVisibleScopes));
         state.owner = owner;
-        scope = { pages: new Set([state.id]), selected: state.id };
+        scope = { pages: new Set([state.id]), selected: state.id, origin: request.routine_origin };
         scopes.set(owner, scope);
       } catch (error) {
         if (!taskPages.size && !scopes.size && restoreVisible) {
@@ -748,26 +793,67 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     for (const id of scope.pages) if (!pages.has(id)) scope.pages.delete(id);
     if (!scope.pages.has(scope.selected)) scope.selected = scope.pages.values().next().value;
     if (request.page_id && !scope.pages.has(request.page_id)) fail('closed');
+    const assertOrigin = (value, blank = false) => {
+      if (scope.origin && !(blank && value === 'about:blank') && !inRoutineOrigin(value, scope.origin)) fail('routine_origin');
+    };
+    const openTab = async url => {
+      if (url) assertOrigin(url);
+      const state = remember(await openAutomationPage(context, Boolean(scope.origin)));
+      state.owner = owner; scope.pages.add(state.id); scope.selected = state.id;
+      if (url) {
+        await state.page.goto(httpUrl(url), { waitUntil: 'domcontentloaded' });
+        assertOrigin(state.page.url());
+      }
+      return state.id;
+    };
+    const tabResult = async () => ({ open: true, page_id: scope.selected || null, tabs: await scopedTabs(scope) });
     if (request.method === 'open') return { open: true, page_id: scope.selected, background: backgroundMode };
     if (request.method === 'tabs') {
       const operation = request.action || 'list';
       if (operation === 'create') {
-        const state = remember(await openAutomationPage(context));
-        state.owner = owner; scope.pages.add(state.id); scope.selected = state.id;
-        if (request.url) await state.page.goto(httpUrl(request.url), { waitUntil: 'domcontentloaded' });
-      } else if (operation === 'select') scope.selected = request.page_id;
+        await openTab(request.url);
+      } else if (operation === 'select') {
+        if (scope.origin) {
+          const state = pages.get(request.page_id);
+          if (!state) fail('closed');
+          assertOrigin(state.page.url(), true);
+          await state.page.bringToFront();
+        }
+        scope.selected = request.page_id;
+      }
       else if (operation === 'close') {
         const state = pages.get(request.page_id);
         if (!state) fail('closed');
         ready(state);
         if ([...downloads.values()].some(item => item.page_id === state.id && item.status === 'pending')) fail('action_pending');
         await clearRefs(state); await state.page.close(); scope.pages.delete(state.id);
-        if (scope.selected === state.id) scope.selected = scope.pages.values().next().value;
+        if (scope.selected === state.id) {
+          scope.selected = (await scopedTabs(scope))[0]?.page_id;
+          if (scope.origin && scope.selected) await pages.get(scope.selected)?.page.bringToFront();
+        }
       } else if (operation !== 'list') fail('invalid_arguments');
-      return { open: true, page_id: scope.selected || null, tabs: await scopedTabs(scope) };
+      return tabResult();
     }
     if (!scope.selected && !request.page_id) fail('closed');
-    const response = await execute({ ...request, scope: owner, page_id: request.page_id || scope.selected, background_scope: true }, signal);
+    const state = pages.get(request.page_id || scope.selected);
+    if (!state) fail('closed');
+    if (request.method === 'navigate') assertOrigin(request.url);
+    else assertOrigin(state.page.url());
+    if (request.method === 'follow' && scope.origin) {
+      ready(state);
+      const link = await target(state, { selector: request.selector, routine_origin: scope.origin });
+      const href = await link.evaluate(node => node.matches('a[href],area[href]') ? node.href : null);
+      if (!href) fail('invalid_arguments');
+      assertOrigin(href);
+      if (request.highlight_targets && !backgroundMode) await highlightTargets(state.page, [link], true);
+      if (request.new_tab) {
+        await openTab(href);
+        return tabResult();
+      }
+      request = { ...request, method: 'navigate', url: href };
+    }
+    const response = await execute({ ...request, routine_origin: scope.origin, scope: owner, page_id: state.id, background_scope: true }, signal);
+    if (!state.page.isClosed()) assertOrigin(state.page.url());
     if (response.tabs) response.tabs = await scopedTabs(scope);
     return response;
   }
@@ -808,7 +894,7 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
           taskPages.add(state.id);
           if (request.candidate_id && request.plugin_id) {
             state.taskDebug = {
-              record: debugRecorder(path.join(path.dirname(profile), 'debug-lifecycle'), request),
+              record: debugRecorder(path.join(storage, 'debug-lifecycle'), request),
               browserId,
               url: state.page.url(),
             };
@@ -838,7 +924,21 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
     if (request.method === 'candidate') {
       if (!/^job_[0-9]+$/.test(request.candidate_id || '')) fail('invalid_arguments');
       const base = (await plugins.dispatch({ action: 'get', plugin_id: request.plugin_id || request.manifest?.id })).plugin;
-      const candidate = createWebPlugins({ directory: path.join(path.dirname(profile), 'plugins', 'candidates', request.candidate_id), verificationBase: base, getContext: async () => { if (!context) await open({ background: true }); return context; }, createPage: openAutomationPage, canObservePage:page => failurePage?.page !== page });
+      const showTestPage = request.show_test_page === true && ['run', 'verify'].includes(request.action);
+      const candidate = createWebPlugins({
+        directory: path.join(storage, 'plugins', 'candidates', request.candidate_id),
+        verificationBase: base,
+        getContext: async () => {
+          if (showTestPage) {
+            await withLifecycle(() => open({ background: false, skipHomepage: true }));
+          } else if (!context) {
+            await open({ background: true });
+          }
+          return context;
+        },
+        createPage: browserContext => openAutomationPage(browserContext, showTestPage),
+        canObservePage: page => failurePage?.page !== page,
+      });
       const inspectFailure = ['run','verify'].includes(request.action) && !backgroundMode;
       return candidate.dispatch(inspectFailure ? {
         ...request,
@@ -972,6 +1072,9 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
             targets.push({ ref, frame_id: frameId, ...info, selector_evidence:await handle.evaluate(selectorEvidence).catch(()=>null) });
           }
         }
+        if (request.highlight_targets && !backgroundMode) {
+          await highlightTargets(page, targets.slice(0, 6).map(item => state.refs.get(item.ref)?.handle).filter(Boolean));
+        }
         return { page_id: state.id, snapshot_id: current.snapshot_id, matches: lines.slice(0, request.limit ?? 20).map(line => line.slice(0, 1500)), targets, truncated: lines.length > (request.limit ?? 20) };
       }
       case 'read': {
@@ -991,23 +1094,40 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         }, { mode: request.mode || 'text', limit: request.limit ?? 100, max_chars: request.max_chars ?? TEXT_LIMIT });
         const encoded = JSON.stringify(data);
         if (Buffer.byteLength(encoded) > 100000) fail('content_limit');
+        if (request.highlight_targets && !backgroundMode) await highlightTargets(page, [element]);
         return { page_id: state.id, url: page.url(), mode: request.mode || 'text', data };
       }
       case 'wait_for': {
         const timeout = Math.min(request.timeout_ms ?? 6000, 8000);
         if (request.kind === 'url') await page.waitForURL(request.url, { timeout });
         else if (request.kind === 'load') await page.waitForLoadState(request.state || 'domcontentloaded', { timeout });
-        else if (request.kind === 'text') await page.getByText(request.text).first().waitFor({ state: request.state || 'visible', timeout });
+        else if (request.kind === 'text') {
+          const element = page.getByText(request.text).first();
+          await element.waitFor({ state: request.state || 'visible', timeout });
+          if (request.highlight_targets && !backgroundMode && request.state !== 'hidden') await highlightTargets(page, [element]);
+        }
         else if (request.kind === 'element') {
           const element = await target(state, request);
           if (request.target) await element.waitForElementState(request.state || 'visible', { timeout });
           else await element.waitFor({ state: request.state || 'visible', timeout });
+          if (request.highlight_targets && !backgroundMode && request.state !== 'hidden') await highlightTargets(page, [element]);
         } else fail('invalid_arguments');
         return { ok: true, page_id: state.id, needs_snapshot: true };
+      }
+      case 'dblclick': case 'drag_and_drop': {
+        if (!request.routine_origin) fail('invalid_arguments');
+        const source = page.locator(request.source || request.selector);
+        const destination = request.destination ? page.locator(request.destination) : null;
+        return action(state, async () => {
+          if (request.highlight_targets && !backgroundMode) await highlightTargets(page, destination ? [source, destination] : [source], true);
+          if (destination) await source.dragTo(destination);
+          else await source.dblclick();
+        });
       }
       case 'click': case 'fill': case 'press': case 'hover': case 'select_option': case 'check': {
         const element = await target(state, request);
         return action(state, async () => {
+          if (request.highlight_targets && !backgroundMode) await highlightTargets(page, [element], true);
           if (request.method === 'click') await element.click();
           if (request.method === 'fill') await element.fill(request.text);
           if (request.method === 'press') await element.press(request.key);
@@ -1022,7 +1142,13 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         const delta = deltas[request.direction || 'down'];
         if (!delta) fail('invalid_arguments');
         const element = request.target || request.selector ? await target(state, request) : null;
-        return action(state, async () => { if (element) await element.hover(); await page.mouse.wheel(...delta); });
+        return action(state, async () => {
+          if (element) {
+            await element.hover();
+            if (request.highlight_targets && !backgroundMode) await highlightTargets(page, [element], true);
+          }
+          await page.mouse.wheel(...delta);
+        });
       }
       case 'screenshot': {
         if (request.full_page && (request.target || request.selector)) fail('invalid_arguments');
@@ -1135,10 +1261,10 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
       const recipe = operation === 'candidate' || operation === 'plugin_run';
       const trace = request?.debug_enabled === true && DEBUG_TOOLS.has(operation)
         && (!recipe || ['run', 'verify'].includes(request.action))
-        ? debugRecorder(path.join(path.dirname(profile), 'debug'), request) : null;
+        ? debugRecorder(path.join(storage, 'debug'), request) : null;
       if (trace) request = { ...request, debug_capture: trace };
       if (recipe && Number.isSafeInteger(request.debug_attempt) && ['run','verify'].includes(request.action)) {
-        request = { ...request, debug_failure: debugRecorder(path.join(path.dirname(profile), 'debug-failures'), request) };
+        request = { ...request, debug_failure: debugRecorder(path.join(storage, 'debug-failures'), request) };
       }
       const activeStep = trace && !recipe ? await trace.begin(operation) : null;
       try {
@@ -1165,24 +1291,32 @@ export function createBrowserSession({ runtime, profile, headless = false, homep
         return response;
       }
       catch (error) {
-        const code = error.code || (error.name === 'TimeoutError' ? 'timeout' : 'playwright_error');
+        const code = error.code || browserErrorCode(error);
         if (trace) {
           const pageId = request.page_id || scopes.get(request.scope)?.selected;
           const page = recipe ? null : pages.get(pageId)?.page || (!request.scope && !request.background_scope ? selected?.page : null);
           await trace(page, operation, signal?.aborted ? 'cancelled' : 'failed', code, activeStep);
         }
-        return { error: errorMessage(error), code };
+        return { error: errorMessage(code, operation), code };
       }
       finally { activeRequests--; if (!activeRequests) scheduleIdle(); }
     },
     close,
   };
 }
-function errorMessage(error) {
+function browserErrorCode(error) {
+  if (error.name === 'TimeoutError') return 'timeout';
+  if (error.name === 'TargetClosedError' || error.message?.includes('Target page, context or browser has been closed')) return 'closed';
+  if (error.message?.includes('strict mode violation')) return 'ambiguous_selector';
+  return 'playwright_error';
+}
+
+function errorMessage(code, operation) {
   const messages = {
     homepage: 'Gennie Web está abierto, pero no se pudo cargar su página de inicio. Puedes recargarla.',
     closed: 'El navegador o la pestaña están cerrados. Usa browser_open o browser_tabs.',
     invalid_url: 'Usa una dirección HTTP/HTTPS válida, sin credenciales embebidas.',
+    routine_origin: 'La pestaña o el enlace está fuera del origen declarado por la rutina.',
     stale_reference: 'La referencia ya no es válida. Obtén un browser_snapshot nuevo antes de actuar.',
     missing_target: 'Indica target del último snapshot o un selector Playwright.',
     modal_pending: 'Hay un diálogo o selector de archivos pendiente. Consulta browser_dialog y resuélvelo con browser_dialog o browser_upload.',
@@ -1197,18 +1331,25 @@ function errorMessage(error) {
     image_limit: 'La captura excede el límite. Captura un elemento o una región visible más pequeña.',
     content_limit: 'El contenido excede el límite de esta operación. Acota la extracción o exportación.',
     invalid_plugin: 'La receta web no cumple el formato o los límites permitidos.',
+    invalid_plugin_package: 'El archivo no tiene un formato de plugin web de Gennie compatible.',
+    invalid_plugin_import_id: 'El identificador debe empezar por una letra minúscula y admite hasta 64 letras minúsculas, números o guiones bajos.',
     invalid_program_body: 'code debe ser el cuerpo JavaScript que usa args, page, context y runtime y retorna el resultado; no una función flecha completa sin invocar. Corrige el candidato antes de verificar.',
     invalid_plugin_arguments: 'Los argumentos no corresponden a los parámetros de la función web.',
     plugin_storage_error: 'No se pudo leer o guardar el catálogo de plugins web de forma segura.',
     invalid_arguments: 'Los argumentos no corresponden a esta operación de navegador.',
+    ambiguous_selector: 'El selector coincide con más de un elemento. Acótalo al elemento que necesitas.',
   };
-  if (messages[error.code]) return messages[error.code];
-  if (error.name === 'TimeoutError') return 'La operación excedió el plazo; observa el estado antes de repetirla, pues el efecto podría haberse aplicado.';
+  if (messages[code]) return messages[code];
+  if (code === 'timeout') {
+    if (operation === 'read') return 'La lectura del elemento agotó el plazo. Comprueba que el selector exista en la vista actual.';
+    if (operation === 'wait_for') return 'La condición esperada no se cumplió dentro del plazo.';
+    return 'La operación excedió el plazo; observa el estado antes de repetirla, pues el efecto podría haberse aplicado.';
+  }
   return 'El navegador no pudo completar la operación. Comprueba pestaña, elemento, permisos e instalación.';
 }
 async function runWorker() {
   const [runtime, profile, ...flags] = process.argv.slice(1);
-  const session = createBrowserSession({ runtime, profile, onBrowserClose: () => { if (flags.includes('--standalone')) stop(); }, onWarning: code => { if (['restore_failed','cleanup_pending'].includes(code)) process.stdout.write(JSON.stringify({event:code})+'\n'); } });
+  const session = createBrowserSession({ runtime, profile, storage: process.env.GENNIE_BROWSER_STORAGE_ROOT || undefined, preserveVisibleScopes: process.env.GENNIE_BROWSER_KEEP_VISIBLE === '1', onBrowserClose: () => { if (flags.includes('--standalone')) stop(); }, onWarning: code => { if (['restore_failed','cleanup_pending'].includes(code)) process.stdout.write(JSON.stringify({event:code})+'\n'); } });
   let stopping = false;
   async function stop() {
     if (stopping) return;
@@ -1258,5 +1399,3 @@ async function runWorker() {
   } finally { await stop(); }
 }
 if (process.argv.includes('--gennie-browser-worker')) await runWorker();
-    invalid_plugin_package: 'El archivo no tiene un formato de plugin web de Gennie compatible.',
-    invalid_plugin_import_id: 'El identificador debe empezar por una letra minúscula y admite hasta 64 letras minúsculas, números o guiones bajos.',

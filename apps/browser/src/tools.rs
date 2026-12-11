@@ -109,7 +109,7 @@ fn workflow_schema() -> Value {
     schema
 }
 
-pub(crate) fn plugin_schema() -> Value {
+pub fn plugin_schema() -> Value {
     let dictionary =
         |items: Value| json!({"type":"object","properties":{},"additionalProperties":items});
     let parameter = json!({"anyOf":[

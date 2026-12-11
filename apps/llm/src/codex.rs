@@ -326,10 +326,11 @@ pub(crate) struct ProcessHandle(
     Arc<Mutex<Option<Child>>>,
     Arc<AtomicBool>,
     crate::ModelCredentials,
+    Option<PathBuf>,
 );
 impl ProcessHandle {
     pub(crate) fn with_credentials(credentials: crate::ModelCredentials) -> Self {
-        Self(Arc::default(), Arc::default(), credentials)
+        Self(Arc::default(), Arc::default(), credentials, None)
     }
 
     pub fn cancel(&self) {
@@ -513,9 +514,8 @@ impl Session {
         settings.validate()?;
         let provider = settings.provider()?;
         let cwd = base.join("workspace");
-        let binary = codex_binary()
-            .canonicalize()
-            .unwrap_or_else(|_| codex_binary());
+        let binary = process.3.clone().unwrap_or_else(codex_binary);
+        let binary = binary.canonicalize().unwrap_or(binary);
         let binary_rule = serde_json::to_string(&binary.to_string_lossy().to_string())?;
         let filesystem = filesystem_config(settings, &binary_rule);
         let mut command = Command::new(&binary);

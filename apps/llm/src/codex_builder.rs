@@ -5,6 +5,12 @@ use std::path::PathBuf;
 #[derive(Clone, Default)]
 pub struct BuilderControl(codex::ProcessHandle, codex::ProcessHandle);
 impl BuilderControl {
+    pub fn with_binary(mut self, binary: PathBuf) -> Self {
+        self.0.3 = Some(binary.clone());
+        self.1.3 = Some(binary);
+        self
+    }
+
     pub fn with_credentials(credentials: crate::ModelCredentials) -> Self {
         Self(
             codex::ProcessHandle::with_credentials(credentials.clone()),

@@ -171,9 +171,20 @@ impl Launch {
         Ok(())
     }
     pub fn config(&self) -> Result<String> {
+        self.config_for("gennie")
+    }
+
+    pub fn config_for(&self, name: &str) -> Result<String> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err("Nombre de servidor MCP inválido".into());
+        }
         // Las cadenas JSON de rutas también son cadenas básicas TOML válidas.
         Ok(format!(
-            "mcp_servers.gennie={{command={},args=[\"--mcp\",{}],required=true,startup_timeout_sec=10,tool_timeout_sec={CLIENT_TOOL_TIMEOUT_SECS},default_tools_approval_mode=\"approve\"}}",
+            "mcp_servers.{name}={{command={},args=[\"--mcp\",{}],required=true,startup_timeout_sec=10,tool_timeout_sec={CLIENT_TOOL_TIMEOUT_SECS},default_tools_approval_mode=\"approve\"}}",
             serde_json::to_string(&self.helper.to_string_lossy())?,
             serde_json::to_string(&self.socket.to_string_lossy())?
         ))
