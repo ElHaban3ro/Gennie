@@ -1,0 +1,18 @@
+[package]
+name = "gennie-plugin-lab-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "gennie-plugin-lab"
+path = "src/main.rs"
+
+[dependencies]
+gennie-mcp.workspace = true
+gennie-db.workspace = true
+gennie-plugin-lab.workspace = true
+crossterm.workspace = true
+ratatui.workspace = true
+serde_json.workspace = true

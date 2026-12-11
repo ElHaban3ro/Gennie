@@ -19,6 +19,8 @@ transcription / llm / tts → core, db
 core → config, db
 ```
 
+El [banco de plugins](../decisions/plugin-lab.md) es una entrada de desarrollo independiente: `apps/plugin-lab-tui` → `apps/plugin-lab` → `kernel/db`, Browser y MCP. El navegador del banco reutiliza el runtime instalado y comparte el perfil persistente de Gennie Web y conserva el catálogo y el diario del banco aparte. El proceso de consola usa una base propia, sin registro en el coordinador. `apps/ca2web` aporta el contrato y el subprompt de análisis visual al banco.
+
 Dashboard sirve los recursos compilados y una ruta HTTP en loopback con una política de acceso separada. Usa colas acotadas para las operaciones generales y para el lector de historial. El lector llama a la API Rust de bootstrap sobre la conexión SQLite compartida y finaliza antes del cierre del backend. El coordinador serializa operaciones, publica el estado y consulta los controladores. Bootstrap construye AppState, valida el grafo, migra antes de iniciar y cierra módulos antes de SQLite.
 
 `apps/presence` conserva historial, preparación de respuestas y narración. Su diario se inyecta al worker LLM mediante `ConversationJournal`; activación local y de proveedor comparten transacción. Mensajes finalizados se guardan antes de confirmarse. Leer otro chat no cambia el activo. [D-024](../decisions/chat-history.md).

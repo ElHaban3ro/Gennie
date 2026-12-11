@@ -2,6 +2,8 @@
 
 Propietario: kernel/db abre y comparte la conexión; bootstrap la crea una vez. Adaptación deliberada de los patrones PostgreSQL del prompt a SQLite local. No pool artificial: Arc/Mutex serializa una conexión. Apps no abren otra ni cargan ruta del entorno. Foreign keys ON, WAL y synchronous FULL; busy timeout configurable 1..5000 ms. No hay TTL/min/max de pool inaplicables a una sola conexión.
 
+El [banco de plugins](../decisions/plugin-lab.md) es un proceso independiente. Su entrada abre su propio archivo con kernel/db y comparte esa conexión solo con el repositorio del banco, que posee el namespace `plugin_lab`.
+
 ## Propiedad y operaciones
 bootstrap posee modules; presence posee presence_preferences y presence_appearance. Repositorio de app concentra SQL parametrizado. Transacciones se abren y cierran por operación; no esperar UI/red con lock o transacción tomada. Configuración persistida de UI no es datos de negocio y no exige auditoría por defecto. Diseñar auditoría antes de acciones futuras de administración/sistema que la requieran; cambio y registro juntos.
 

@@ -140,3 +140,10 @@ Telegram pasa a depender explícitamente de `ring` 0.17.14 para volver a verific
 ## Autenticación local del dashboard
 
 `bcrypt` **0.19.3**, MIT, usa hash y verificación sin truncar con coste 12, como Metra. La edición 2024 y los requisitos publicados de las nuevas dependencias transitivas son compatibles con Rust 1.92. El lockfile fija también `blowfish` 0.10.0, `cipher` 0.5.2, `inout` 0.2.6 y `byteorder` 1.5.1. Gennie conserva `ring` para generar y resumir tokens de sesión. Fuentes consultadas el 9 de diciembre de 2026. [Registro](https://crates.io/crates/bcrypt/0.19.3) · [Mantenedor](https://github.com/Keats/rust-bcrypt/releases/tag/v0.19.3) · [Avisos RustSec](https://rustsec.org/packages/bcrypt.html).
+
+## Consola del banco de plugins — 10 de diciembre de 2026
+
+- Ratatui 0.30.2, MIT y Rust 1.88. Backend Crossterm 0.29 y cálculo de líneas renderizadas para acotar el desplazamiento del prompt. [Registro](https://crates.io/crates/ratatui/0.30.2) · [mantenedor](https://github.com/ratatui/ratatui).
+- Crossterm 0.29.0, MIT y Rust 1.63. Eventos de teclado y pegado en bloque con la selección de features del banco. [Registro](https://crates.io/crates/crossterm/0.29.0) · [mantenedor](https://github.com/crossterm-rs/crossterm).
+
+La búsqueda en [RustSec](https://rustsec.org/advisories/) no mostró avisos específicos para estas dos dependencias directas. La revisión no cubre todas las transitivas ni las consolas de otras plataformas.

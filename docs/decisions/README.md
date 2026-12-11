@@ -7,6 +7,7 @@ Estado actual: dashboard web local; ver [arquitectura](../architecture/overview.
 - [Antecedente de Empleados D-029](architects.md): configuración por rol y mediación del constructor al chat mediante el bot; auditoría completa pendiente.
 - [Propuestas de Encargos D-030](assignment-proposals.md): selección humana, borradores del bot, guía opcional y aplicación transaccional; evaluación semántica pendiente; ejecución/resultados continúan en D-031/D-032.
 
+- [Banco de plugins](plugin-lab.md) compara Codex independiente y el Constructor de Gennie desde una consola con datos propios.
 - [Plugins web D-027](web-plugins.md): recetas HTTP/DOM verificadas, sesión bajo demanda y plan del constructor aislado.
 - [Plugins MCP D-028](mcp-plugins.md): conexiones, catálogo/permisos, gestión visual y diario de revisión de llamadas sin inferencia; comprobación nativa pendiente.
 

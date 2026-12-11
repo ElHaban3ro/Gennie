@@ -1,5 +1,5 @@
 [workspace]
-members = ["apps/auth", "apps/proactivity", "apps/telegram", "kernel/config", "kernel/db", "kernel/core", "kernel/mcp", "apps/browser", "apps/plugins", "apps/assignments", "apps/presence", "apps/transcription", "apps/llm", "apps/tts", "bootstrap", "apps/dashboard", "apps/employees", "apps/configs", "apps/live", "apps/tools"]
+members = ["apps/auth", "apps/proactivity", "apps/telegram", "kernel/config", "kernel/db", "kernel/core", "kernel/mcp", "apps/browser", "apps/plugins", "apps/assignments", "apps/presence", "apps/transcription", "apps/llm", "apps/tts", "bootstrap", "apps/dashboard", "apps/employees", "apps/configs", "apps/live", "apps/tools", "apps/plugin-lab", "apps/plugin-lab-tui", "apps/ca2web"]
 default-members = ["apps/dashboard"]
 exclude = ["apps/tui"]
 resolver = "3"
@@ -11,6 +11,10 @@ rust-version = "1.92"
 publish = false
 
 [workspace.dependencies]
+gennie-plugin-lab = { path = "apps/plugin-lab" }
+gennie-ca2web = { path = "apps/ca2web" }
+crossterm = { version = "=0.29.0", default-features = false, features = ["events", "bracketed-paste"] }
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm_0_29", "unstable-rendered-line-info"] }
 gennie-auth = { path = "apps/auth" }
 bcrypt = "=0.19.3"
 gennie-backend = { path = "bootstrap" }
