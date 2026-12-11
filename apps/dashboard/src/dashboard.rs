@@ -38,6 +38,7 @@ struct Server {
     auth: gennie_auth::Auth,
     voice_relay: Option<std::sync::Arc<api::TelegramVoiceRelay>>,
     auth_work: std::sync::Arc<tokio::sync::Semaphore>,
+    script_work: std::sync::Arc<tokio::sync::Semaphore>,
     commands: mpsc::Sender<Option<Work>>,
     history: mpsc::Sender<Option<Work>>,
 }
@@ -112,6 +113,7 @@ async fn serve(port: u16, access: Access) -> Result<(), String> {
         auth,
         voice_relay: voice_relay.clone(),
         auth_work: std::sync::Arc::new(tokio::sync::Semaphore::new(2)),
+        script_work: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
         commands: commands.clone(),
         history: history.clone(),
     };
@@ -201,6 +203,34 @@ async fn command(
         return match bridge::dispatch(command) {
             Ok(data) => Json(json!({"data": data})).into_response(),
             Err(message) => error(StatusCode::SERVICE_UNAVAILABLE, &message),
+        };
+    }
+    if matches!(
+        &command,
+        bridge::Command::PluginChange {
+            change: bridge::PluginChange::ScriptRun { .. }
+                | bridge::PluginChange::ScriptGenerate { .. }
+                | bridge::PluginChange::ScriptGenerateBoss { .. }
+        }
+    ) {
+        let Ok(permit) = state.script_work.clone().try_acquire_owned() else {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Ya hay una operación JavaScript en curso.",
+            );
+        };
+        return match tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            bridge::dispatch(command)
+        })
+        .await
+        {
+            Ok(Ok(data)) => Json(json!({"data":data})).into_response(),
+            Ok(Err(message)) => error(StatusCode::UNPROCESSABLE_ENTITY, &message),
+            Err(_) => error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "La operación JavaScript se interrumpió.",
+            ),
         };
     }
     let (reply, response) = oneshot::channel();

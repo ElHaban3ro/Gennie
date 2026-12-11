@@ -439,11 +439,8 @@ fn choice_decisions_prepare_with_the_matching_secret_in_bootstrap() {
     let fixture = Fixture::new();
     fixture.seed_selection();
     let mut initial = fixture.open();
-    let mut profile =
-        gennie_employees::load(&initial.state.db, gennie_employees::Role::Guide).unwrap();
-    assert!(!profile.enabled);
-    profile.enabled = true;
-    gennie_employees::save(&initial.state.db, &profile).unwrap();
+    let profile = gennie_employees::load(&initial.state.db, gennie_employees::Role::Guide).unwrap();
+    assert!(profile.enabled);
     initial
         .state
         .db
@@ -1403,7 +1400,7 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
     let mut backend = fixture.open();
     let result: serde_json::Value =
         serde_json::from_str(&backend.employee_request(r#"{"action":"list"}"#).unwrap()).unwrap();
-    assert_eq!(result["profiles"].as_array().unwrap().len(), 3);
+    assert_eq!(result["profiles"].as_array().unwrap().len(), 5);
     let mut helper = result["profiles"][1].clone();
     let previous_revision = helper["revision"].as_i64().unwrap();
     helper["personality"] = serde_json::json!("Metódico");
@@ -1484,15 +1481,74 @@ fn architect_configuration_uses_real_worker_without_starting_a_model_or_changing
 }
 
 #[test]
+fn employee_default_migration_preserves_a_customized_profile() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.migrate("presence", PresenceModule::default().migrations())
+        .unwrap();
+    db.migrate("llm", gennie_llm::LlmModule::default().migrations())
+        .unwrap();
+    let employees = gennie_employees::EmployeesModule;
+    db.migrate(employees.name(), &employees.migrations()[..3])
+        .unwrap();
+    let mut ca2web = gennie_employees::load_by_id(&db, "ca2web").unwrap();
+    ca2web.read_files = true;
+    let saved = gennie_employees::save(&db, &ca2web).unwrap();
+    db.migrate(employees.name(), employees.migrations())
+        .unwrap();
+    assert_eq!(gennie_employees::load_by_id(&db, "ca2web").unwrap(), saved);
+    assert!(
+        gennie_employees::runtime_settings_by_id(&db, "ca2web_boss")
+            .unwrap()
+            .local_actions
+    );
+    db.close().unwrap();
+}
+
+#[test]
 fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     let fixture = Fixture::new();
     fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.migrate("presence", PresenceModule::default().migrations())
+        .unwrap();
+    db.migrate("llm", gennie_llm::LlmModule::default().migrations())
+        .unwrap();
+    let employees = gennie_employees::EmployeesModule;
+    db.migrate(employees.name(), &employees.migrations()[..1])
+        .unwrap();
+    assert!(gennie_employees::load_by_id(&db, "ca2web").is_err());
+    db.close().unwrap();
+
     let mut backend = fixture.open();
     assert!(backend.llm.is_none());
     let result: serde_json::Value =
         serde_json::from_str(&backend.employee_request(r#"{"action":"list"}"#).unwrap()).unwrap();
-    let bases = result["profiles"].clone();
-    let mut draft = bases[1].clone();
+    let initial_profiles = result["profiles"].as_array().unwrap();
+    let ca2web = initial_profiles
+        .iter()
+        .find(|profile| profile["id"] == "ca2web")
+        .unwrap();
+    assert_eq!(ca2web["name"], "Ca2Web");
+    assert_eq!(ca2web["role"], "helper");
+    assert_eq!(
+        result["ca2web_instructions"],
+        serde_json::json!({
+            "analysis": gennie_ca2web::INSTRUCTIONS,
+            "build": gennie_ca2web::BUILD_INSTRUCTIONS,
+            "check": gennie_ca2web::CHECK_INSTRUCTIONS,
+        })
+    );
+    for id in ["gennie", "ca2web", "ca2web_boss"] {
+        let settings = gennie_employees::runtime_settings_by_id(&backend.state.db, id).unwrap();
+        assert!(settings.read_files && settings.write_files);
+        assert!(settings.run_commands && settings.local_actions);
+    }
+    let guide = gennie_employees::load(&backend.state.db, gennie_employees::Role::Guide).unwrap();
+    assert!(guide.enabled);
+    assert!(!guide.read_files && !guide.write_files && !guide.run_commands && !guide.local_actions);
+    let mut draft = initial_profiles[1].clone();
     draft["name"] = serde_json::json!("Investigador reutilizable");
     draft["role"] = serde_json::json!("researcher");
     draft["enabled"] = serde_json::json!(false);
@@ -1516,11 +1572,11 @@ fn architect_catalog_expands_without_llm_and_reopens_without_replacing_bases() {
     let mut backend = fixture.open();
     let result: serde_json::Value =
         serde_json::from_str(&backend.employee_request(r#"{"action":"list"}"#).unwrap()).unwrap();
-    assert_eq!(result["profiles"].as_array().unwrap().len(), 4);
-    assert_eq!(
-        &result["profiles"].as_array().unwrap()[..3],
-        bases.as_array().unwrap()
-    );
+    let profiles = result["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), initial_profiles.len() + 1);
+    for profile in initial_profiles {
+        assert!(profiles.contains(profile));
+    }
     let loaded: serde_json::Value = serde_json::from_str(
         &backend
             .employee_request(&serde_json::json!({"action":"get","id":id}).to_string())
@@ -2613,6 +2669,268 @@ fn employee_migration_merges_profile_and_keeps_history_after_reopen() {
         profile
     );
     reopened.close().unwrap();
+}
+
+#[test]
+fn boss_queues_one_job_per_authorized_assignment_source_and_revision() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute("UPDATE modules SET active=1 WHERE name='plugins'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    // La ruta histórica de la fixture permite comprobar la cola sin iniciar Codex.
+    let mut backend = fixture.open();
+    let mut profile = gennie_employees::load_by_id(&backend.state.db, "ca2web_boss").unwrap();
+    assert_eq!(profile.name, "Ca2Web Boss");
+    assert!(profile.enabled);
+    profile.enabled = false;
+    profile = gennie_employees::save(&backend.state.db, &profile).unwrap();
+    let doc = serde_json::from_value(json!({
+        "title":"Consultar recordatorios","description":"Listar y buscar recordatorios",
+        "kind":"goal","priority":"normal","status":"active","timezone":"America/Bogota",
+        "applications":[{"name":"Recordatorios","kind":"web","url":"https://example.test/recordatorios"}],
+        "authorization":{"scope":"Solo lectura","allowed_routes":["web"]},
+    })).unwrap();
+    let record = backend.assignments.create("boss-test", doc).unwrap();
+    assert_eq!(
+        super::boss_assignment_source(&record, 0).unwrap().origin,
+        "https://example.test"
+    );
+    let records = backend.assignments.clone();
+    backend
+        .plugins
+        .configure_boss_assignments(Arc::new(move |source| {
+            let current = records.get(source.assignment_id)?;
+            if source.revision != current.revision {
+                return Err("Revisión anterior".into());
+            }
+            Ok(())
+        }))
+        .unwrap();
+    assert!(super::prepare_boss_assignment(&backend.plugins, &record).is_err());
+
+    profile.enabled = true;
+    gennie_employees::save(&backend.state.db, &profile).unwrap();
+    let first = super::prepare_boss_assignment(&backend.plugins, &record).unwrap();
+    let repeated = super::prepare_boss_assignment(&backend.plugins, &record).unwrap();
+    assert_eq!(first, repeated);
+    assert_eq!(first["jobs"][0]["status"], "queued");
+    assert_eq!(first["jobs"][0]["assignment_id"], record.id);
+    assert_eq!(first["execution_enabled"], false);
+
+    let mut changed = record.document.clone();
+    changed.authorization = None;
+    let changed = backend
+        .assignments
+        .update(record.id, record.revision, changed)
+        .unwrap();
+    assert!(super::prepare_boss_assignment(&backend.plugins, &changed).is_err());
+    backend.close().unwrap();
+    let helper = std::env::current_exe().unwrap();
+    let mut current = Backend::open_backend(
+        fixture.config.clone(),
+        helper.to_str().unwrap(),
+        gennie_config::Secrets::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    let job = first["jobs"][0]["job_id"].as_i64().unwrap();
+    for _ in 0..100 {
+        if current.plugins.boss_job(job).unwrap()["status"] == "blocked" {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(current.plugins.boss_job(job).unwrap()["status"], "blocked");
+    assert_eq!(
+        current
+            .plugins
+            .request(json!({"action":"script_list"}))
+            .unwrap()["scripts"],
+        json!([])
+    );
+    current.close().unwrap();
+}
+
+#[test]
+fn employee_trace_request_reads_live_events_for_the_selected_profile() {
+    use gennie_employees::traces::Status;
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let mut backend = fixture.open();
+    let trace = backend
+        .employee_traces
+        .start("ca2web", "Construcción de plugin");
+    trace.event("Navegador", "browser_read · inició");
+    backend.tick();
+    assert_eq!(backend.snapshot.running_employee_ids, ["ca2web"]);
+
+    let fetch = |backend: &mut Backend, id: &str| {
+        let request = serde_json::json!({"action":"traces","id":id}).to_string();
+        let body = backend.employee_request(&request).unwrap();
+        serde_json::from_str::<serde_json::Value>(&body).unwrap()
+    };
+    let live = fetch(&mut backend, "ca2web");
+    assert_eq!(live["runs"][0]["status"], "running");
+    assert_eq!(
+        live["runs"][0]["events"][0]["message"],
+        "browser_read · inició"
+    );
+    assert_eq!(fetch(&mut backend, "gennie")["runs"], serde_json::json!([]));
+
+    trace.finish(Status::Completed, "Plugin guardado");
+    backend.tick();
+    assert!(backend.snapshot.running_employee_ids.is_empty());
+    let completed = fetch(&mut backend, "ca2web");
+    assert_eq!(completed["runs"][0]["id"], live["runs"][0]["id"]);
+    assert_eq!(completed["runs"][0]["status"], "completed");
+    assert_eq!(
+        completed["runs"][0]["events"][1]["message"],
+        "Plugin guardado"
+    );
+    backend.close().unwrap();
+}
+
+#[test]
+fn current_catalogue_retires_the_legacy_builder_and_disallows_web_recipes() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute("UPDATE modules SET active=1 WHERE name='plugins'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let mut legacy = fixture.open();
+    assert!(gennie_employees::load(&legacy.state.db, gennie_employees::Role::Helper).is_ok());
+    legacy.state.db.with_connection(|c| {
+        c.execute(
+            "INSERT INTO plugin_build_jobs (request_key,plugin_id,origin,objective,trigger_conversation_id,
+                 base_revision,state,max_attempts,max_seconds,summary)
+             VALUES ('retired','fixture','https://example.test','Prueba',1,0,'cancelled',8,600,'Prueba')", [],
+        )?;
+        Ok(())
+    }).unwrap();
+    legacy.close().unwrap();
+
+    let helper = std::env::current_exe().unwrap();
+    let mut current = Backend::open_backend(
+        fixture.config.clone(),
+        helper.to_str().unwrap(),
+        gennie_config::Secrets::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    assert!(gennie_employees::load(&current.state.db, gennie_employees::Role::Helper).is_err());
+    assert!(gennie_employees::load_by_id(&current.state.db, "ca2web").is_ok());
+    assert!(current.plugins.jobs().unwrap().is_empty());
+    assert_eq!(
+        current.plugins.request(json!({"action":"list"})).unwrap(),
+        json!({"mcp_sources":[]})
+    );
+    assert!(
+        current
+            .plugins
+            .request(json!({"action":"script_list"}))
+            .is_ok()
+    );
+    for action in ["build", "save", "import", "run"] {
+        assert!(
+            current
+                .plugins
+                .request(json!({"action":action}))
+                .unwrap_err()
+                .to_string()
+                .contains("catálogo web antiguo")
+        );
+    }
+    current.close().unwrap();
+}
+
+#[test]
+fn script_plugins_keep_the_saved_javascript_after_reopening() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute("UPDATE modules SET active=1 WHERE name='plugins'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let mut backend = fixture.open();
+    let bundle = json!({
+        "format":"lab-js-v1", "id":"fixture", "name":"Script de prueba", "origin":"https://example.test",
+        "description":"Prueba local",
+        "functions":[{"name":"consultar","description":"Devuelve el valor recibido","parameters":{},
+                      "source":"return {value: args.value + 1};"}],
+    });
+    assert_eq!(
+        backend
+            .plugins
+            .request(json!({"action":"script_list"}))
+            .unwrap()["can_generate"],
+        false
+    );
+    assert!(
+        backend
+            .plugins
+            .request(json!({"action":"script_generate","id":"otro","objective":"Prueba ficticia"}))
+            .is_err()
+    );
+    let save = json!({"action":"script_save","expected_revision":0,"bundle":bundle});
+    assert_eq!(
+        backend.plugins.request(save.clone()).unwrap()["revision"],
+        1
+    );
+    assert!(backend.plugins.request(save).is_err());
+    backend.close().unwrap();
+
+    let mut backend = fixture.open();
+    let detail = backend
+        .plugins
+        .request(json!({"action":"script_get","id":"fixture"}))
+        .unwrap();
+    assert_eq!(detail["bundle"], bundle);
+    assert_eq!(
+        backend
+            .plugins
+            .request(json!({"action":"script_list"}))
+            .unwrap()["scripts"][0]["function_count"],
+        1
+    );
+    let run = json!({
+        "action":"script_run","id":"fixture","key":detail["key"],"expected_revision":1,"function":"consultar","arguments":{"value":41}
+    });
+    let mut stale = run.clone();
+    stale["key"] = json!(999);
+    assert!(backend.plugins.request(stale).is_err());
+    if std::process::Command::new("deno")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        let result = backend.plugins.request(run).unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_eq!(result["data"], json!({"value":42}));
+        let history = backend
+            .plugins
+            .request(json!({"action":"script_get","id":"fixture"}))
+            .unwrap();
+        assert_eq!(history["history"][0]["revision"], 1);
+        assert_eq!(history["history"][0]["status"], "ok");
+    }
+    backend.close().unwrap();
 }
 
 #[test]

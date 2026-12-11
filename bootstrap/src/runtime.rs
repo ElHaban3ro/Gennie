@@ -548,7 +548,7 @@ pub(crate) fn execution_request(request: String) -> std::result::Result<String, 
 }
 
 pub(crate) fn plugin_request(request: String) -> std::result::Result<String, String> {
-    if request.len() > 128 * 1024 {
+    if request.len() > gennie_browser::routines::OUTPUT_LIMIT + 8 * 1024 {
         return Err("Petición de plugins demasiado grande".into());
     }
     let controller = PLUGINS
@@ -556,7 +556,12 @@ pub(crate) fn plugin_request(request: String) -> std::result::Result<String, Str
         .map_err(|_| "Estado de plugins inválido")?
         .clone()
         .ok_or("Backend de plugins no iniciado")?;
-    let request = serde_json::from_str(&request).map_err(|_| "Petición JSON no válida")?;
+    let length = request.len();
+    let request: serde_json::Value =
+        serde_json::from_str(&request).map_err(|_| "Petición JSON no válida")?;
+    if length > 128 * 1024 && request["action"] != "script_save" {
+        return Err("Petición de plugins demasiado grande".into());
+    }
     controller
         .request(request)
         .and_then(|result| Ok(serde_json::to_string(&result)?))
@@ -683,6 +688,8 @@ fn configure_browser_permissions(
 }
 
 struct Backend {
+    legacy_web: bool,
+    employee_traces: gennie_employees::traces::Traces,
     voice_relay: Option<Arc<gennie_telegram::live_relay::Relay>>,
     executions: Option<gennie_assignments::execution::Runner>,
     execution_control: Option<gennie_assignments::execution::Controller>,
@@ -719,7 +726,7 @@ impl Backend {
     fn open(env: &str, helper: &str, host_microphone: bool) -> Result<Self> {
         let config = desktop_config(env)?;
         let secrets = gennie_config::Secrets::load(Path::new(env))?;
-        let mut backend = Self::open_config_with_secrets(config, helper, secrets, host_microphone)?;
+        let mut backend = Self::open_backend(config, helper, secrets, host_microphone, false)?;
         // Adelantar conexión y descubrimiento al arranque, en el coordinador.
         if let Some(controller) = &backend.llm {
             controller.connect()?;
@@ -732,11 +739,21 @@ impl Backend {
     fn open_config(config: gennie_config::Config, helper: &str) -> Result<Self> {
         Self::open_config_with_secrets(config, helper, gennie_config::Secrets::default(), true)
     }
+    #[cfg(test)]
     fn open_config_with_secrets(
         config: gennie_config::Config,
         helper: &str,
         secrets: gennie_config::Secrets,
         host_microphone: bool,
+    ) -> Result<Self> {
+        Self::open_backend(config, helper, secrets, host_microphone, true)
+    }
+    fn open_backend(
+        config: gennie_config::Config,
+        helper: &str,
+        secrets: gennie_config::Secrets,
+        host_microphone: bool,
+        legacy_web: bool,
     ) -> Result<Self> {
         gennie_transcription::configure_helper(helper.into())?;
         let db = Database::open(&config.database_path, config.db_busy_timeout_ms)?;
@@ -758,12 +775,14 @@ impl Backend {
             secrets.openai_api_key.clone(),
             secrets.openrouter_api_key.clone(),
         );
+        let employee_traces = gennie_employees::traces::Traces::default();
         let llm = Arc::new(
             gennie_llm::LlmModule::with_mode(
                 modes.chat,
                 presence.conversation_journal(state.db.clone()),
             )
-            .with_model_credentials(model_credentials.clone()),
+            .with_model_credentials(model_credentials.clone())
+            .with_traces(employee_traces.clone()),
         );
         let tts = Arc::new(gennie_tts::TtsModule::with_inworld_api_key(
             secrets.inworld_api_key,
@@ -776,7 +795,7 @@ impl Backend {
         let provider_browser = browser.clone();
         let helper_db = state.db.clone();
         let helper_llm = llm.clone();
-        let plugins_module = Arc::new(gennie_plugins::PluginsModule::new(
+        let plugins_module = gennie_plugins::PluginsModule::with_traces(
             state.db.clone(),
             browser.clone(),
             Arc::new(PluginJournal {
@@ -806,12 +825,18 @@ impl Backend {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_default()
                 .join("Library/Application Support/Gennie/plugins/builds"),
-        ));
+            employee_traces.clone(),
+        );
+        let plugins_module = Arc::new(if legacy_web {
+            plugins_module
+        } else {
+            plugins_module.without_legacy_web()
+        });
         let plugins = plugins_module.controller();
         let catalogue_browser = browser.clone();
         let catalogue_plugins = plugins.clone();
         let assignments=assignments.with_catalogue(Arc::new(move |ids| {
-            let mut records=if ids.iter().any(|id|!id.starts_with("mcp:")) {
+            let mut records=if legacy_web && ids.iter().any(|id|!id.starts_with("mcp:")) {
                 match catalogue_browser.call(serde_json::json!({"method":"plugins","action":"list"})) {
                     Ok(result)=>result["plugins"].as_array().ok_or("Catálogo web inválido")?.clone(),
                     Err(_)=>vec![serde_json::json!({"kind":"web_unavailable"})],
@@ -825,6 +850,21 @@ impl Backend {
             }
             Ok(records)
         }));
+        if !legacy_web {
+            let records = assignments.clone();
+            plugins.configure_boss_assignments(Arc::new(move |expected| {
+                let current = records.get(expected.assignment_id)?;
+                let source = boss_assignment_source(&current, usize::try_from(expected.source)?)?;
+                if source.instance_id != expected.instance_id
+                    || source.revision != expected.revision
+                    || source.origin != expected.origin
+                    || source.objective != expected.objective
+                {
+                    return Err("El Encargo cambió desde la delegación".into());
+                }
+                Ok(())
+            }))?;
+        }
 
         let desktop_tools = Arc::new(gennie_tools::ToolsModule::default());
         let mut modules = registry::build(
@@ -837,7 +877,7 @@ impl Backend {
         );
         modules.push(plugins_module);
         let guide_db = state.db.clone();
-        let proactivity = Arc::new(gennie_proactivity::ProactivityModule::with_decision_keys(
+        let proactivity = Arc::new(gennie_proactivity::ProactivityModule::with_traces(
             secrets.openrouter_api_key,
             secrets.openai_api_key,
             Arc::new(move || {
@@ -858,6 +898,7 @@ impl Backend {
                     instructions: profile.instructions,
                 })
             }),
+            employee_traces.clone(),
         ));
         let guide = proactivity.controller();
         llm.configure_notice_guide(Arc::new(crate::executions::NoticeGuide {
@@ -991,14 +1032,16 @@ impl Backend {
         let chat_executions = Arc::new(std::sync::Mutex::new(
             None::<gennie_assignments::execution::Controller>,
         ));
-        llm.configure_completion(crate::completions::factory(
-            state.db.clone(),
-            assignments.clone(),
-            plugins.clone(),
-            browser.clone(),
-            chat_executions.clone(),
-            conversation_ready.clone(),
-        ))?;
+        if legacy_web {
+            llm.configure_completion(crate::completions::factory(
+                state.db.clone(),
+                assignments.clone(),
+                plugins.clone(),
+                browser.clone(),
+                chat_executions.clone(),
+                conversation_ready.clone(),
+            ))?;
+        }
         let setup = (|| {
             let order = registry::order(&modules)?;
             let active = startup::register(&state.db, &modules)?;
@@ -1017,6 +1060,11 @@ impl Backend {
                 state
                     .db
                     .migrate(modules[*i].migration_namespace(), modules[*i].migrations())?;
+            }
+            if !legacy_web {
+                plugins.retire_legacy_history()?;
+                gennie_employees::retire_legacy_builder(&state.db)?;
+                gennie_llm::retire_legacy_builder(&state.db)?;
             }
             let mut tools = gennie_mcp::Registry::default();
             let attachment_observations = crate::attachments::Observations::default();
@@ -1068,7 +1116,7 @@ impl Backend {
                     chat_origin.clone(),
                     move |ids| gennie_llm::notices::escalation_receipts(&notice_db, ids),
                 );
-                if active.contains("plugins") && active.contains("browser") {
+                if legacy_web && active.contains("plugins") && active.contains("browser") {
                     let service = plugins.clone();
                     let records = assignments.clone();
                     let origin = chat_origin.clone();
@@ -1089,6 +1137,39 @@ impl Backend {
                                 return Err("El encargo cambió, está pausado o no tiene autorización web".into());
                             }
                             service.prepare_assignment(&assignment_for_preparation(&record)?, None)
+                        }),
+                    });
+                }
+                if !legacy_web && active.contains("plugins") && active.contains("browser") {
+                    let service = plugins.clone();
+                    let records = assignments.clone();
+                    let origin = chat_origin.clone();
+                    assignment_tools.push(gennie_mcp::Tool {
+                        definition: serde_json::json!({
+                            "name":"assignments_prepare",
+                            "description":"Envía a Ca2Web Boss la construcción de plugins para un Encargo web vigente cuando el usuario pidió prepararlo. El Boss planifica y delega cada función. Devuelve trabajos en segundo plano; guardar un plugin no vincula ni activa el Encargo. Continúa el chat sin hacer sondeo continuo.",
+                            "inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"expected_revision":{"type":"integer","minimum":1}},"required":["id","expected_revision"],"additionalProperties":false}
+                        }),
+                        call: Box::new(move |input| {
+                            origin()?.ok_or("Falta el chat de origen del Encargo")?;
+                            let record = records.get(input["id"].as_i64().ok_or("Falta el Encargo")?)?;
+                            if input["expected_revision"].as_u64() != Some(u64::from(record.revision)) {
+                                return Err("El Encargo cambió".into());
+                            }
+                            prepare_boss_assignment(&service, &record)
+                        }),
+                    });
+                    let service = plugins.clone();
+                    let origin = chat_origin.clone();
+                    assignment_tools.push(gennie_mcp::Tool {
+                        definition: serde_json::json!({
+                            "name":"assignments_construction_status",
+                            "description":"Consulta por identificador el estado de una construcción de Ca2Web Boss iniciada desde Encargos. Es de solo lectura y no vuelve a iniciar el trabajo.",
+                            "inputSchema":{"type":"object","properties":{"job_id":{"type":"integer","minimum":1}},"required":["job_id"],"additionalProperties":false}
+                        }),
+                        call:Box::new(move |input| {
+                            origin()?.ok_or("Falta el chat de origen del Encargo")?;
+                            service.boss_job(input["job_id"].as_i64().ok_or("Falta el trabajo")?)
                         }),
                     });
                 }
@@ -1139,6 +1220,21 @@ impl Backend {
                     }),
                     Some(permissions.clone()),
                 );
+                if !legacy_web {
+                    browser_tools.retain(|tool| {
+                        !matches!(
+                            tool.definition["name"].as_str(),
+                            Some(
+                                "browser_plugins"
+                                    | "browser_plugin_run"
+                                    | "browser_web_attempts"
+                                    | "browser_web_review"
+                                    | "browser_web_close_unconfirmed"
+                                    | "browser_gmail_reconcile"
+                            )
+                        )
+                    });
+                }
                 let release_browser = browser.clone();
                 llm.configure_invocation_finished(Arc::new(move |thread| {
                     release_browser.release_scope(&format!("chat:{thread}"))
@@ -1180,7 +1276,7 @@ impl Backend {
             if active.contains("plugins") && active.contains("llm") {
                 let mut plugin_tools = gennie_plugins::contextual_tools(plugins.clone());
                 plugin_tools.retain(|tool| tool.definition["name"] != "plugin_build_wait");
-                if !active.contains("browser") {
+                if !legacy_web || !active.contains("browser") {
                     // Las fuentes MCP no necesitan el navegador del constructor web.
                     plugin_tools.retain(|tool| {
                         matches!(
@@ -1227,6 +1323,8 @@ impl Backend {
         };
         let local_live = host_microphone && active.contains("live");
         let mut backend = Self {
+            legacy_web,
+            employee_traces,
             voice_relay,
             executions: None,
             execution_control: None,
@@ -1277,10 +1375,13 @@ impl Backend {
         backend.snapshot.chat_available = active.contains("llm");
         backend.snapshot.browser_available = active.contains("browser");
         backend.snapshot.plugins_available = active.contains("plugins");
+        backend.snapshot.tool_plugins =
+            gennie_tools::ToolsModule::catalogue(active.contains("tools"), active.contains("llm"));
         backend.snapshot.live_available = backend.snapshot.chat_available && local_live;
-        backend.snapshot.assignment_plugin_available = ["assignments", "plugins", "browser", "llm"]
-            .iter()
-            .all(|module| active.contains(*module));
+        backend.snapshot.assignment_plugin_available = (!legacy_web || active.contains("llm"))
+            && ["assignments", "plugins", "browser"]
+                .iter()
+                .all(|module| active.contains(*module));
         backend.snapshot.live_local = modes.live == gennie_configs::LiveMode::Local;
         backend.refresh()?;
         if let Some(lock) = execution_lock {
@@ -1492,6 +1593,9 @@ impl Backend {
             Get {
                 id: String,
             },
+            Traces {
+                id: String,
+            },
             Create {
                 profile: Box<Profile>,
             },
@@ -1507,9 +1611,21 @@ impl Backend {
         let request: Request =
             serde_json::from_str(request).map_err(|_| "Petición de empleados no válida")?;
         let response = match request {
-            Request::List => serde_json::json!({"profiles":employees::list(&self.state.db)?}),
+            Request::List => serde_json::json!({
+                "profiles": employees::list(&self.state.db)?,
+                "ca2web_instructions": {
+                    "analysis": gennie_ca2web::INSTRUCTIONS,
+                    "build": gennie_ca2web::BUILD_INSTRUCTIONS,
+                    "check": gennie_ca2web::CHECK_INSTRUCTIONS,
+                },
+                "ca2web_boss_instructions": gennie_ca2web::BOSS_INSTRUCTIONS,
+            }),
             Request::Get { id } => {
                 serde_json::json!({"profile":employees::load_by_id(&self.state.db, &id)?})
+            }
+            Request::Traces { id } => {
+                employees::load_by_id(&self.state.db, &id)?;
+                serde_json::json!({"runs":self.employee_traces.for_employee(&id)})
             }
             Request::Create { profile } => {
                 let created = employees::create(&self.state.db, &profile)?;
@@ -1523,6 +1639,7 @@ impl Backend {
                     );
                 }
                 employees::remove(&self.state.db, &id, revision)?;
+                self.employee_traces.forget(&id);
                 self.refresh_assistant_chats()?;
                 serde_json::json!({"removed":id})
             }
@@ -1890,35 +2007,43 @@ impl Backend {
                         "El encargo cambió. Recarga su ficha antes de preparar el plugin".into(),
                     );
                 }
-                let chat = self
-                    .snapshot
-                    .selected_id
-                    .as_deref()
-                    .ok_or("Selecciona un chat para recibir los avances del constructor")?
-                    .parse()?;
-                let result = self
-                    .plugins
-                    .prepare_assignment(&assignment_for_preparation(&record)?, Some(chat))?;
-                let sources = result["sources"]
-                    .as_array()
-                    .ok_or("Resultado del constructor inválido")?;
-                let status = if sources.iter().any(|source| source["status"] == "started") {
-                    "Preparación iniciada. Los avances llegarán al chat seleccionado"
-                } else if sources
-                    .iter()
-                    .any(|source| source["status"] == "existing_job")
-                {
-                    "Ya hay un trabajo para esa fuente. Consulta Plugins"
-                } else if !sources.is_empty()
-                    && sources.iter().all(|source| source["status"] == "ready")
-                {
-                    "El método verificado ya está disponible"
-                } else if sources.is_empty() {
-                    "El encargo no requiere preparación web"
+                if !self.legacy_web {
+                    prepare_boss_assignment(&self.plugins, &record)?;
+                    self.snapshot.confirmation = Some(
+                        "Construcción enviada a Ca2Web Boss. Consulta sus trazas en Empleados."
+                            .into(),
+                    );
                 } else {
-                    "La preparación web requiere atención. Consulta las fuentes del encargo y los trabajos de Plugins"
-                };
-                self.snapshot.confirmation = Some(status.into());
+                    let chat = self
+                        .snapshot
+                        .selected_id
+                        .as_deref()
+                        .ok_or("Selecciona un chat para recibir los avances del constructor")?
+                        .parse()?;
+                    let result = self
+                        .plugins
+                        .prepare_assignment(&assignment_for_preparation(&record)?, Some(chat))?;
+                    let sources = result["sources"]
+                        .as_array()
+                        .ok_or("Resultado del constructor inválido")?;
+                    let status = if sources.iter().any(|source| source["status"] == "started") {
+                        "Preparación iniciada. Los avances llegarán al chat seleccionado"
+                    } else if sources
+                        .iter()
+                        .any(|source| source["status"] == "existing_job")
+                    {
+                        "Ya hay un trabajo para esa fuente. Consulta Plugins"
+                    } else if !sources.is_empty()
+                        && sources.iter().all(|source| source["status"] == "ready")
+                    {
+                        "El método verificado ya está disponible"
+                    } else if sources.is_empty() {
+                        "El encargo no requiere preparación web"
+                    } else {
+                        "La preparación web requiere atención. Consulta las fuentes del encargo y los trabajos de Plugins"
+                    };
+                    self.snapshot.confirmation = Some(status.into());
+                }
             }
             Operation::DeleteAssignment(id, revision) => {
                 if !self.assignments_enabled {
@@ -2372,6 +2497,11 @@ impl Backend {
     }
     fn tick(&mut self) {
         let mut dirty = self.refresh_telegram();
+        let running_employees = self.employee_traces.running_employees();
+        if running_employees != self.snapshot.running_employee_ids {
+            self.snapshot.running_employee_ids = running_employees;
+            dirty = true;
+        }
         dirty |= self.snapshot.models != self.model_info();
         let mut refresh_history = false;
         let mut errors = Vec::new();
@@ -2643,6 +2773,79 @@ fn assignment_for_preparation(record: &gennie_assignments::Record) -> Result<ser
         value["monitoring_fields"] = serde_json::to_value(plan.required_fields())?;
     }
     Ok(value)
+}
+
+fn boss_assignment_source(
+    record: &gennie_assignments::Record,
+    index: usize,
+) -> Result<gennie_plugins::BossAssignment> {
+    use gennie_assignments::{AppKind, Route, Status};
+    let scope = record
+        .document
+        .authorization
+        .as_ref()
+        .filter(|auth| auth.allowed_routes.contains(&Route::Web))
+        .ok_or("El Encargo necesita autorización web")?;
+    if record.document.status != Status::Active {
+        return Err("El Encargo debe estar activo".into());
+    }
+    let app = record
+        .document
+        .applications
+        .get(index)
+        .filter(|app| app.kind == AppKind::Web)
+        .ok_or("No existe esa fuente web en el Encargo")?;
+    let (origin, entry) = app
+        .url
+        .as_deref()
+        .and_then(gennie_plugins::BossAssignment::web_source)
+        .ok_or("Falta la dirección oficial de la aplicación web")?;
+    let mut objective = format!(
+        "Encargo: {}\nResultado solicitado: {}\nFuente: {}\nPunto de entrada: {entry}\nAlcance autorizado: {}",
+        record.document.title, record.document.description, app.name, scope.scope
+    );
+    if let Some(monitoring) = &record.document.monitoring {
+        use std::fmt::Write;
+        let _ = write!(
+            objective,
+            "\nCampos necesarios para el seguimiento: {}.",
+            monitoring
+                .required_fields()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    Ok(gennie_plugins::BossAssignment {
+        instance_id: record.instance_id.clone(),
+        assignment_id: record.id,
+        revision: record.revision,
+        source: u32::try_from(index)?,
+        origin,
+        objective,
+    })
+}
+
+fn prepare_boss_assignment(
+    plugins: &gennie_plugins::Controller,
+    record: &gennie_assignments::Record,
+) -> Result<serde_json::Value> {
+    let sources = record
+        .document
+        .applications
+        .iter()
+        .enumerate()
+        .filter(|(_, app)| app.kind == gennie_assignments::AppKind::Web)
+        .map(|(index, _)| boss_assignment_source(record, index))
+        .collect::<Result<Vec<_>>>()?;
+    if sources.is_empty() {
+        return Err("El Encargo necesita una aplicación web".into());
+    }
+    let jobs = sources
+        .iter()
+        .map(|source| plugins.enqueue_boss(source))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(serde_json::json!({"builder":"ca2web_boss","jobs":jobs,"execution_enabled":false}))
 }
 
 #[cfg(test)]

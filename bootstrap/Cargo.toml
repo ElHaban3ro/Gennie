@@ -11,6 +11,7 @@ base64.workspace = true
 gennie-live.workspace = true
 gennie-tools.workspace = true
 gennie-configs.workspace = true
+gennie-ca2web.workspace = true
 gennie-employees.workspace = true
 gennie-telegram.workspace = true
 gennie-proactivity.workspace = true

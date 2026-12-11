@@ -118,6 +118,25 @@ fn configured_models_route_choices_and_openai_predicate_advice() {
         assert_eq!(payload["model"], model.id());
         assert_eq!(result.activity.model, model.id());
         assert_eq!(result.choice.as_deref(), Some("review"));
+        let traces = controller
+            .inner
+            .traces
+            .for_employee(gennie_employees::Role::Guide.id());
+        let trace = serde_json::to_value(&traces[0]).unwrap();
+        assert_eq!(trace["status"], "completed");
+        let events = trace["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["detail"]["text"] == "Criterio")
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| event["detail"]["text"] == "Pedir una revisión")
+        );
+        assert!(!trace.to_string().contains("ficticio"));
+        assert!(!trace.to_string().contains(key));
 
         if provider == DecisionProvider::OpenAi {
             let (endpoint, server) = fixture(
@@ -158,7 +177,9 @@ fn withdrawn_permission_sends_nothing_and_lost_response_stays_unconfirmed() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
-    let denied = prepared(DecisionProvider::OpenAi)
+    let guide = prepared(DecisionProvider::OpenAi);
+    let traces = guide.controller.inner.traces.clone();
+    let denied = guide
         .decide_at(
             &endpoint,
             json!("Dato ficticio"),
@@ -168,6 +189,9 @@ fn withdrawn_permission_sends_nothing_and_lost_response_stays_unconfirmed() {
         )
         .unwrap();
     assert!(denied.is_none());
+    let trace =
+        serde_json::to_value(&traces.for_employee(gennie_employees::Role::Guide.id())[0]).unwrap();
+    assert_eq!(trace["status"], "blocked");
     assert_eq!(
         listener.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock

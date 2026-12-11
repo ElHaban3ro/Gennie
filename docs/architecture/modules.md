@@ -21,8 +21,8 @@
 | gennie-browser | Contexto Patchright persistente y proceso Node propios; apertura desde la API Rust y 24 herramientas MCP comparten el controlador; referencias, imágenes, HTTP de sesión, artifacts y recetas verificadas; diario SQLite de intentos web (D-044) |
 | gennie-plugin-lab | Tareas, historial y catálogo del banco con SQLite independiente. Integra Codex CLI y la sesión aislada del Constructor de Gennie |
 | gennie-plugin-lab-tui | Ejecutable de consola para el banco de plugins, sin bootstrap |
-| gennie-ca2web | Subprompt y contrato de análisis visual de Ca2Web para el banco |
-| gennie-plugins | Constructor Codex aislado bajo demanda, candidatos y trabajos/outbox entregados al bot para el chat de origen; sin scheduler |
+| gennie-ca2web | Instrucciones y contrato de análisis visual y comprobación de Ca2Web |
+| gennie-plugins | Catálogo SQLite de scripts JavaScript, construcción explícita con Ca2Web y servidores MCP externos; sin scheduler |
 | gennie-assignments | Planes, propuestas, políticas, progreso de lecturas, presupuestos y cola durable de novedades y acciones delegadas |
 | bootstrap / gennie_backend | Composición, API Rust, runtime serial y secuencia de cierre |
 | gennie (binario) | Dashboard y entradas de helpers de audio/inferencia y MCP |

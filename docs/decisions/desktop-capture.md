@@ -1,5 +1,7 @@
 # Captura del escritorio mediante MCP
 
+El catálogo **Plugins** incluye **Captura de pantalla** entre sus herramientas integradas y muestra los requisitos del equipo. La captura se solicita desde un chat autorizado.
+
 `apps/tools` aporta herramientas del equipo local. La primera, `screen_capture`, captura el monitor principal con `{}`, otro monitor con `{"display":2}` o un rectángulo con `{"region":{"x":100,"y":120,"width":800,"height":600}}`. Las coordenadas globales se expresan en puntos de macOS, con origen en la esquina superior izquierda del monitor principal. Las pantallas a la izquierda o encima pueden tener coordenadas negativas.
 
 La herramienta se registra solo en macOS con Tools y la conversación activos. Bootstrap exige un turno activo, consulta el permiso de control de apps y, si el turno procede de Telegram, revalida el acceso del chat privado y usa su perfil efectivo. La descripción y las instrucciones del bot limitan esta acción a peticiones explícitas. No se registra en sesiones técnicas. Gennie ejecuta `/usr/sbin/screencapture` con argumentos tipados desde el host MCP, fuera del sandbox de los comandos de Codex. macOS sigue exigiendo una sesión gráfica y permiso de grabación de pantalla para la aplicación responsable. Si falla se comunica el error de la operación, sin seleccionar otra vía de escritorio.

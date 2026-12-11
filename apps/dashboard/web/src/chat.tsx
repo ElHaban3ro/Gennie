@@ -49,8 +49,8 @@ export function Chat({ snapshot, assistant, visible, busy, onAction, onSelect, o
     return true
   }
 
-  return <div className="grid gap-4 lg:grid-cols-[230px_minmax(0,1fr)]">
-    <Card className="surface h-fit">
+  return <div className={`grid min-w-0 gap-4 lg:h-full ${assistant ? "lg:grid-cols-[clamp(230px,19%,320px)_minmax(0,1fr)]" : ""}`}>
+    <Card className="surface min-h-0 min-w-0">
       <div className="surface-header">
         <h2 className="section-title">Asistentes</h2>
         {!!snapshot.conversations.length && <ActionMenu label="Acciones del historial" icon={Ellipsis} iconOnly align="end" actions={[{
@@ -70,7 +70,7 @@ export function Chat({ snapshot, assistant, visible, busy, onAction, onSelect, o
         <Search size={14} className="subtle absolute top-5 left-5.5" />
         <Input aria-label="Filtrar asistentes" className="h-8 pl-8 text-xs" placeholder="Filtrar asistentes…" value={filter} onChange={event => setFilter(event.target.value)} />
       </div>
-      <div className="max-h-[55vh] overflow-y-auto p-1.5">
+      <div className="max-h-[40dvh] min-h-0 flex-1 overflow-y-auto p-1.5 lg:max-h-none">
         {!filtered.length && <p className="subtle px-3 py-4 text-xs">Sin coincidencias</p>}
         {filtered.map(item =>
           <Button key={item.id} variant={assistant?.id === item.id ? "secondary" : "ghost"} aria-pressed={assistant?.id === item.id}
@@ -227,7 +227,7 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
     </div>}</RowActions>
   }
 
-  return <Card className="surface grid h-[min(76dvh,42rem)] min-h-105 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-[calc(100dvh-186px)]">
+  return <Card className="surface grid h-[max(24rem,70dvh)] min-h-0 min-w-0 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-full">
     <div className="surface-header">
       <div className="flex min-w-0 items-center gap-2.5">
         <AssistantAvatar assistant={assistant} />

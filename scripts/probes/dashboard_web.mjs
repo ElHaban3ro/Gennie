@@ -501,125 +501,36 @@ process.stdin.once("data", () => {
   await confirmDeletion();
   await page.getByText("Fuente de prueba", { exact: true }).waitFor({ state: "hidden" });
 
-  // Comprueba la fila y su revisión sin tocar el perfil ni el catálogo web personal.
-  const logoOrigin = "https://logos.example.invalid";
-  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20"><rect width="20" height="20" fill="teal"/></svg>';
-  const fakeLogo = `data:image/svg+xml;base64,${Buffer.from(svg).toString("base64")}`;
-  let logoRequests = 0;
-  let webPlugin = { revision: 7, manifest: { id: "fixture_web", name: "Plugin web ficticio", origin: `${logoOrigin}/private?fixture=1` } };
-  let stale = true;
-  const synthetic = async request => {
-    const body = request.request().postDataJSON();
-    if (body.action === "source_logo") {
-      assert.deepEqual(body.source, { kind: "web", url: logoOrigin });
-      logoRequests += 1;
-      return request.fulfill({ json: { data: fakeLogo } });
-    }
-    if (body.action === "plugins") return request.fulfill({ json: {
-      data: { catalogue_status: "ready", plugins: webPlugin ? [webPlugin] : [], jobs: [
-        { id: "11", plugin_id: "Construcción en espera", state: "waiting_user" },
-        { id: "12", plugin_id: "Construcción cancelada", state: "cancelled" },
-      ], mcp_sources: [] },
-    } });
-    if (body.action === "plugin_change" && body.change.action === "get_job") {
-      assert.deepEqual(body.change, { action: "get_job", job_id: 11 });
-      return request.fulfill({ json: { data: { state: "waiting_user" } } });
-    }
-    if (body.action === "plugin_change" && body.change.action === "web_attempts") {
-      assert.deepEqual(body.change, { action: "web_attempts", plugin_id: "fixture_web", after: null });
-      return request.fulfill({ json: { data: { attempts: [] } } });
-    }
-    if (body.action === "plugin_change" && body.change.action === "delete") {
-      assert.deepEqual(body.change, { action: "delete", plugin_id: "fixture_web", expected_revision: 7 });
-      if (stale) {
-        stale = false;
-        return request.fulfill({ status: 422, json: { error: "El plugin cambió. Actualiza el catálogo." } });
-      }
-      webPlugin = null;
-      return request.fulfill({ json: { data: { status: "deleted", plugin_id: "fixture_web" } } });
-    }
-    return request.continue();
-  };
-  await page.route(route, synthetic);
-  await page.getByRole("button", { name: "Actualizar plugins" }).click();
-  await page.getByRole("tab", { name: "Web", exact: true }).click();
-  const webRow = page.getByRole("button", { name: "Plugin web ficticio Publicado", exact: true });
-  const thumbnail = webRow.locator('[data-slot="source-logo"] img');
-  await thumbnail.waitFor();
-  const small = await thumbnail.boundingBox();
-  await webRow.click();
-  const fullLogo = dialog.locator('[data-slot="source-logo"] img');
-  await fullLogo.waitFor();
-  const large = await fullLogo.boundingBox();
-  assert.ok(small && large && large.width >= small.width * 1.8);
-  assert.equal(logoRequests, 1);
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
-  const webActions = ["Funciones", "Ver intentos", "Editar", "Eliminar plugin"];
-  const webMenuButton = actionsButton("Plugin web ficticio");
-  await webMenuButton.press("Enter");
-  await menu.waitFor();
-  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), webActions);
-  await page.keyboard.press("Escape");
-  await menu.waitFor({ state: "hidden" });
-
-  await page.waitForFunction(() => document.activeElement?.getAttribute("aria-label") === "Acciones de Plugin web ficticio");
-
-  await pick("Plugin web ficticio", "Ver intentos");
-  await dialog.getByRole("heading", { name: "Intentos web" }).waitFor();
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
-  await pick("Plugin web ficticio", "Editar");
-  await dialog.getByRole("heading", { name: "Editar manifiesto" }).waitFor();
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
-
-  await webRow.press("Shift+F10");
-  await menuItem("Funciones").press("Enter");
-  await dialog.getByRole("button", { name: "Probar función" }).click();
-  await menuItem("Preparar función").click();
-  await dialog.getByRole("heading", { name: "Preparar función" }).waitFor();
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
-
-  await page.setViewportSize({ width: 390, height: 700 });
-  await webRow.click({ button: "right" });
-  await menu.waitFor();
-  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), webActions);
-  const menuBox = await menu.boundingBox();
-  assert.ok(menuBox && menuBox.x >= 0 && menuBox.x + menuBox.width <= 390);
-  await dialog.waitFor({ state: "hidden" });
-  await menuItem("Eliminar plugin").click();
-  await dialog.getByRole("button", { name: "Cancelar" }).click();
-  await dialog.waitFor({ state: "hidden" });
-  await webRow.waitFor();
-  await page.setViewportSize({ width: 1280, height: 800 });
-  await pick("Plugin web ficticio", "Eliminar plugin");
-  await dialog.getByRole("button", { name: "Eliminar", exact: true }).click();
-  await dialog.getByRole("alert").filter({ hasText: "El plugin cambió" }).waitFor();
-  await dialog.getByRole("button", { name: "Eliminar", exact: true }).click();
-  await page.getByText("Sin plugins web publicados", { exact: true }).waitFor();
-  await page.getByRole("tab", { name: "Construcciones" }).click();
-  const queuedBuild = page.getByRole("row").filter({ has: actionsButton("Construcción en espera") });
-  await queuedBuild.getByText("Espera intervención").click();
-  await dialog.getByRole("heading", { name: "Construcción en espera" }).waitFor();
-  await page.keyboard.press("Escape");
-  await dialog.waitFor({ state: "hidden" });
-  await queuedBuild.getByText("Espera intervención").click({ button: "right" });
-  await menu.waitFor();
-  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(),
-    ["Ver trabajo", "Cancelar trabajo", "Continuar", "Abrir acceso web", "Revisar mensaje"]);
-  await page.keyboard.press("Escape");
-  await actionsButton("Construcción cancelada").click();
-  await menu.waitFor();
-  assert.deepEqual(await menu.getByRole("menuitem").allTextContents(), ["Ver trabajo", "Revisar mensaje", "Ocultar"]);
-  await page.keyboard.press("Escape");
-  await page.unroute(route, synthetic);
+  assert.equal(await page.getByRole("tab", { name: "Web", exact: true }).count(), 0);
+  assert.equal(await page.getByRole("tab", { name: "Construcciones" }).count(), 0);
+  assert.equal(await page.getByRole("tab", { name: "JavaScript", exact: true }).count(), 0);
+  const savedPlugin = await command({ action: "plugin_change", change: {
+    action: "script_save", expected_revision: 0, bundle: {
+      format: "lab-js-v1", id: "plugin_ficticio", name: "Plugin ficticio",
+      origin: "https://example.test", description: "Consulta de prueba.",
+      functions: [{ name: "consultar", description: "Devuelve datos ficticios.", parameters: {}, source: "return [];" }],
+    },
+  } });
+  assert.equal(savedPlugin.status, 200);
+  await page.getByRole("button", { name: "Actualizar plugins", exact: true }).click();
+  await page.getByRole("tab", { name: "Plugins", exact: true }).click();
+  const pluginList = page.getByRole("region", { name: "Lista de plugins" });
+  await pluginList.getByRole("button", { name: /Captura de pantalla/ }).click();
+  await page.getByRole("heading", { name: "Captura de pantalla", exact: true }).waitFor();
+  await page.getByRole("button", { name: "Volver a la lista", exact: true }).click();
+  await pluginList.getByRole("textbox", { name: "Buscar plugins" }).fill("inexistente");
+  await pluginList.getByText("Sin coincidencias", { exact: true }).waitFor();
+  await pluginList.getByRole("textbox", { name: "Buscar plugins" }).clear();
+  await pluginList.getByRole("button", { name: /Plugin ficticio/ }).click();
+  await page.getByRole("heading", { name: "Plugin ficticio", exact: true }).waitFor();
 
   await nav.getByRole("button", { name: "Empleados" }).click();
+  await page.getByRole("columnheader", { name: "Ejecución" }).waitFor();
+  await page.getByRole("row").filter({ hasText: "Ca2Web Boss" }).getByText("Sin actividad", { exact: true }).waitFor();
   const beforeProfiles = (await command({ action: "employees" })).result.data.profiles;
   const assistantBefore = beforeProfiles.find(profile => profile.id === "gennie");
-  const builderBefore = beforeProfiles.find(profile => profile.id === "plugin_builder");
+  assert.equal(beforeProfiles.some(profile => profile.id === "plugin_builder"), false);
+  assert.equal(beforeProfiles.some(profile => profile.id === "ca2web" && profile.enabled), true);
   const guideBefore = beforeProfiles.find(profile => profile.id === "proactivity_guide");
   await pick(assistantBefore.name, "Editar");
   assert.equal(await dialog.getByRole("combobox", { name: "Proveedor" }).textContent(), "Codex · ChatGPT");
@@ -636,7 +547,6 @@ process.stdin.once("data", () => {
   assert.equal(assistantAfter.model, "modelo-chat-prueba");
   assert.equal(assistantAfter.effort, "high");
   assert.equal(assistantAfter.revision, assistantBefore.revision + 1);
-  assert.deepEqual(afterProfiles.find(profile => profile.id === "plugin_builder"), builderBefore);
   await pick(assistantAfter.name, "Editar");
   await dialog.getByRole("combobox", { name: "Proveedor" }).click();
   assert.deepEqual(await page.getByRole("option").allTextContents(), ["Codex · ChatGPT", "OpenAI directo", "OpenRouter"]);
@@ -645,21 +555,11 @@ process.stdin.once("data", () => {
   await dialog.getByLabel("Modelo", { exact: true }).fill("gpt-6.2-sol");
   await dialog.getByRole("button", { name: "Guardar empleado" }).click();
   await page.getByRole("row").filter({ hasText: assistantAfter.name }).getByText("OpenAI directo").waitFor();
-  await pick(builderBefore.name, "Editar");
-  await dialog.getByRole("combobox", { name: "Proveedor" }).click();
-  await page.getByRole("option", { name: "OpenRouter", exact: true }).click();
-  assert.equal(await dialog.getByLabel("Modelo", { exact: true }).inputValue(), "openai/gpt-5.6-sol");
-  await dialog.getByRole("button", { name: "Guardar empleado" }).click();
-  await page.getByRole("row").filter({ hasText: builderBefore.name }).getByText("OpenRouter").waitFor();
   const conversationProfiles = (await command({ action: "employees" })).result.data.profiles;
   const assistantApi = conversationProfiles.find(profile => profile.id === assistantBefore.id);
-  const builderApi = conversationProfiles.find(profile => profile.id === builderBefore.id);
   assert.equal(assistantApi.provider, "openai_responses");
   assert.equal(assistantApi.model, "gpt-6.2-sol");
   assert.equal(assistantApi.effort, assistantAfter.effort);
-  assert.equal(builderApi.provider, "openrouter_responses");
-  assert.equal(builderApi.model, "openai/gpt-5.6-sol");
-  assert.equal(builderApi.run_commands, builderBefore.run_commands);
   await pick(guideBefore.name, "Editar");
   await dialog.getByRole("combobox", { name: "Proveedor" }).click();
   await page.getByRole("option", { name: "OpenAI directo", exact: true }).click();

@@ -42,6 +42,74 @@ const ANALYSIS_TOOLS: &[&str] = &[
     "browser_tabs",
 ];
 const MAX_DOM_CALLS: usize = 20;
+const PLANNING_TOOLS: &[&str] = &[
+    "browser_open",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_find",
+    "browser_read",
+    "browser_wait_for",
+];
+
+#[derive(Default)]
+pub(crate) struct PlanningEvidence {
+    expected: Option<String>,
+    current: Option<String>,
+    observations: Option<Vec<String>>,
+}
+
+impl PlanningEvidence {
+    pub(crate) fn observed_origin(&self, id: usize) -> Option<&str> {
+        self.observations
+            .as_ref()?
+            .get(id.checked_sub(1)?)
+            .map(String::as_str)
+    }
+
+    pub(crate) fn observation_ids(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.observations
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, origin)| (index + 1, origin.as_str()))
+    }
+
+    fn observe(&mut self, url: Option<&str>) -> crate::Result<Option<usize>> {
+        let observed = url.and_then(web_origin);
+        if self
+            .expected
+            .as_ref()
+            .is_some_and(|expected| observed.as_ref() != Some(expected))
+        {
+            self.current = None;
+            return Err("El sitio redirigió fuera del origen del encargo".into());
+        }
+        let mut id = None;
+        if let (Some(origin), Some(observations)) = (&observed, &mut self.observations) {
+            id = Some(
+                observations
+                    .iter()
+                    .position(|value| value == origin)
+                    .map_or_else(
+                        || {
+                            observations.push(origin.clone());
+                            observations.len()
+                        },
+                        |index| index + 1,
+                    ),
+            );
+        }
+        self.current = observed;
+        Ok(id)
+    }
+}
+
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, tail) = url.split_once("://")?;
+    let host = tail.split(['/', '?', '#']).next()?;
+    let origin = format!("{scheme}://{host}");
+    crate::bundle::valid_origin(&origin).then_some(origin)
+}
 
 #[derive(Default)]
 pub(crate) struct VisualEvidence {
@@ -63,6 +131,10 @@ pub(crate) struct CapturedAnalysis {
 pub struct Browser(Controller);
 
 impl Browser {
+    pub fn from_controller(controller: Controller) -> Self {
+        Self(controller)
+    }
+
     pub fn new(
         root: PathBuf,
         profile: PathBuf,
@@ -104,17 +176,46 @@ impl Browser {
         activity: &ActivityLog,
         extra: impl IntoIterator<Item = ContextTool>,
     ) -> crate::Result<WebSession> {
-        self.serve_scoped(activity, EXPLORATION_TOOLS, None, extra)
+        self.serve_scoped(activity, EXPLORATION_TOOLS, None, None, extra)
     }
 
     pub(crate) fn serve_analysis(
         &self,
         activity: &ActivityLog,
+        origin: Option<&str>,
         test: impl FnOnce(Arc<Mutex<VisualEvidence>>) -> ContextTool,
     ) -> crate::Result<WebSession> {
         let evidence = Arc::default();
         let tool = test(Arc::clone(&evidence));
-        self.serve_scoped(activity, ANALYSIS_TOOLS, Some(evidence), [tool])
+        let planning = origin.map(|origin| {
+            Arc::new(Mutex::new(PlanningEvidence {
+                expected: Some(origin.to_owned()),
+                ..PlanningEvidence::default()
+            }))
+        });
+        self.serve_scoped(activity, ANALYSIS_TOOLS, Some(evidence), planning, [tool])
+    }
+
+    pub(crate) fn serve_planner(
+        &self,
+        activity: &ActivityLog,
+        origin: Option<&str>,
+        check_plan: impl FnOnce(Arc<Mutex<PlanningEvidence>>) -> crate::Result<ContextTool>,
+    ) -> crate::Result<(WebSession, Arc<Mutex<PlanningEvidence>>)> {
+        let evidence = Arc::new(Mutex::new(PlanningEvidence {
+            expected: origin.map(str::to_owned),
+            observations: Some(Vec::new()),
+            current: None,
+        }));
+        let tool = check_plan(evidence.clone())?;
+        let session = self.serve_scoped(
+            activity,
+            PLANNING_TOOLS,
+            None,
+            Some(evidence.clone()),
+            [tool],
+        )?;
+        Ok((session, evidence))
     }
 
     fn serve_scoped(
@@ -122,6 +223,7 @@ impl Browser {
         activity: &ActivityLog,
         allowed: &[&str],
         evidence: Option<Arc<Mutex<VisualEvidence>>>,
+        planning: Option<Arc<Mutex<PlanningEvidence>>>,
         extra: impl IntoIterator<Item = ContextTool>,
     ) -> crate::Result<WebSession> {
         let scope = format!(
@@ -157,7 +259,14 @@ impl Browser {
         });
         registry.register(
             tools
-                .map(|tool| monitored(tool, activity.clone(), evidence.clone()))
+                .map(|tool| {
+                    let tool = if let Some(planning) = &planning {
+                        planning_tool(tool, planning.clone())
+                    } else {
+                        tool
+                    };
+                    monitored(tool, activity.clone(), evidence.clone())
+                })
                 .chain(
                     extra
                         .into_iter()
@@ -174,6 +283,68 @@ impl Browser {
     }
 }
 
+fn planning_tool(mut tool: ContextTool, planning: Arc<Mutex<PlanningEvidence>>) -> ContextTool {
+    let name = tool.definition["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let call = tool.call;
+    tool.call = Box::new(move |args, context| {
+        let mut plan = planning.lock().map_err(|_| "Estado del plan inválido")?;
+        if name == "browser_tabs"
+            && args["action"] == "create"
+            && args["url"]
+                .as_str()
+                .is_some_and(|url| web_origin(url).as_ref() != plan.expected.as_ref())
+        {
+            return Err("La pestaña queda fuera del sitio del encargo".into());
+        }
+        if name == "browser_navigate" {
+            let destination = args["url"].as_str().and_then(web_origin);
+            if destination.is_none()
+                || plan
+                    .expected
+                    .as_ref()
+                    .is_some_and(|expected| destination.as_ref() != Some(expected))
+            {
+                return Err("La navegación queda fuera del sitio del encargo".into());
+            }
+            plan.current = None;
+            let mut response = call(args, context)?;
+            if let Some(id) = plan.observe(response["url"].as_str())? {
+                response["ca2web_observation_id"] = json!(id);
+            }
+            return Ok(response);
+        }
+        if name != "browser_open" && plan.current.is_none() {
+            return Err("Navega primero al sitio del encargo".into());
+        }
+        let mut response = call(args, context)?;
+        let url = match name.as_str() {
+            "browser_read" => response["url"].as_str(),
+            "browser_screenshot" => response
+                .pointer("/__gennie_mcp_output_v1/data/url")
+                .and_then(serde_json::Value::as_str),
+            "browser_snapshot" => response["tabs"]
+                .as_array()
+                .and_then(|tabs| {
+                    let page = response["page_id"].as_str()?;
+                    tabs.iter()
+                        .find(|tab| tab["page_id"].as_str() == Some(page))
+                })
+                .and_then(|tab| tab["url"].as_str()),
+            _ => None,
+        };
+        if let Some(url) = url
+            && let Some(id) = plan.observe(Some(url))?
+        {
+            response["ca2web_observation_id"] = json!(id);
+        }
+        Ok(response)
+    });
+    tool
+}
+
 fn monitored(
     mut tool: ContextTool,
     activity: ActivityLog,
@@ -185,7 +356,7 @@ fn monitored(
         .to_owned();
     let call = tool.call;
     tool.call = Box::new(move |mut arguments, context| {
-        activity.record("MCP lab_browser", format!("Llamó a {name}"));
+        activity.operational("MCP lab_browser", format!("Llamó a {name}"));
         let reply = (|| {
             let Some(evidence) = &evidence else {
                 return call(arguments, context);
@@ -207,7 +378,7 @@ fn monitored(
             }
             if name == "browser_navigate" {
                 if !evidence.reads.is_empty() {
-                    activity.record(
+                    activity.operational(
                         "Ca2Web",
                         format!(
                             "La navegación descartó {} lecturas de la referencia anterior",
@@ -276,10 +447,22 @@ fn monitored(
                 evidence.url = value["url"].as_str().map(str::to_owned);
                 evidence.page_id = value["page_id"].as_str().map(str::to_owned);
             }
-            if reply.is_ok() && name == "browser_screenshot" {
-                evidence.captured = true;
+            if name == "browser_screenshot" {
+                evidence.captured = false;
                 evidence.inspected = false;
                 evidence.reads.clear();
+                if let Ok(value) = &reply {
+                    let data = &value["__gennie_mcp_output_v1"]["data"];
+                    let url = data["url"]
+                        .as_str()
+                        .filter(|url| web_origin(url).is_some())
+                        .ok_or("El navegador no confirmó la dirección de la captura")?;
+                    if evidence.page_id.as_deref() != data["page_id"].as_str() {
+                        return Err("La captura corresponde a otra pestaña".into());
+                    }
+                    evidence.url = Some(url.to_owned());
+                    evidence.captured = true;
+                }
             }
             if let Ok(value) = &mut reply
                 && inspect
@@ -287,7 +470,7 @@ fn monitored(
                 if let Some(selector) = read_selector {
                     let registered = evidence.record_read(selector, value);
                     if let Err(reason) = registered {
-                        activity.record(
+                        activity.operational(
                             "Ca2Web",
                             format!("Lectura excluida de la referencia · {reason}"),
                         );
@@ -321,7 +504,13 @@ fn monitored(
                 _ => "respondió",
             },
         };
-        activity.record("MCP lab_browser", format!("{name} · {description}"));
+        let message = format!("{name} · {description}");
+        if let Err(error) = &reply {
+            activity.detail("MCP lab_browser", &message, &error.to_string());
+            activity.record("MCP lab_browser", message);
+        } else {
+            activity.operational("MCP lab_browser", message);
+        }
         reply
     });
     tool
@@ -404,6 +593,100 @@ mod tests {
     use serde_json::Value;
 
     #[test]
+    fn planner_resolves_browser_observations_without_accepting_model_urls() -> crate::Result<()> {
+        let evidence = Arc::new(Mutex::new(PlanningEvidence {
+            observations: Some(Vec::new()),
+            ..PlanningEvidence::default()
+        }));
+        let navigate = planning_tool(
+            ContextTool {
+                definition: json!({"name":"browser_navigate"}),
+                call: Box::new(|args, _| Ok(json!({"url":args["url"]}))),
+            },
+            evidence.clone(),
+        )
+        .call;
+        let app = navigate(
+            json!({"url":"https://app.example.test/list"}),
+            Default::default(),
+        )?;
+        navigate(
+            json!({"url":"https://help.example.test/guide"}),
+            Default::default(),
+        )?;
+        let snapshot = planning_tool(
+            ContextTool {
+                definition: json!({"name":"browser_snapshot"}),
+                call: Box::new(|_, _| {
+                    Ok(json!({"open":true,"page_id":"7","tabs":[
+                    {"page_id":"7","url":"https://redirect.example.test/app"},
+                    {"page_id":"8","url":"https://unrelated.example.test/"}
+                ],"frames":[{"frame_id":"f1","url":"https://embedded.example.test/"}]}))
+                }),
+            },
+            evidence.clone(),
+        )
+        .call;
+        let observed = snapshot(json!({}), Default::default())?;
+        let evidence = evidence.lock().unwrap();
+        let mut draft = json!({
+            "status":"ready","summary":"Leer elementos",
+            "observation_id":observed["ca2web_observation_id"],
+            "functions":[{"name":"listar","objective":"Devuelve los elementos"}]
+        });
+        let validate = |draft: &Value| {
+            crate::codex::validate_boss_plan(&serde_json::to_vec(draft)?, &evidence)
+        };
+        assert_eq!(
+            validate(&draft)?.origin.as_deref(),
+            Some("https://redirect.example.test")
+        );
+        draft["observation_id"] = app["ca2web_observation_id"].clone();
+        assert_eq!(
+            validate(&draft)?.origin.as_deref(),
+            Some("https://app.example.test")
+        );
+        draft["observation_id"] = json!(4);
+        assert!(validate(&draft).is_err());
+        draft["observation_id"] = json!(0);
+        assert!(validate(&draft).is_err());
+        draft["observation_id"] = observed["ca2web_observation_id"].clone();
+        draft["origin"] = json!("https://unrelated.example.test");
+        assert!(validate(&draft).is_err());
+        assert_eq!(evidence.observation_ids().count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn planner_with_a_fixed_origin_rejects_a_late_redirect() -> crate::Result<()> {
+        let evidence = Arc::new(Mutex::new(PlanningEvidence {
+            expected: Some("https://app.example.test".into()),
+            observations: Some(Vec::new()),
+            ..PlanningEvidence::default()
+        }));
+        evidence
+            .lock()
+            .unwrap()
+            .observe(Some("https://app.example.test/list"))?;
+        let read = planning_tool(
+            ContextTool {
+                definition: json!({"name":"browser_read"}),
+                call: Box::new(|_, _| Ok(json!({"url":"https://outside.example.test/"}))),
+            },
+            evidence.clone(),
+        )
+        .call;
+        assert!(read(json!({}), Default::default()).is_err());
+        let evidence = evidence.lock().unwrap();
+        assert_eq!(
+            evidence.observation_ids().collect::<Vec<_>>(),
+            vec![(1, "https://app.example.test")]
+        );
+        assert!(evidence.current.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn analysis_reads_require_a_capture_of_the_same_page() -> crate::Result<()> {
         let evidence = Arc::new(Mutex::new(VisualEvidence::default()));
         let tool = |name, call: fn(Value) -> crate::Result<Value>| {
@@ -422,7 +705,11 @@ mod tests {
         });
         let screenshot = tool("browser_screenshot", |args| {
             assert_eq!(args["page_id"], "1");
-            gennie_mcp::with_image(json!({"page_id":"1"}), "AA==".into(), "image/jpeg")
+            gennie_mcp::with_image(
+                json!({"page_id":"1","url":"https://example.test/list"}),
+                "AA==".into(),
+                "image/jpeg",
+            )
         });
         let read = tool("browser_read", |args| {
             assert_eq!(args["page_id"], "1");
@@ -430,7 +717,7 @@ mod tests {
             Ok(json!({"page_id":"1","url":"https://example.test/list","data":"Asunto sintético"}))
         });
         let tabs = tool("browser_tabs", |_| Ok(json!({"page_id":"2"})));
-        let url = json!({"url":"https://example.test/list"});
+        let url = json!({"url":"https://example.test/loading"});
         let cell = json!({"selector":".row .subject"});
         assert!(read(cell.clone(), Default::default()).is_err());
         navigate(url, Default::default())?;

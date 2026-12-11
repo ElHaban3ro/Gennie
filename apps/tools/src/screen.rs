@@ -11,7 +11,11 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-const SCREEN_CAPTURE: &str = "screen_capture";
+pub(crate) const SCREEN_CAPTURE: &str = "screen_capture";
+
+pub(crate) const fn screen_capture_supported() -> bool {
+    cfg!(target_os = "macos")
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,7 +90,7 @@ impl Drop for CaptureDirectory {
 
 impl ToolsModule {
     pub fn screen_tool(self: &Arc<Self>) -> Option<ContextTool> {
-        if !cfg!(target_os = "macos") {
+        if !screen_capture_supported() {
             return None;
         }
         let module = self.clone();

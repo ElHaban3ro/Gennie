@@ -65,6 +65,40 @@ test('cerrar una prueba del banco conserva la otra y distingue un selector ambig
   assert.equal(ambiguousAfter.code, 'ambiguous_selector');
   assert.match(ambiguousAfter.error, /más de un elemento/);
 });
+test('la prueba comparte el contexto visible de su exploración sin cerrarla', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const {createRequire} = await import('node:module');
+  const {chromium} = createRequire(path.join(runtime,'package.json'))('patchright');
+  const launch = chromium.launchPersistentContext.bind(chromium);
+  // Ejecuta la rama de ventana visible sin abrir una ventana en el escritorio.
+  t.mock.method(chromium, 'launchPersistentContext', (directory, options) => launch(directory, {...options, headless:true}));
+  const server = createServer((_, response) => {
+    response.writeHead(200, {'content-type':'text/html'});
+    response.end('<main>Consulta ficticia</main>');
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-routine-with-visible-scope-'));
+  const browser = createBrowserSession({runtime, profile:path.join(root,'profile'), homepage:origin, idleMs:0});
+  t.after(async () => {
+    await browser.close();
+    await new Promise(resolve => server.close(resolve));
+    await rm(root, {recursive:true, force:true});
+  });
+  const visible = await browser.dispatch({method:'task_page', action:'create', visible:true});
+  assert.ok(visible.page_id, visible.error);
+  const exploration = {scope:'build:fixture'};
+  const first = await browser.dispatch({...exploration, method:'navigate', url:origin});
+  assert.ok(first.page_id, first.error);
+  await browser.dispatch({method:'task_page', action:'close', page_id:visible.page_id});
+  assert.equal((await browser.dispatch({method:'background'})).code, 'task_active');
+  const trial = {scope:'routine:fixture', routine_origin:origin};
+  const second = await browser.dispatch({...trial, method:'navigate', url:origin});
+  assert.equal(second.status, 200, second.error);
+  assert.notEqual(second.page_id, first.page_id);
+  assert.equal((await browser.dispatch({...trial, method:'snapshot', page_id:first.page_id})).code, 'closed');
+  await browser.dispatch({...trial, method:'scope_end'});
+  assert.equal((await browser.dispatch({...exploration, method:'read', selector:'main'})).data, 'Consulta ficticia');
+});
 test('diagnóstico Chromium conserva la captura del paso que agotó el tiempo', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
   const {createRequire}=await import('node:module');
   const {createWebPlugins}=await import('../src/plugins.mjs');

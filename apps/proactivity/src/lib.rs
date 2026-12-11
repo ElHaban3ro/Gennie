@@ -69,10 +69,37 @@ impl PreparedEvaluation {
         self.evaluate_at(endpoint, state, questions)
     }
     fn evaluate_at(self, endpoint: &str, state: Value, questions: Value) -> Result<Value> {
-        self.controller.revalidate(&self.settings)?;
-        let (model, state, questions) = compose_guide_request(self.settings, state, questions)?;
-        self.controller
-            .evaluate_at(endpoint, model, state, questions)
+        use gennie_employees::traces::Status;
+        let trace = self
+            .controller
+            .inner
+            .traces
+            .start(gennie_employees::Role::Guide.id(), "Valoración");
+        trace.event("Guía", "Preparando la consulta autorizada");
+        let result = (|| {
+            self.controller.revalidate(&self.settings)?;
+            let (model, state, questions) = compose_guide_request(self.settings, state, questions)?;
+            let count = questions.as_object().map_or(0, serde_json::Map::len);
+            trace.event(
+                "Modelo",
+                &format!(
+                    "{} · {} · {count} preguntas",
+                    model.provider().label(),
+                    model.id()
+                ),
+            );
+            self.controller
+                .evaluate_at(endpoint, model, state, questions)
+        })();
+        match &result {
+            Ok(reply) => {
+                let count = reply["answers"].as_object().map_or(0, serde_json::Map::len);
+                trace.event("Guía", &format!("{count} respuestas recibidas"));
+                trace.finish(Status::Completed, "Valoración recibida");
+            }
+            Err(_) => trace.finish(Status::Failed, "La valoración falló"),
+        }
+        result
     }
 }
 
@@ -82,6 +109,7 @@ pub struct Controller {
     inner: Arc<Inner>,
 }
 struct Inner {
+    traces: gennie_employees::traces::Traces,
     openrouter_key: Option<String>,
     openai_key: Option<String>,
     enabled: AtomicBool,
@@ -113,6 +141,14 @@ impl ProactivityModule {
         openai_key: Option<String>,
         guide: GuideProvider,
     ) -> Self {
+        Self::with_traces(openrouter_key, openai_key, guide, Default::default())
+    }
+    pub fn with_traces(
+        openrouter_key: Option<String>,
+        openai_key: Option<String>,
+        guide: GuideProvider,
+        traces: gennie_employees::traces::Traces,
+    ) -> Self {
         Self {
             controller: Controller {
                 inner: Arc::new(Inner {
@@ -120,6 +156,7 @@ impl ProactivityModule {
                     openai_key,
                     enabled: AtomicBool::new(false),
                     guide,
+                    traces,
                 }),
             },
         }
@@ -145,10 +182,21 @@ impl AppModule for ProactivityModule {
     }
 }
 impl Controller {
+    fn trace_blocked(&self, operation: &'static str, message: &str) {
+        self.inner
+            .traces
+            .start(gennie_employees::Role::Guide.id(), operation)
+            .finish(gennie_employees::traces::Status::Blocked, message);
+    }
+
     /// Sin red: permite confirmar modelo/revisión antes de iniciar una única llamada.
     pub fn prepare(&self) -> Result<PreparedEvaluation> {
-        let settings = self.guide_settings()?;
-        settings.model.provider().key(self)?;
+        let settings = self.guide_settings().inspect_err(|_| {
+            self.trace_blocked("Valoración", "La guía remota no está disponible");
+        })?;
+        settings.model.provider().key(self).inspect_err(|error| {
+            self.trace_blocked("Valoración", &error.to_string());
+        })?;
         Ok(PreparedEvaluation {
             controller: self.clone(),
             settings,

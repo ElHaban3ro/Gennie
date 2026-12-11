@@ -4,12 +4,38 @@ use std::{
     io::{self, BufReader, Read},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const TIME_LIMIT: Duration = Duration::from_secs(300);
+const TIMEOUT_MESSAGE: &str = "Codex superó el límite de 5 minutos";
+const BOSS_PLAN_SCHEMA: &str = r#"{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["status", "summary", "observation_id", "functions"],
+  "properties": {
+    "status": {"type": "string", "enum": ["ready", "blocked"]},
+    "summary": {"type": "string"},
+    "observation_id": {"type": ["integer", "null"]},
+    "functions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "objective"],
+        "properties": {
+          "name": {"type": "string"},
+          "objective": {"type": "string"}
+        }
+      }
+    }
+  }
+}"#;
 pub const WEB_ACCESS_MARKER: &str = "MCP del navegador: lab_browser";
 pub const CA2WEB_DOM_ACCESS: &str = "Inspección puntual del DOM: browser_find y browser_read";
 pub const TOOL_ACCESS: &[(&str, &str)] = &[
@@ -74,12 +100,15 @@ pub(crate) fn ca2web_prompt(common: &str, request: &str) -> String {
 #[derive(Clone)]
 pub struct Codex {
     model: String,
+    effort: Option<String>,
     browser: Browser,
+    delegation: Option<(String, String)>,
 }
 
-pub(crate) enum BrowserMode {
+pub(crate) enum BrowserMode<'a> {
     Exploration,
     Analysis(crate::browser::WebSession),
+    Planner(&'a crate::browser::WebSession),
     Disabled,
 }
 
@@ -91,6 +120,99 @@ pub(crate) struct CodexOutput {
 impl Codex {
     pub const DEFAULT_MODEL: &str = "gpt-6.2-sol";
 
+    pub fn plan_script(
+        browser: gennie_browser::Controller,
+        settings: &gennie_llm::Settings,
+        objective: &str,
+        origin: Option<&str>,
+        cancelled: &AtomicBool,
+        activity: &ActivityLog,
+    ) -> crate::Result<gennie_ca2web::BossPlan> {
+        let mut codex = Self::new(settings.model.clone(), Browser::from_controller(browser))?;
+        codex.effort = Some(settings.effort.clone());
+        codex.browser.check_runtime()?;
+        let (web, evidence) = codex.browser.serve_planner(activity, origin, |evidence| {
+            let activity = activity.clone();
+            Ok(gennie_mcp::ContextTool {
+                definition: serde_json::json!({
+                    "name":"ca2web_check_plan",
+                    "description":"Comprueba el plan antes de terminar. Si es rechazado, revisa la aplicación y vuelve a comprobarlo en esta sesión.",
+                    "inputSchema":serde_json::from_str::<serde_json::Value>(BOSS_PLAN_SCHEMA)?
+                }),
+                call: Box::new(move |payload, context| {
+                    context.check()?;
+                    let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
+                    let candidate = validate_boss_plan(&serde_json::to_vec(&payload)?, &evidence);
+                    match candidate {
+                        Ok(_) => Ok(serde_json::json!({"accepted":true})),
+                        Err(error) => {
+                            activity.operational("Ca2Web Boss", format!("Corrigiendo el plan · {error}"));
+                            Ok(serde_json::json!({
+                                "accepted":false,"reason":error.to_string(),
+                                "observations":evidence.observation_ids().collect::<Vec<_>>()
+                            }))
+                        }
+                    }
+                }),
+            })
+        })?;
+        let prompt = format!(
+            "{}\n\n{}\n\nOrigen indicado: {}\n\nSolicitud:\n{}",
+            settings.agent_instructions(),
+            gennie_ca2web::BOSS_INSTRUCTIONS,
+            origin.unwrap_or("Identifica la interfaz oficial de la solicitud"),
+            objective
+        );
+        let start = Instant::now();
+        let mut correction = String::new();
+        loop {
+            let output = codex
+                .invoke(
+                    BrowserMode::Planner(&web),
+                    &format!("{prompt}{correction}"),
+                    cancelled,
+                    start,
+                    activity,
+                )
+                .inspect_err(|_| {
+                    activity.operational(
+                        "Ca2Web Boss",
+                        "Falló la ejecución de Codex durante la planificación",
+                    )
+                })?;
+            activity.operational("Ca2Web Boss", "Validando el plan antes de delegar");
+            let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
+            match validate_boss_plan(&output.data, &evidence) {
+                Ok(plan) => {
+                    if plan.status == gennie_ca2web::Status::Blocked {
+                        activity.operational(
+                            "Ca2Web Boss",
+                            "El plan informó un impedimento antes de delegar",
+                        );
+                    }
+                    return Ok(plan);
+                }
+                Err(error) => {
+                    activity.operational("Ca2Web Boss", error.to_string());
+                    if !correction.is_empty()
+                        || cancelled.load(Ordering::Relaxed)
+                        || start.elapsed() >= TIME_LIMIT
+                    {
+                        return Err(error);
+                    }
+                    correction = format!(
+                        "\n\nCorrige el plan anterior. Motivo: {error}\nObservaciones disponibles (identificador y origen): {}\nLas pestañas de exploración siguen disponibles. Comprueba la pestaña que contiene la aplicación y valida el plan con ca2web_check_plan antes de cerrar.",
+                        serde_json::to_string(&evidence.observation_ids().collect::<Vec<_>>())?,
+                    );
+                    activity.operational(
+                        "Ca2Web Boss",
+                        "Reintentando la planificación con las mismas pestañas",
+                    );
+                }
+            }
+        }
+    }
+
     pub fn new(model: String, browser: Browser) -> crate::Result<Self> {
         if model.is_empty()
             || model.len() > 80
@@ -101,7 +223,90 @@ impl Codex {
         {
             return Err("Identificador de modelo Codex inválido".into());
         }
-        Ok(Self { model, browser })
+        Ok(Self {
+            model,
+            browser,
+            effort: None,
+            delegation: None,
+        })
+    }
+
+    pub fn generate_script(
+        browser: gennie_browser::Controller,
+        settings: &gennie_llm::Settings,
+        objective: &str,
+        cancelled: Arc<AtomicBool>,
+        activity: &ActivityLog,
+    ) -> crate::Result<(Option<gennie_browser::routines::Bundle>, serde_json::Value)> {
+        let mut codex = Self::new(settings.model.clone(), Browser::from_controller(browser))?;
+        codex.generate_with_settings(settings, objective, cancelled, activity)
+    }
+
+    pub fn generate_delegated_script(
+        browser: gennie_browser::Controller,
+        settings: &gennie_llm::Settings,
+        (origin, name, objective): (&str, &str, &str),
+        cancelled: Arc<AtomicBool>,
+        activity: &ActivityLog,
+    ) -> crate::Result<(Option<gennie_browser::routines::Bundle>, serde_json::Value)> {
+        let mut codex = Self::new(settings.model.clone(), Browser::from_controller(browser))?;
+        codex.delegation = Some((origin.to_owned(), name.to_owned()));
+        codex.generate_with_settings(settings, objective, cancelled, activity)
+    }
+
+    pub(crate) fn delegation(&self) -> Option<(&str, &str)> {
+        self.delegation
+            .as_ref()
+            .map(|(origin, name)| (origin.as_str(), name.as_str()))
+    }
+
+    fn generate_with_settings(
+        &mut self,
+        settings: &gennie_llm::Settings,
+        objective: &str,
+        cancelled: Arc<AtomicBool>,
+        activity: &ActivityLog,
+    ) -> crate::Result<(Option<gennie_browser::routines::Bundle>, serde_json::Value)> {
+        self.effort = Some(settings.effort.clone());
+        let common = format!(
+            "{}\n\n{}\n\n{}",
+            bundle::INSTRUCTIONS.trim_end(),
+            crate::runner::BROWSER_API.trim_end(),
+            settings.agent_instructions()
+        );
+        let generation = crate::ca2web::generate(self, &common, objective, cancelled, activity);
+        let analysis = gennie_ca2web::decode(&generation.outcome.map_err(|message| {
+            let kind = if message == TIMEOUT_MESSAGE {
+                io::ErrorKind::TimedOut
+            } else {
+                io::ErrorKind::Other
+            };
+            io::Error::new(kind, message)
+        })?)?;
+        let review = generation.ca2web.ok_or("Ca2Web no devolvió un resultado")?;
+        activity.detail("Codex", "Resumen de la construcción", &analysis.analysis);
+        let bundle = review
+            .artifact
+            .map(|artifact| artifact.script_bundle())
+            .transpose()?;
+        if let Some(bundle) = &bundle {
+            activity.observe(
+                "Ca2Web",
+                &format!("Título del plugin propuesto · {}", bundle.name),
+            );
+        }
+        activity.detail(
+            "Ca2Web",
+            "Resultado de la comprobación",
+            &review.check.detail,
+        );
+        Ok((
+            bundle,
+            serde_json::json!({
+                "analysis": analysis, "check": review.check, "trials":review.trials,
+                "duration_ms": generation.duration_ms, "model":generation.model,
+            }),
+        ))
     }
 
     pub fn model(&self) -> &str {
@@ -119,7 +324,7 @@ impl Codex {
         activity: &ActivityLog,
     ) -> Generation {
         let start = Instant::now();
-        activity.record("Banco", "Preparando Codex independiente y el navegador");
+        activity.operational("Banco", "Preparando Codex independiente y el navegador");
         let outcome = self
             .invoke(
                 BrowserMode::Exploration,
@@ -142,7 +347,7 @@ impl Codex {
 
     pub(crate) fn invoke(
         &self,
-        mode: BrowserMode,
+        mode: BrowserMode<'_>,
         prompt: &str,
         cancelled: &AtomicBool,
         start: Instant,
@@ -158,23 +363,30 @@ impl Codex {
             return Err(io::Error::other("Cancelado"));
         }
         if start.elapsed() >= TIME_LIMIT {
-            return Err(io::Error::other("Codex superó el límite de 5 minutos"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT_MESSAGE));
         }
         let exploration = matches!(&mode, BrowserMode::Exploration);
+        let planner = matches!(&mode, BrowserMode::Planner(_));
+        let owned_web;
         let web = match mode {
             BrowserMode::Disabled => None,
-            BrowserMode::Analysis(web) => Some(web),
+            BrowserMode::Planner(web) => Some(web),
+            BrowserMode::Analysis(web) => {
+                owned_web = web;
+                Some(&owned_web)
+            }
             BrowserMode::Exploration => {
                 self.browser
                     .check_runtime()
                     .map_err(|error| io::Error::other(error.to_string()))?;
-                Some(self.browser.serve(activity).map_err(|_| {
+                owned_web = self.browser.serve(activity).map_err(|_| {
                     io::Error::other("No se pudo iniciar el MCP de navegador del banco")
-                })?)
+                })?;
+                Some(&owned_web)
             }
         };
         if web.is_some() {
-            activity.record("Banco", "Preparó el MCP lab_browser");
+            activity.operational("Banco", "Preparó el MCP lab_browser");
         }
         let mut child = Command::new("codex");
         child
@@ -207,6 +419,21 @@ impl Codex {
                 io::Error::other("No se pudo configurar el MCP de navegador del banco")
             })?;
             child.args(["-c", &config]);
+        }
+        if let Some(effort) = &self.effort {
+            child.args([
+                "-c",
+                &format!(
+                    "model_reasoning_effort={}",
+                    serde_json::to_string(effort).map_err(io::Error::other)?
+                ),
+            ]);
+        }
+        if planner {
+            let schema = scratch.0.join("plan-schema.json");
+            fs::write(&schema, BOSS_PLAN_SCHEMA)
+                .map_err(|_| io::Error::other("No se pudo preparar el formato del plan"))?;
+            child.arg("--output-schema").arg(schema);
         }
         child
             .arg("--output-last-message")
@@ -241,11 +468,9 @@ impl Codex {
             .join()
             .map_err(|_| io::Error::other("Falló el lector de actividad de Codex"))?;
         result?;
-        let capture = web
-            .as_ref()
-            .and_then(crate::browser::WebSession::captured_analysis);
+        let capture = web.and_then(crate::browser::WebSession::captured_analysis);
         if exploration {
-            activity.record("Banco", "Recibiendo el manifiesto del candidato");
+            activity.operational("Banco", "Recibiendo el manifiesto del candidato");
         }
         let mut data = Vec::new();
         if let Ok(file) = File::open(output) {
@@ -254,6 +479,35 @@ impl Codex {
         }
         Ok(CodexOutput { data, capture })
     }
+}
+
+pub(crate) fn validate_boss_plan(
+    bytes: &[u8],
+    evidence: &crate::browser::PlanningEvidence,
+) -> crate::Result<gennie_ca2web::BossPlan> {
+    let mut draft: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(bytes).map_err(|_| "Ca2Web Boss no devolvió un plan válido")?;
+    let id = draft
+        .remove("observation_id")
+        .ok_or("Falta la observación de la página en el plan")?;
+    if draft.contains_key("origin") {
+        return Err("Indica la observación del navegador en vez de escribir la dirección".into());
+    }
+    let origin = if id.is_null() {
+        if draft.get("status").and_then(serde_json::Value::as_str) == Some("ready") {
+            return Err("Elige una observación de la pestaña que muestra la aplicación".into());
+        }
+        None
+    } else {
+        let origin = id
+            .as_u64()
+            .and_then(|id| usize::try_from(id).ok())
+            .and_then(|id| evidence.observed_origin(id))
+            .ok_or("La observación indicada no pertenece a este intento del navegador")?;
+        Some(origin)
+    };
+    draft.insert("origin".into(), serde_json::json!(origin));
+    gennie_ca2web::BossPlan::decode(&serde_json::to_vec(&draft)?)
 }
 
 fn wait_for_exit(child: &mut OwnedChild, cancelled: &AtomicBool, start: Instant) -> io::Result<()> {
@@ -275,7 +529,7 @@ fn wait_for_exit(child: &mut OwnedChild, cancelled: &AtomicBool, start: Instant)
             return Err(io::Error::other("Cancelado"));
         }
         if start.elapsed() >= TIME_LIMIT {
-            return Err(io::Error::other("Codex superó el límite de 5 minutos"));
+            return Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT_MESSAGE));
         }
         thread::sleep(Duration::from_millis(75));
     }

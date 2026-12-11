@@ -1,4 +1,6 @@
 //! Contrato de la primera fase de Ca2Web. La orquestación vive en el banco.
+mod boss;
+pub use boss::{BOSS_INSTRUCTIONS, BossPlan, DelegatedFunction};
 use gennie_core::Result;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
@@ -90,6 +92,8 @@ fn read_suggestions<'de, D: Deserializer<'de>>(
 pub struct ListCheck {
     pub result_pointer: String,
     pub rows: Vec<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_selector: Option<String>,
     #[serde(default)]
     pub continuation_pointer: Option<String>,
 }
@@ -142,7 +146,13 @@ pub fn decode(data: &[u8]) -> Result<Analysis> {
             || check.continuation_pointer.as_ref().is_some_and(|pointer| {
                 pointer.is_empty() || !valid_pointer(pointer) || *pointer == check.result_pointer
             })
-            || !(1..=5).contains(&check.rows.len())
+            || check.rows.len() > 5
+            || match &check.empty_selector {
+                Some(selector) => {
+                    !check.rows.is_empty() || selector.trim().is_empty() || selector.len() > 1000
+                }
+                None => check.rows.is_empty(),
+            }
             || check.rows.iter().any(|row| {
                 !(1..=3).contains(&row.len())
                     || !row.keys().eq(check.rows[0].keys())
@@ -173,6 +183,8 @@ pub enum CheckStatus {
     BuildFailed,
     NotRun,
     ExecutionFailed,
+    TimedOut,
+    Interrupted,
     Match,
     Mismatch,
     Inconclusive,
@@ -185,6 +197,8 @@ impl CheckStatus {
             Self::BuildFailed => "No se pudo generar la rutina",
             Self::NotRun => "Prueba no ejecutada",
             Self::ExecutionFailed => "La rutina falló",
+            Self::TimedOut => "Tiempo agotado",
+            Self::Interrupted => "Construcción interrumpida",
             Self::Match => "La prueba coincide con el análisis",
             Self::Mismatch => "La prueba difiere del análisis",
             Self::Inconclusive => "Comprobación no concluyente",

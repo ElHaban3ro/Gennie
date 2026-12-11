@@ -1,6 +1,7 @@
 //! Perfiles, configuración y permisos efectivos de los empleados.
 pub mod appearance;
 pub mod avatar;
+pub mod traces;
 use gennie_configs::conversation::validate_text;
 pub use gennie_configs::conversation::{Provider, Settings};
 use gennie_core::{AppModule, AppState, Migration};
@@ -19,10 +20,24 @@ impl AppModule for EmployeesModule {
         &["llm", "presence"]
     }
     fn migrations(&self) -> &'static [Migration] {
-        &[Migration {
-            version: 1,
-            sql: include_str!("../migrations/0001_import_appearance.sql"),
-        }]
+        &[
+            Migration {
+                version: 1,
+                sql: include_str!("../migrations/0001_import_appearance.sql"),
+            },
+            Migration {
+                version: 2,
+                sql: include_str!("../migrations/0002_ca2web.sql"),
+            },
+            Migration {
+                version: 3,
+                sql: include_str!("../migrations/0003_ca2web_boss.sql"),
+            },
+            Migration {
+                version: 4,
+                sql: include_str!("../migrations/0004_enable_builtin_profiles.sql"),
+            },
+        ]
     }
     fn start(&self, _: &AppState) -> Result<()> {
         Ok(())
@@ -197,6 +212,13 @@ pub fn list(db: &Database) -> Result<Vec<Profile>> {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         ids.iter().map(|id| read(c, id))
             .collect()
+    })
+}
+
+pub fn retire_legacy_builder(db: &Database) -> Result<()> {
+    db.with_connection(|c| {
+        c.execute("DELETE FROM employees WHERE id='plugin_builder'", [])?;
+        Ok(())
     })
 }
 /// Lee perfil y límite del bot bajo el mismo lock; no añade permisos a una delegación.

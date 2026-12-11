@@ -209,6 +209,8 @@ pub struct Snapshot {
     pub chat_available: bool,
     pub browser_available: bool,
     pub plugins_available: bool,
+    pub tool_plugins: Vec<gennie_tools::CatalogueEntry>,
+    pub running_employee_ids: Vec<String>,
     pub live_available: bool,
     pub live_local: bool,
     pub turn: Option<TurnProgress>,

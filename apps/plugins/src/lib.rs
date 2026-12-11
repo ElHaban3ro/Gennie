@@ -1,4 +1,5 @@
 //! Construcción de plugins bajo demanda, independiente del chat y sin scheduler.
+mod boss;
 mod external_mcp;
 mod feedback;
 mod mcp_activity;
@@ -6,10 +7,12 @@ mod mcp_attempts;
 mod mcp_source;
 mod mcp_store;
 mod presentation;
+mod scripts;
 mod store;
 mod strategy;
 mod tools;
 mod worker;
+pub use boss::{AssignmentCheck, BossAssignment};
 pub use external_mcp::McpPermissionRequired;
 use gennie_core::{AppModule, AppState, Migration, Result};
 use gennie_db::Database;
@@ -72,6 +75,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 12,
         sql: include_str!("../migrations/0012_build_checkpoint.sql"),
+    },
+    Migration {
+        version: 13,
+        sql: include_str!("../migrations/0013_script_plugins.sql"),
+    },
+    Migration {
+        version: 14,
+        sql: include_str!("../migrations/0014_ca2web_boss_jobs.sql"),
     },
 ];
 pub use store::{BuildEvent, Job};
@@ -164,6 +175,7 @@ fn default_build_seconds() -> u64 {
 #[derive(Clone)]
 pub struct Controller(Arc<Inner>);
 struct Inner {
+    traces: gennie_employees::traces::Traces,
     mcp: external_mcp::Service,
     store: store::Store,
     browser: gennie_browser::Controller,
@@ -173,7 +185,12 @@ struct Inner {
     helper: PathBuf,
     root: PathBuf,
     enabled: AtomicBool,
-    stopping: AtomicBool,
+    legacy_web: AtomicBool,
+    stopping: Arc<AtomicBool>,
+    script_execution: Mutex<()>,
+    boss_check: Mutex<Option<AssignmentCheck>>,
+    boss_wake: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    boss_worker: Mutex<Option<JoinHandle<()>>>,
     revision: AtomicU64,
     delivery_error: Mutex<Option<String>>,
     commit: Mutex<()>,
@@ -196,8 +213,29 @@ impl PluginsModule {
         helper: PathBuf,
         root: PathBuf,
     ) -> Self {
+        Self::with_traces(
+            db,
+            browser,
+            journal,
+            settings,
+            helper,
+            root,
+            Default::default(),
+        )
+    }
+
+    pub fn with_traces(
+        db: Database,
+        browser: gennie_browser::Controller,
+        journal: Arc<dyn BuildJournal>,
+        settings: AgentSettings,
+        helper: PathBuf,
+        root: PathBuf,
+        traces: gennie_employees::traces::Traces,
+    ) -> Self {
         Self {
             controller: Controller(Arc::new(Inner {
+                traces,
                 mcp: external_mcp::Service::new(
                     db.clone(),
                     root.parent().unwrap_or(&root).join("mcp"),
@@ -211,7 +249,12 @@ impl PluginsModule {
                 helper,
                 root,
                 enabled: AtomicBool::new(false),
-                stopping: AtomicBool::new(false),
+                legacy_web: AtomicBool::new(true),
+                stopping: Arc::new(AtomicBool::new(false)),
+                script_execution: Mutex::new(()),
+                boss_check: Mutex::new(None),
+                boss_wake: Mutex::new(None),
+                boss_worker: Mutex::new(None),
                 revision: AtomicU64::new(0),
                 delivery_error: Mutex::new(None),
                 commit: Mutex::new(()),
@@ -226,6 +269,10 @@ impl PluginsModule {
     }
     pub fn controller(&self) -> Controller {
         self.controller.clone()
+    }
+    pub fn without_legacy_web(self) -> Self {
+        self.controller.0.legacy_web.store(false, Ordering::Release);
+        self
     }
 }
 impl AppModule for PluginsModule {
@@ -245,19 +292,34 @@ impl AppModule for PluginsModule {
             .worker
             .lock()
             .map_err(|_| "Worker de plugins inválido")?;
-        if worker.is_some() {
+        if self.controller.0.enabled.load(Ordering::Acquire) {
             return Ok(());
         }
-        self.controller.0.store.recover()?;
+        let legacy_web = self.controller.0.legacy_web.load(Ordering::Acquire);
+        if legacy_web {
+            self.controller.0.store.recover()?;
+        }
+        self.controller.0.store.0.with_connection(|c| {
+            c.execute(
+                "UPDATE plugin_script_runs SET status='interrupted' WHERE status='running'",
+                [],
+            )?;
+            Ok(())
+        })?;
         self.controller.0.mcp.start()?;
         self.controller.0.enabled.store(true, Ordering::Release);
         self.controller.0.stopping.store(false, Ordering::Release);
-        let controller = self.controller.clone();
-        *worker = Some(
-            std::thread::Builder::new()
-                .name("plugin-builder".into())
-                .spawn(move || worker::run(controller))?,
-        );
+        if !legacy_web {
+            self.controller.start_boss()?;
+        }
+        if legacy_web {
+            let controller = self.controller.clone();
+            *worker = Some(
+                std::thread::Builder::new()
+                    .name("plugin-builder".into())
+                    .spawn(move || worker::run(controller))?,
+            );
+        }
         Ok(())
     }
     fn stop(&self, _: &AppState) -> Result<()> {
@@ -270,6 +332,35 @@ impl Drop for PluginsModule {
     }
 }
 impl Controller {
+    pub fn retire_legacy_history(&self) -> Result<()> {
+        self.0.store.0.with_connection(|c| {
+            let tx = c.transaction()?;
+            tx.execute_batch(
+                "DELETE FROM plugin_hidden_jobs;
+                 DELETE FROM plugin_builder_messages;
+                 DELETE FROM plugin_build_events;
+                 DELETE FROM plugin_build_jobs;",
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    fn require_legacy_web(&self) -> Result<()> {
+        if !self.0.legacy_web.load(Ordering::Acquire) {
+            return Err("El catálogo web antiguo fue retirado. Usa Plugins → JavaScript.".into());
+        }
+        Ok(())
+    }
+
+    fn check_request(&self, request: &Value) -> Result<()> {
+        if request["action"].as_str().is_some_and(|action| {
+            action == "list" || action.starts_with("script_") || action.starts_with("mcp_")
+        }) {
+            return Ok(());
+        }
+        self.require_legacy_web()
+    }
     /// La fuente es inyectada por bootstrap y se consulta en el worker propio.
     pub fn reconcile_assignments(&self, source: AssignmentSource) -> Result<()> {
         self.check()?;
@@ -376,6 +467,7 @@ impl Controller {
     }
     fn permitted(&self) -> Result<Settings> {
         self.check()?;
+        self.require_legacy_web()?;
         let settings = (self.0.settings)()?;
         if !settings.run_commands || !settings.local_actions {
             return Err("El constructor necesita el control de aplicaciones activado".into());
@@ -399,6 +491,10 @@ impl Controller {
         Ok(())
     }
     pub fn catalogue(&self) -> Result<Value> {
+        if !self.0.legacy_web.load(Ordering::Acquire) {
+            self.check()?;
+            return Ok(json!({"mcp_sources":self.0.mcp.list()?}));
+        }
         self.catalogue_with(|| {
             self.0
                 .browser
@@ -414,6 +510,7 @@ impl Controller {
         attempt: Option<i64>,
     ) -> Result<bool> {
         self.check()?;
+        self.require_legacy_web()?;
         self.0
             .browser
             .recover_web_observation(plugin, function, revision, arguments, attempt)
@@ -811,6 +908,9 @@ impl Controller {
     }
     /// Serializa el cambio de perfiles con la toma de un trabajo; no espera IO de red.
     pub fn while_builder_idle<T>(&self, save: impl FnOnce() -> Result<T>) -> Result<T> {
+        if !self.0.legacy_web.load(Ordering::Acquire) {
+            return save();
+        }
         let _configuration = self
             .0
             .agent_configuration
@@ -847,6 +947,7 @@ impl Controller {
         prior: Option<(&str, u64)>,
     ) -> Result<Value> {
         self.check()?;
+        self.require_legacy_web()?;
         let mut request = json!({
             "method": "plugin_run", "action": "run", "plugin_id": plugin,
             "function_name": function, "expected_revision": revision, "arguments": arguments,
@@ -867,6 +968,7 @@ impl Controller {
         body_hash: &str,
     ) -> Result<Value> {
         self.check()?;
+        self.require_legacy_web()?;
         self.0.browser.automate(json!({
             "method":"plugin_run","action":"run","plugin_id":plugin,
             "function_name":function,"expected_revision":revision,"arguments":arguments,
@@ -880,6 +982,7 @@ impl Controller {
     ) -> Result<Value> {
         self.check()?;
         context.check()?;
+        self.check_request(&request)?;
         match request["action"].as_str(){
             Some("mcp_run")=>self.0.mcp.execute_with_context(request["server_id"].as_str().ok_or("Falta servidor MCP")?,request["tool"].as_str().ok_or("Falta herramienta MCP")?,request["expected_revision"].as_i64().ok_or("Falta revisión MCP")?,request["arguments"].clone(),context),
             Some("run"|"verify"|"prepare")=>self.0.browser.automate_with_context(json!({"method":"plugin_run","action":request["action"],"plugin_id":request["plugin_id"],"function_name":request["function_name"],"expected_revision":request["expected_revision"],"arguments":request["arguments"]}),context),
@@ -900,7 +1003,9 @@ impl Controller {
 
     pub fn request(&self, request: Value) -> Result<Value> {
         self.check()?;
+        self.check_request(&request)?;
         match request["action"].as_str() {
+            Some(action @ ("script_list" | "script_get" | "script_save" | "script_delete" | "script_run" | "script_generate" | "script_generate_boss" | "script_boss_job")) => self.script_request(action, &request),
             Some("web_attempts")=>self.0.browser.web_attempts(request["plugin_id"].as_str().ok_or("Falta plugin web")?,request["after"].as_i64()),
             Some("web_reconcile")=>self.0.browser.reconcile_web(request["plugin_id"].as_str().ok_or("Falta plugin web")?,request["attempt_id"].as_i64().ok_or("Falta intento web")?,request["expected_revision"].as_i64().ok_or("Falta revisión web")?,request["resolution"].as_str().ok_or("Falta comprobación web")?),
             Some("web_close_unconfirmed")=>self.0.browser.close_unconfirmed_web(request["plugin_id"].as_str().ok_or("Falta plugin web")?,request["attempt_id"].as_i64().ok_or("Falta intento web")?,request["expected_revision"].as_i64().ok_or("Falta revisión web")?),
@@ -1015,6 +1120,7 @@ impl Controller {
     fn stop(&self) -> Result<()> {
         self.0.enabled.store(false, Ordering::Release);
         self.0.stopping.store(true, Ordering::Release);
+        self.stop_boss()?;
         let mcp_result = self.0.mcp.stop();
         if let Some((_, control)) = self
             .0
@@ -1030,6 +1136,11 @@ impl Controller {
                 .join()
                 .map_err(|_| "El constructor terminó inesperadamente")?;
         }
+        let _script = self
+            .0
+            .script_execution
+            .lock()
+            .map_err(|_| "Ejecución de scripts inválida")?;
         mcp_result
     }
 }

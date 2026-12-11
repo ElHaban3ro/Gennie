@@ -201,6 +201,14 @@ La migración 0010 de plugins guarda las fichas de trabajos cancelados retiradas
 
 La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisión de cada empleado. El formulario del asistente principal confirma el modelo, el esfuerzo y cualquier cambio de imagen en una sola revisión. La migración del catálogo mantiene el espacio histórico `llm/0017` para leer perfiles y conservar las FK de recibos previos. `employees/0001` importa la apariencia de Presence tras completar sus migraciones, conserva la personalización del nombre del chat y retira los campos de perfil de Presence. El historial solo conserva el ID del ámbito y la relación con la conversación. `presence_tool_uses` sigue asociando llamadas por turno y mensaje.
 
+`employees/0002` registra **Ca2Web** desactivado y sin permisos de herramientas. Al arrancar, Gennie retira el perfil `plugin_builder` y sus trabajos y delegaciones antiguas. Las migraciones históricas permanecen intactas.
+
+`plugins/0013` añade `plugin_scripts` para los paquetes JavaScript y `plugin_script_runs` para las pruebas explícitas. Editar requiere la revisión esperada. Cada prueba reserva su revisión antes de ejecutar y registra el estado y la duración después. Al reiniciar, una reserva sin resultado queda interrumpida. Los resultados de pruebas manuales y sus argumentos quedan fuera del diario.
+
+`employees/0003` registra Ca2Web Boss como constructor desactivado. `plugins/0014` registra construcciones delegadas desde Encargos con identidad de instancia, revisión y fuente. El registro de cierre y el paquete JavaScript se guardan en una misma transacción. Una construcción que estaba en curso al cerrar queda interrumpida al reabrir.
+
+`employees/0004` activa Ca2Web y Ca2Web Boss con todos sus permisos y activa el perfil de la Guía de proactividad para clasificación remota. La actualización se aplica a los perfiles con la revisión y el estado iniciales. Gennie ya nace con sus permisos habilitados. Los perfiles personalizados conservan sus valores.
+
 `configs` conserva el espacio de migraciones `bootstrap` para `modules` y `system_modes`. La nueva migración retira las entradas de Decisions y Recordatorios del registro. Las tablas de datos de instalaciones anteriores se preservan.
 
 ## Mensajes conversacionales de canal

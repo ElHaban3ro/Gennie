@@ -704,7 +704,7 @@ fn execute_function<'a>(
         implementation,
         arguments,
         context,
-        false,
+        crate::runner::ExecutionOptions::default(),
         activity,
     )?
     .result;
@@ -952,6 +952,7 @@ mod tests {
                 outcome: Ok(serde_json::to_vec(&with_suggestions)?),
                 ca2web: Some(ca2web::Review {
                     artifact: Some(artifact),
+                    trials: Vec::new(),
                     check: gennie_ca2web::Check {
                         status: gennie_ca2web::CheckStatus::Match,
                         detail: "Coincide con la prueba".into(),

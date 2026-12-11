@@ -98,6 +98,9 @@ pub(super) enum Command {
     Connect,
     Plugins,
     Employees,
+    EmployeeTraces {
+        id: String,
+    },
     OpenBrowser,
     BrowserDebug {
         request: api::BrowserDebugRequest,
@@ -138,21 +141,35 @@ pub(super) enum EmployeeChange {
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(super) enum PluginChange {
-    Delete {
-        plugin_id: String,
+    ScriptList,
+    ScriptGet {
+        id: String,
+    },
+    ScriptSave {
+        id: Option<String>,
+        key: Option<i64>,
+        expected_revision: i64,
+        bundle: Value,
+    },
+    ScriptDelete {
+        id: String,
+        key: i64,
         expected_revision: i64,
     },
-    Save {
-        manifest: Value,
+    ScriptRun {
+        id: String,
+        key: i64,
         expected_revision: i64,
+        function: String,
+        arguments: Value,
     },
-    Export {
-        plugin_id: String,
-        expected_revision: i64,
+    ScriptGenerate {
+        id: String,
+        objective: String,
     },
-    Import {
-        package: Value,
-        new_id: String,
+    ScriptGenerateBoss {
+        id: String,
+        objective: String,
     },
     McpGet {
         server_id: String,
@@ -178,35 +195,6 @@ pub(super) enum PluginChange {
     McpDisconnect {
         server_id: String,
     },
-    Prepare {
-        plugin_id: String,
-        expected_revision: i64,
-        function_name: String,
-        arguments: Value,
-    },
-    Verify {
-        plugin_id: String,
-        expected_revision: i64,
-        function_name: String,
-        arguments: Value,
-    },
-    Run {
-        plugin_id: String,
-        expected_revision: i64,
-        function_name: String,
-        arguments: Value,
-    },
-    WebReconcile {
-        plugin_id: String,
-        attempt_id: i64,
-        expected_revision: i64,
-        resolution: String,
-    },
-    WebCloseUnconfirmed {
-        plugin_id: String,
-        attempt_id: i64,
-        expected_revision: i64,
-    },
     McpPrepare {
         server_id: String,
         expected_revision: i64,
@@ -225,38 +213,9 @@ pub(super) enum PluginChange {
         expected_revision: i64,
         resolution: String,
     },
-    ReviewBuilderMessage {
-        job_id: i64,
-        message_id: i64,
-        resolution: String,
-    },
-    Build {
-        request: Value,
-        trigger_conversation_id: Option<i64>,
-    },
-    Connect {
-        plugin_id: Option<String>,
-        job_id: Option<i64>,
-    },
-    WebAttempts {
-        plugin_id: String,
-        after: Option<i64>,
-    },
     McpAttempts {
         server_id: String,
         after: Option<i64>,
-    },
-    GetJob {
-        job_id: i64,
-    },
-    Resume {
-        job_id: i64,
-    },
-    Cancel {
-        job_id: i64,
-    },
-    HideCancelledJob {
-        job_id: i64,
     },
 }
 
@@ -402,13 +361,6 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
             catalogue_result(api::employee_request, json!(change))
         }
         Command::PluginChange { change } => {
-            let expected = match change {
-                PluginChange::Save { .. } | PluginChange::Import { .. } => Some("saved"),
-                PluginChange::Delete { .. } => Some("deleted"),
-                PluginChange::Export { .. } => Some("exported"),
-                _ => None,
-            };
-            let importing = matches!(change, PluginChange::Import { .. });
             let source_details = matches!(change, PluginChange::McpGet { .. });
             let mut result = catalogue_result(api::plugin_request, json!(change))?;
             if source_details {
@@ -417,24 +369,6 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
                 let name = spec["name"].clone();
                 result["server"]["id"] = id;
                 result["server"]["name"] = name;
-            }
-            if let Some(expected) = expected
-                && result["status"] != expected
-            {
-                return Err(match result["status"].as_str() {
-                    Some("revision_conflict") if importing => {
-                        "Ya existe un plugin con ese identificador. Elige otro para importar una copia."
-                    }
-                    Some("review_required") if importing => {
-                        "Ese identificador tiene un intento pendiente. Revísalo en Plugins o elige otro identificador."
-                    }
-                    Some("revision_conflict") => {
-                        "El plugin cambió. Actualiza el catálogo antes de continuar."
-                    }
-                    Some("plugin_not_found") => "El plugin ya no está disponible.",
-                    _ => "Gennie no pudo completar la operación del plugin.",
-                }
-                .into());
             }
             Ok(result)
         }
@@ -530,6 +464,9 @@ pub(super) fn dispatch(command: Command) -> Result<Value, String> {
             serde_json::from_str(&catalogue)
                 .map_err(|_| "El catálogo de Empleados no se pudo leer".into())
         }
+        Command::EmployeeTraces { id } => {
+            catalogue_result(api::employee_request, json!({"action":"traces","id":id}))
+        }
     }
 }
 
@@ -616,6 +553,8 @@ fn dashboard_state(snapshot: &Snapshot) -> Value {
         "assignment_plugin_available": snapshot.assignment_plugin_available,
         "chat_available": snapshot.chat_available, "browser_available": snapshot.browser_available,
         "plugins_available": snapshot.plugins_available,
+        "tool_plugins": snapshot.tool_plugins,
+        "running_employee_ids": snapshot.running_employee_ids,
         "voice_settings": snapshot.voice,
         "voice_save": snapshot.voice_save,
         "assignments": assignments, "conversations": conversations,

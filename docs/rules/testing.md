@@ -6,16 +6,16 @@ La sonda web arranca con Transcripción y Live activos y un micrófono ficticio 
 
 - Formato: `cargo fmt --all -- --check`. Pruebas: `cargo test --workspace --locked`. Lint: `cargo clippy --workspace --all-targets --locked -- -D warnings`.
 - Arrancar con base y puerto temporales. Comprobar recursos públicos, rechazo de Host y origen ajenos, bloqueo sin sesión y antes del cambio obligatorio, revocación, edición de perfil, alta de usuarios, restricciones por cuenta, reapertura y credencial temporal adicional. `node scripts/probes/dashboard_web.mjs --auth-only` limita la sonda a ese recorrido.
-- En navegador, verificar navegación, edición de empleados, creación, edición y eliminación de encargos, eliminación de plugins y confirmación del borrado de conversaciones.
+- En navegador, verificar navegación, edición de empleados, creación, edición y eliminación de encargos, el catálogo de Plugins, fuentes MCP y confirmación del borrado de conversaciones.
 - Confirmar que los fallos conservan formularios y que los cambios de narración muestran recibo del backend. Separar la inspección de controles de las sondas reales de micrófono, modelos y proveedor.
 
-La sonda `node scripts/probes/dashboard_web.mjs` usa el binario de desarrollo compilado, Chromium de prueba, SQLite temporal y un puerto efímero. Verifica formularios y persistencia de empleados, encargos, fuentes MCP, configuración general y borrado de chats. La eliminación de plugins web y el control Live se comprueban en el navegador con respuestas controladas. Las pruebas Rust de Browser y Live cubren sus contratos por separado. Para elegir el Chromium de prueba usa `GENNIE_DASHBOARD_TEST_CHROMIUM` y para elegir su instalación de Patchright usa `GENNIE_DASHBOARD_TEST_BROWSER`.
+La sonda `node scripts/probes/dashboard_web.mjs` usa el binario de desarrollo compilado, Chromium de prueba, SQLite temporal y un puerto efímero. Verifica formularios y persistencia de empleados, encargos, fuentes MCP, configuración general y borrado de chats. La sonda comprueba la navegación del catálogo de Plugins, la ausencia de las pestañas retiradas y el control Live con respuestas controladas donde corresponde. Las pruebas Rust de Browser y Live cubren sus contratos por separado. Para elegir el Chromium de prueba usa `GENNIE_DASHBOARD_TEST_CHROMIUM` y para elegir su instalación de Patchright usa `GENNIE_DASHBOARD_TEST_BROWSER`.
 
 El recorrido del historial usa SQLite temporal con dos asistentes, cuatro sesiones del asistente principal y una de Telegram. Comprueba la lectura aislada por empleado, la carga anterior al subir, el punto de lectura, el separador de sesión vacía y el destino del envío. La creación de sesión y el acuse de envío del compositor se simulan en el navegador. La prueba Rust del coordinador comprueba propiedad, cursores, cita, destino obsoleto y reapertura con el diario real.
 
 La sonda deja en espera la conexión de una fuente MCP ficticia y exige que Chromium muestre el historial reciente antes de liberar esa operación. Usa una base propia y un proceso stdio local.
 
-La sonda web también verifica la miniatura y el logo grande de un plugin con una imagen controlada. En macOS comprueba el icono real de Notas con datos temporales y sin abrir la app. Las pruebas del resolver cubren la normalización del origen y la selección del icono anunciado.
+En macOS, la sonda web comprueba el icono real de Notas con datos temporales. Las pruebas del resolver cubren la normalización del origen y la selección del icono anunciado.
 
 Para Gennie Web, la sonda comprueba la visibilidad según la disponibilidad del navegador, el tooltip del equipo de apertura, la altura del botón en varios anchos y las respuestas de error y éxito mediante el comando simulado. Comprueba cierre manual y automático del aviso, que el sondeo no vuelva a mostrar el mensaje persistido y que otro intento fallido sí lo muestre.
 

@@ -216,45 +216,61 @@ impl LlmModule {
             .with_shutdown(stopping)
             .with_shutdown(llm_stopping);
         let _guard = enter(&self.invocation_gate, &context)?;
-        let journal = self
-            .journal
-            .clone()
-            .ok_or("El diario conversacional no está disponible")?;
-        let tools = self
-            .tools
-            .lock()
-            .map_err(|_| "Configuración MCP inválida")?
-            .clone();
-        let mut session = codex::Session::connect_channel(
-            &self.channel_database()?,
-            codex::ProcessHandle::with_credentials(self.model_credentials.clone()),
-            settings,
-            journal,
-            tools,
-            scope,
-            turn::Ticket::channel(context),
-        )?;
-        let thread = session.thread_id().to_owned();
-        *self
-            .invocation
-            .lock()
-            .map_err(|_| "Contexto emisor inválido")? = Some(thread.clone());
-        let result = run(&mut session);
-        drop(session);
-        self.invocation
-            .lock()
-            .map_err(|_| "Contexto emisor inválido")?
-            .take();
-        let released = self
-            .invocation_finished
-            .lock()
-            .map_err(|_| "Callback de turno inválido")?
-            .as_ref()
-            .map(|finish| finish(&thread))
-            .transpose();
-        let value = result?;
-        released?;
-        Ok(value)
+        use gennie_employees::traces::Status;
+        let trace = self.traces.start(scope.1, "Conversación por canal");
+        trace.event("Modelo", "Abriendo la sesión del proveedor");
+        let outcome = (|| -> Result<T> {
+            let journal = self
+                .journal
+                .clone()
+                .ok_or("El diario conversacional no está disponible")?;
+            let tools = self
+                .tools
+                .lock()
+                .map_err(|_| "Configuración MCP inválida")?
+                .clone();
+            let mut session = codex::Session::connect_channel(
+                &self.channel_database()?,
+                codex::ProcessHandle::with_credentials(self.model_credentials.clone()),
+                settings,
+                journal,
+                tools,
+                scope,
+                turn::Ticket::channel(context.clone()),
+            )?;
+            trace.event("Modelo", "Procesando la solicitud del canal");
+            session.set_trace(Some(trace.writer()));
+            let thread = session.thread_id().to_owned();
+            *self
+                .invocation
+                .lock()
+                .map_err(|_| "Contexto emisor inválido")? = Some(thread.clone());
+            let result = run(&mut session);
+            drop(session);
+            self.invocation
+                .lock()
+                .map_err(|_| "Contexto emisor inválido")?
+                .take();
+            let released = self
+                .invocation_finished
+                .lock()
+                .map_err(|_| "Callback de turno inválido")?
+                .as_ref()
+                .map(|finish| finish(&thread))
+                .transpose();
+            let value = result?;
+            released?;
+            Ok(value)
+        })();
+        let (status, message) = if context.is_cancelled() {
+            (Status::Interrupted, "La conversación se interrumpió")
+        } else if outcome.is_err() {
+            (Status::Failed, "La conversación falló")
+        } else {
+            (Status::Completed, "Conversación completada")
+        };
+        trace.finish(status, message);
+        outcome
     }
 
     fn channel_database(&self) -> Result<gennie_db::Database> {

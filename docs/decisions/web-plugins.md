@@ -1,5 +1,7 @@
 # D-027 — Plugins web personalizados
 
+La aplicación retiró el catálogo de recetas web y el Constructor de plugins. La interfaz vigente usa [plugins JavaScript](#plugins-javascript-en-gennie) y fuentes MCP. El contrato anterior se conserva aquí como referencia histórica.
+
 Consulta la [guía paso a paso de construcción](../constructor-plugins-web.md) para seguir el flujo desde el chat y comparar los modos de captura.
 
 2026-10-26. [Plan y constructor aislado](../plans/web-plugins.md). Bloques de consulta y programables reutilizables desde MCP/Rust, constructor Codex aislado bajo demanda y pantalla de Plugins con prueba manual de funciones. La ejecución periódica queda expresamente fuera del alcance.
@@ -349,3 +351,11 @@ La prueba de cierre usó dos recetas en un perfil temporal de Gennie Web, con no
 Con base, chat y catálogo vacíos, se envió por el dashboard la petición literal de seguimiento de Recordatorios. El ensayo conservó únicamente el perfil autenticado de Gennie Web y las elecciones de modelo y esfuerzo del usuario. Un mismo trabajo conservó su candidato durante dos turnos, reparó fallos de arranque y de espera, y publicó la revisión 1 con sus tres funciones verificadas. La continuación del chat vinculó la función de recorrido y activó una preparación cada minuto.
 
 La primera ocurrencia del temporizador leyó tres listas, seis recordatorios activos y 145 terminados, sin truncamiento. Gennie guardó una pregunta contextual en el historial de origen sin solicitar valoración remota. La lectura no devolvió vencimiento para los seis activos. El ensayo no creó o editó recordatorios para fabricar cambios. Al cerrar la instancia temporal, el segundo ciclo ya estaba en curso y el diario conservó ese resultado como incierto. La base y los trabajos originales del usuario quedaron fuera del ensayo.
+
+## Plugins JavaScript en Gennie
+
+La pestaña **Plugins** del catálogo guarda en la SQLite de Gennie paquetes `lab-js-v1` con manifiesto y fuentes de cada función. El dashboard permite crear, importar, editar, exportar, probar y consultar el historial reciente. Guarda la revisión puesta a prueba, el resultado técnico y la duración. El contenido devuelto y los argumentos de una prueba manual se muestran en esa respuesta y quedan fuera del diario.
+
+Ca2Web puede construir un paquete bajo demanda desde esa pantalla, con el perfil habilitado en Empleados, Codex con ChatGPT y permiso efectivo de control de aplicaciones. Usa el mismo flujo de análisis, construcción y prueba del banco en la instancia de Gennie Web. Guarda la candidata y su comprobación cuando hay un paquete válido. Los paquetes JavaScript están disponibles para pruebas manuales. Los Encargos que referencien una receta retirada quedan sin esa función.
+
+El banco y Gennie comparten el ejecutor de Browser. Deno ejecuta el cuerpo con archivos, red directa, importaciones remotas, comandos y acceso al entorno denegados. Las operaciones web pasan por el controlador de Gennie Web con el perfil autorizado y un ámbito de pestañas por ejecución. [Contrato del banco](plugin-lab.md)

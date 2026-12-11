@@ -132,6 +132,7 @@ mod tests {
             auth,
             voice_relay: Some(Arc::new(TelegramVoiceRelay::default())),
             auth_work: Arc::new(tokio::sync::Semaphore::new(2)),
+            script_work: Arc::new(tokio::sync::Semaphore::new(1)),
             commands,
             history,
         });

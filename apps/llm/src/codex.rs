@@ -394,6 +394,7 @@ pub(crate) struct Session {
     has_mcp: bool,
     cancellation: Option<gennie_mcp::CallContext>,
     ticket: Option<crate::turn::Ticket>,
+    trace: Option<gennie_employees::traces::TraceWriter>,
 }
 
 impl Session {
@@ -447,6 +448,10 @@ impl Session {
     pub(crate) fn bind_turn(&mut self, ticket: Option<crate::turn::Ticket>) {
         self.cancellation = ticket.as_ref().map(|t| t.context.clone());
         self.ticket = ticket;
+    }
+
+    pub(crate) fn set_trace(&mut self, trace: Option<gennie_employees::traces::TraceWriter>) {
+        self.trace = trace;
     }
     fn observe<T>(&self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
         if let Some(ticket) = &self.ticket {
@@ -619,6 +624,7 @@ impl Session {
             has_mcp: tools.is_some(),
             cancellation,
             ticket: None,
+            trace: None,
             tool_names: tools
                 .as_ref()
                 .map(|tools| tools.tool_names.clone())
@@ -1555,6 +1561,7 @@ impl Session {
             self.observe(|| journal.begin_turn("codex", thread_id, turn_id))?;
         }
         let confirmed_change = std::cell::Cell::new(false);
+        let trace = self.trace.clone();
         let mut deliver = |mut message: StreamEvent, item: Option<&str>| -> Result<()> {
             if final_only
                 && !confirmed_change.get()
@@ -1589,6 +1596,9 @@ impl Session {
                     ) {
                         on_message(message)?;
                         return Err(error);
+                    }
+                    if let Some(trace) = &trace {
+                        trace.detail("Modelo", "Respuesta de la conversación", written);
                     }
                     if let Some(text) = voice
                         && let Ok(Some(message_id)) =
@@ -1714,14 +1724,32 @@ impl Session {
                     }
                 }
                 self.observe(|| {
-                    if let Some(journal) = &journal
+                    if (journal.is_some() || self.trace.is_some())
                         && let Some(usage) =
                             crate::tool_use::from_notification(&event, thread_id, turn_id)?
                     {
                         if final_only && usage.confirms_web_change(&event) {
                             confirmed_change.set(true);
                         }
-                        journal.record_tool("codex", thread_id, turn_id, &usage)?;
+                        if let Some(trace) = &self.trace {
+                            let name = if usage.tool.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || b"_.-:/".contains(&byte)
+                            }) {
+                                usage.tool.as_str()
+                            } else {
+                                "Herramienta externa"
+                            };
+                            let status = match usage.outcome {
+                                crate::ToolOutcome::Running => "inició",
+                                crate::ToolOutcome::Completed => "respondió",
+                                crate::ToolOutcome::Failed => "falló",
+                                crate::ToolOutcome::Unknown => "resultado sin confirmar",
+                            };
+                            trace.event("Herramientas", &format!("{name} · {status}"));
+                        }
+                        if let Some(journal) = &journal {
+                            journal.record_tool("codex", thread_id, turn_id, &usage)?;
+                        }
                     }
                     if let Some(message) = messages.accept(&event, turn_id)? {
                         deliver(message, messages.last_id.as_deref())?;
@@ -2015,7 +2043,14 @@ fn instructions(settings: &Settings, tool_names: &[String]) -> String {
         text.push_str("\nPara avisos disparados por condiciones locales o novedades semánticas, traduce el compromiso aceptado a monitoring v1 según el esquema de assignments_create. Vencimientos o cambios son condiciones locales; para mensajes importantes registra los criterios del usuario y solo los campos que haya permitido compartir con el Guía. Conserva el alcance y los argumentos de la fuente, la cadencia de preparación, las opciones y el destino acordados. Vincula el método verificado del plan base antes de abrir con assignments_review_start una revisión solicitada de posibles ampliaciones; guarda estas con assignments_propose y deja su resolución al usuario. Si el usuario pidió activar el plan base y proponer una ampliación, completa primero la programación acordada y luego prepara el borrador. Una ampliación pendiente no impide programar lo ya aceptado. Ante una orden de activar, usa el recibo de assignments_execution_activate para confirmar el estado y la próxima revisión, o indica qué falta según el error. Si el recibo indica processing=observing, se programaron las lecturas y el registro de novedades. Los avisos locales usan notify_template con el destino acordado. Usa template_style=question solo si el usuario acordó una pregunta simple. El proveedor y el modelo se eligen en el perfil Guía de Empleados. En el plan guarda share_with_guide solo con los campos autorizados y conserva guide_provider si ya figura como permiso anterior. Deja share_with_guide vacío si no autoriza la valoración. Guarda escalate solo cuando el usuario autorice que el bot reciba los campos permitidos de la novedad y el contexto del chat de origen.");
         text.push_str("\nAl crear un seguimiento conversacional que pueda retomar asuntos pendientes, guarda en follow_up.recontact_interval_minutes el plazo que elijas para ese encargo. Usa un entero positivo en minutos, según la urgencia, los vencimientos y el ritmo que le resulte útil al usuario. Respeta un plazo pedido expresamente. El plazo cuenta desde el último aviso sobre ese asunto y la cadencia preparation.interval_minutes indica cuándo leer la fuente. Conserva el plazo al editar otros aspectos. Si el usuario solo pidió avisos por una condición concreta, prepara monitoring según lo acordado.");
     }
-    if settings.local_actions && tool_names.iter().any(|name| name == "assignments_prepare") {
+    if settings.local_actions
+        && tool_names
+            .iter()
+            .any(|name| name == "assignments_construction_status")
+    {
+        text.push_str("\nPara una preparación web solicitada por el usuario, guarda el Encargo activo con la aplicación y su dirección oficial, y con autorización web que conserve el alcance acordado. Después llama assignments_prepare con su revisión. Ca2Web Boss planifica en segundo plano y delega las funciones a Ca2Web. Comunica el identificador y estado del trabajo. Consulta assignments_construction_status si el usuario pide estado; no hagas sondeo continuo. Un plugin guardado es una capacidad que se puede probar manualmente. Esa construcción no vincula, programa ni ejecuta el Encargo.");
+    } else if settings.local_actions && tool_names.iter().any(|name| name == "assignments_prepare")
+    {
         text.push_str("\n\n");
         text.push_str(include_str!("continuous-web-instructions.md"));
     }

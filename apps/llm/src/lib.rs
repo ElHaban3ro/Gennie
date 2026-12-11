@@ -29,6 +29,21 @@ pub struct QuotedMessage {
 
 pub use settings::Settings;
 
+pub fn retire_legacy_builder(db: &gennie_db::Database) -> Result<()> {
+    db.with_connection(|c| {
+        let tx = c.transaction()?;
+        tx.execute_batch(
+            "DELETE FROM llm_delegation_updates WHERE delegation_id IN
+                 (SELECT id FROM llm_delegations WHERE source_id='plugin_builder');
+             DELETE FROM llm_delegations WHERE source_id='plugin_builder';
+             DELETE FROM llm_architect_prompts WHERE architect_id='plugin_builder';
+             DELETE FROM llm_architects WHERE id='plugin_builder';",
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+}
+
 pub struct CompletedResponse<'a> {
     pub text: &'a str,
     pub voice: Option<&'a str>,
@@ -283,6 +298,7 @@ fn reuse_empty_chat(
 type TestConnector = Arc<dyn Fn(codex::ProcessHandle) -> Result<codex::Session> + Send + Sync>;
 pub type InvocationFinished = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 pub struct LlmModule {
+    traces: employees::traces::Traces,
     mode: gennie_configs::ChatMode,
     model_credentials: ModelCredentials,
     invocation_gate: Arc<Mutex<()>>,
@@ -400,6 +416,7 @@ impl Default for LlmModule {
         Self {
             mode: gennie_configs::ChatMode::Codex,
             model_credentials: ModelCredentials::default(),
+            traces: Default::default(),
             invocation_gate: Arc::default(),
             channel_db: Mutex::new(None),
             invocation: Arc::default(),
@@ -415,6 +432,11 @@ impl Default for LlmModule {
     }
 }
 impl LlmModule {
+    pub fn with_traces(mut self, traces: employees::traces::Traces) -> Self {
+        self.traces = traces;
+        self
+    }
+
     pub fn with_model_credentials(mut self, credentials: ModelCredentials) -> Self {
         self.model_credentials = credentials;
         self
@@ -634,6 +656,7 @@ impl LlmModule {
         let worker_process = process.clone();
         let live_stop = Arc::new(AtomicBool::new(false));
         let worker_live_stop = live_stop.clone();
+        let traces = self.traces.clone();
         let delegations = delegation::Worker::start_with_completion(
             db.clone(),
             journal.clone(),
@@ -721,6 +744,14 @@ impl LlmModule {
                         Command::Speak(_, _, ticket, _, _) => Some(ticket.clone()),
                         _ => None,
                     };
+                    let trace = match &command {
+                        Command::Speak(..) => Some(traces.start(&assistant, "Conversación")),
+                        Command::Live(_) => Some(traces.start(&assistant, "Conversación en vivo")),
+                        _ => None,
+                    };
+                    if let Some(trace) = &trace {
+                        trace.event("Asistente", "Preparando la sesión");
+                    }
                     let emit_connection = |connecting: bool| {
                         let event = if let Some(ticket) = &ticket {
                             Event::Speech {
@@ -777,6 +808,9 @@ impl LlmModule {
                         }
                         if session.is_none() {
                             emit_connection(true);
+                            if let Some(trace) = &trace {
+                                trace.event("Modelo", "Abriendo la sesión del proveedor");
+                            }
                             let scripted = {
                                 #[cfg(test)]
                                 {
@@ -808,6 +842,10 @@ impl LlmModule {
                                 return Ok(Some(Event::NewChatReady));
                             }
                         }
+                        if let Some(trace) = &trace {
+                            trace.event("Modelo", "Procesando la solicitud");
+                        }
+                        session.as_mut().expect("sesión creada").set_trace(trace.as_ref().map(|trace| trace.writer()));
                         match command {
                             Command::Live(transport) => {
                                 *invocation.lock().map_err(|_| "Contexto inválido")? = Some(session.as_ref().expect("sesión creada").thread_id().to_owned());
@@ -920,6 +958,20 @@ impl LlmModule {
                         && callback(&origin).is_err()
                     {
                         let _ = event_sender.send(Event::HistoryWarning("No se pudo cerrar la sesión de trabajo del navegador; comprueba si hay una acción o descarga pendiente.".into()));
+                    }
+                    if let Some(trace) = trace {
+                        use employees::traces::Status;
+                        let (status, message) = if ticket.as_ref().is_some_and(|ticket| ticket.context.is_cancelled()) {
+                            (Status::Interrupted, "La conversación se interrumpió")
+                        } else if result.is_err() {
+                            (Status::Failed, "La conversación falló")
+                        } else {
+                            (Status::Completed, "Conversación completada")
+                        };
+                        trace.finish(status, message);
+                    }
+                    if let Some(session) = &mut session {
+                        session.set_trace(None);
                     }
                     if let Some(ticket) = ticket {
                         let cancelled = ticket.context.is_cancelled();

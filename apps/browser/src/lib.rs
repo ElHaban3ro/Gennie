@@ -2,6 +2,7 @@
 mod attempts;
 mod debug;
 mod process;
+pub mod routines;
 mod tools;
 mod web_execution;
 use gennie_core::{AppModule, AppState, Result};

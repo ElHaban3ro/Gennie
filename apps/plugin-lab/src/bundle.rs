@@ -1,90 +1,16 @@
 use crate::{Artifact, ArtifactFormat, GeneratedFunction, Result};
-use serde::Deserialize;
-use serde_json::{Value, json};
-use std::collections::HashSet;
+use serde_json::json;
 
 const LANG: &str = "javascript";
-pub const FORMAT: &str = "lab-js-v1";
-pub(crate) const OUTPUT_LIMIT: usize = 256 * 1024;
+pub(crate) use gennie_browser::routines::{FORMAT, OUTPUT_LIMIT, checked_source, valid_origin};
 
 pub(crate) const INSTRUCTIONS: &str = include_str!("construction-prompt.txt");
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Bundle {
-    format: String,
-    id: String,
-    name: String,
-    description: String,
-    origin: String,
-    functions: Vec<Routine>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Routine {
-    name: String,
-    description: String,
-    parameters: Value,
-    source: String,
-}
-
-pub fn checked_source(source: &str) -> Result<&str> {
-    if source.trim().is_empty() || source.len() > 96 * 1024 {
-        return Err("Cada función necesita un cuerpo JavaScript propio de hasta 96 KiB".into());
-    }
-    Ok(source)
-}
-
-pub fn valid_origin(origin: &str) -> bool {
-    let Some((scheme, host)) = origin.split_once("://") else {
-        return false;
-    };
-    matches!(scheme, "https" | "http")
-        && !host.is_empty()
-        && host.contains(|c: char| c.is_ascii_alphanumeric())
-        && host
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"-.:[]".contains(&c))
-}
-
-fn identifier(value: &str) -> bool {
-    value.len() <= 64
-        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
 pub(crate) fn decode(data: &[u8]) -> Result<Artifact> {
-    if data.len() > OUTPUT_LIMIT {
-        return Err("El plugin supera el límite de 256 KiB".into());
-    }
-    let bundle: Bundle = serde_json::from_slice(data).map_err(
-        |_| "La generación debe entregar el JSON del banco con el código de cada rutina",
-    )?;
-    if bundle.format != FORMAT
-        || !identifier(&bundle.id)
-        || !valid_origin(&bundle.origin)
-        || bundle.name.trim().is_empty()
-        || bundle.name.chars().any(char::is_control)
-        || bundle.name.chars().count() > 100
-        || bundle.functions.is_empty()
-    {
-        return Err("El manifiesto del banco es inválido".into());
-    }
-    let mut names = HashSet::new();
+    let bundle = gennie_browser::routines::decode(data)?;
     let mut metadata = Vec::new();
     let mut functions = Vec::new();
     for function in bundle.functions {
-        checked_source(&function.source)?;
-        if !identifier(&function.name)
-            || !names.insert(function.name.clone())
-            || function.description.trim().is_empty()
-            || !function.parameters.is_object()
-        {
-            return Err("Hay una rutina con nombre, descripción o parámetros inválidos".into());
-        }
         let entry = json!({
             "name": function.name, "description": function.description,
             "parameters": function.parameters, "language": LANG
@@ -134,6 +60,7 @@ mod tests {
                 .contains("browser.read")
         );
         assert!(!artifact.source.contains("browser.read"));
+        assert_eq!(serde_json::to_value(artifact.script_bundle()?)?, bundle);
         bundle["functions"][0]
             .as_object_mut()
             .unwrap()

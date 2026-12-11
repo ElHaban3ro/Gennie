@@ -1127,6 +1127,8 @@ fn ca2web_check_label(status: Ca2WebCheckStatus) -> &'static str {
         Ca2WebCheckStatus::BuildFailed => "Falló al crear",
         Ca2WebCheckStatus::NotRun => "Sin probar",
         Ca2WebCheckStatus::ExecutionFailed => "Prueba fallida",
+        Ca2WebCheckStatus::TimedOut => "Tiempo agotado",
+        Ca2WebCheckStatus::Interrupted => "Interrumpida",
         Ca2WebCheckStatus::Match => "Coincide",
         Ca2WebCheckStatus::Mismatch => "Difiere",
         Ca2WebCheckStatus::Inconclusive => "No concluyente",

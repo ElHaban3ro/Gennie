@@ -21,6 +21,13 @@ pub enum DecisionProvider {
 }
 
 impl DecisionProvider {
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::OpenAi => "OpenAI",
+            Self::OpenRouter => "OpenRouter",
+        }
+    }
+
     #[cfg(test)]
     fn model(self) -> &'static str {
         match self {
@@ -67,6 +74,21 @@ pub enum DecisionStatus {
     ProviderRejected,
     Unavailable,
     Unconfirmed,
+}
+
+impl DecisionStatus {
+    fn trace_message(self) -> &'static str {
+        match self {
+            Self::Chosen => "El Guía eligió una opción",
+            Self::Refused => "El proveedor rehusó la decisión",
+            Self::InvalidResponse => "La respuesta del proveedor no fue válida",
+            Self::RateLimited => "El proveedor limitó las solicitudes",
+            Self::QuotaExceeded => "Se agotó la cuota del proveedor",
+            Self::ProviderRejected => "El proveedor rechazó la consulta",
+            Self::Unavailable => "No se pudo conectar con el proveedor",
+            Self::Unconfirmed => "La respuesta del proveedor quedó sin confirmar",
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Serialize)]
@@ -177,18 +199,24 @@ impl Controller {
     pub fn prepare_monitoring_decision(
         &self,
     ) -> std::result::Result<PreparedDecision, DecisionPreparationError> {
-        let settings = self
-            .guide_settings()
-            .map_err(|_| DecisionPreparationError::Unavailable)?;
-        let provider = settings.model.provider();
-        provider
-            .key(self)
-            .map_err(|_| DecisionPreparationError::MissingCredential(provider))?;
-        Ok(PreparedDecision {
-            controller: self.clone(),
-            settings,
-            provider,
-        })
+        let prepared = (|| -> std::result::Result<PreparedDecision, DecisionPreparationError> {
+            let settings = self
+                .guide_settings()
+                .map_err(|_| DecisionPreparationError::Unavailable)?;
+            let provider = settings.model.provider();
+            provider
+                .key(self)
+                .map_err(|_| DecisionPreparationError::MissingCredential(provider))?;
+            Ok(PreparedDecision {
+                controller: self.clone(),
+                settings,
+                provider,
+            })
+        })();
+        if let Err(error) = &prepared {
+            self.trace_blocked("Decisión de proactividad", &error.to_string());
+        }
+        prepared
     }
 }
 
@@ -236,43 +264,88 @@ impl PreparedDecision {
         choices: &[ChoiceOption],
         permitted: impl FnOnce() -> Result<bool>,
     ) -> Result<Option<Decision>> {
-        let key = self.provider.key(&self.controller)?;
-        let model = self.model();
-        let body = request(
-            self.provider,
-            model,
-            &self.settings,
-            state,
-            criterion,
-            choices,
-        )?;
-        let request = transport::prepare(endpoint, key, body);
-        self.controller.revalidate(&self.settings)?;
-        if !permitted()? {
-            return Ok(None);
+        use gennie_employees::traces::Status;
+        let trace = self.controller.inner.traces.start(
+            gennie_employees::Role::Guide.id(),
+            "Decisión de proactividad",
+        );
+        trace.event("Guía", "Preparando y revalidando la consulta");
+        let result = (|| -> Result<Option<Decision>> {
+            let key = self.provider.key(&self.controller)?;
+            let model = self.model();
+            let body = request(
+                self.provider,
+                model,
+                &self.settings,
+                state,
+                criterion,
+                choices,
+            )?;
+            let request = transport::prepare(endpoint, key, body);
+            self.controller.revalidate(&self.settings)?;
+            if !permitted()? {
+                return Ok(None);
+            }
+            trace.detail("Guía", "Criterio de la decisión", criterion);
+            trace.event(
+                "Modelo",
+                &format!(
+                    "{} · {model} · {} opciones",
+                    self.provider.label(),
+                    choices.len()
+                ),
+            );
+            let mut activity = DecisionActivity {
+                provider: self.provider,
+                model,
+                reported_model: None,
+                status: DecisionStatus::InvalidResponse,
+                usage: ReportedUsage::default(),
+            };
+            let selected = match request.and_then(transport::send) {
+                Ok(reply) => read_reply(reply, &mut activity, choices),
+                Err(error) => Err(match error {
+                    transport::Failure::Unavailable => DecisionStatus::Unavailable,
+                    transport::Failure::Unconfirmed => DecisionStatus::Unconfirmed,
+                    transport::Failure::InvalidResponse => DecisionStatus::InvalidResponse,
+                }),
+            };
+            activity.status = selected
+                .as_ref()
+                .map_or_else(|&status| status, |_| DecisionStatus::Chosen);
+            Ok(Some(Decision {
+                choice: selected.ok(),
+                activity,
+            }))
+        })();
+        match &result {
+            Ok(Some(decision)) => {
+                if let Some(selected) = decision.choice.as_deref()
+                    && let Some(option) = choices.iter().find(|option| option.value == selected)
+                {
+                    trace.detail(
+                        "Guía",
+                        &format!("Opción elegida · {selected}"),
+                        &option.description,
+                    );
+                }
+                let status = decision.activity.status;
+                trace.finish(
+                    if status == DecisionStatus::Chosen {
+                        Status::Completed
+                    } else {
+                        Status::Failed
+                    },
+                    status.trace_message(),
+                );
+            }
+            Ok(None) => trace.finish(Status::Blocked, "El permiso cambió antes del envío"),
+            Err(_) => trace.finish(
+                Status::Failed,
+                "No se pudo preparar o autorizar la consulta",
+            ),
         }
-        let mut activity = DecisionActivity {
-            provider: self.provider,
-            model,
-            reported_model: None,
-            status: DecisionStatus::InvalidResponse,
-            usage: ReportedUsage::default(),
-        };
-        let selected = match request.and_then(transport::send) {
-            Ok(reply) => read_reply(reply, &mut activity, choices),
-            Err(error) => Err(match error {
-                transport::Failure::Unavailable => DecisionStatus::Unavailable,
-                transport::Failure::Unconfirmed => DecisionStatus::Unconfirmed,
-                transport::Failure::InvalidResponse => DecisionStatus::InvalidResponse,
-            }),
-        };
-        activity.status = selected
-            .as_ref()
-            .map_or_else(|&status| status, |_| DecisionStatus::Chosen);
-        Ok(Some(Decision {
-            choice: selected.ok(),
-            activity,
-        }))
+        result
     }
 }
 

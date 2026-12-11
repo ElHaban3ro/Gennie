@@ -1,5 +1,25 @@
 # Banco de pruebas de plugins
 
+**Empleados → Ca2Web** muestra las instrucciones de análisis, construcción y comprobación que comparte con el banco. Una instalación nueva habilita Ca2Web y Ca2Web Boss con sus permisos de herramientas. La pestaña **Plugins** del catálogo admite construcción explícita con Ca2Web si el perfil está activo y tiene el permiso efectivo de control de aplicaciones. Gennie y el banco reutilizan el contrato y el ejecutor JavaScript. Los catálogos almacenan sus plugins en sus respectivas bases.
+
+En Gennie, **Empleados → Ver trazas** sigue las etapas de Ca2Web, las llamadas al navegador, las pruebas y el estado de cierre. El registro en memoria incluye el título de la candidata, los encargos enviados entre constructores, los mensajes públicos de Codex y los resúmenes de las entregas estructuradas. La misma vista presenta las respuestas visibles de los asistentes y las valoraciones y decisiones del Guía por perfil. Las capturas, las lecturas completas del navegador y el razonamiento del proveedor quedan fuera del registro.
+
+## Ca2Web Boss en Gennie
+
+**Ca2Web Boss** es un constructor independiente. Recibe una preparación explícita de un Encargo web activo y autorizado, o una solicitud manual en la pestaña **Plugins** del catálogo. Inspecciona el DOM de la interfaz oficial y entrega una lista ordenada de funciones. Su inventario carece de capturas, controles de escritura y herramientas de prueba. Cada función se delega a Ca2Web en su propio flujo de análisis, construcción y comprobación. La prueba automática delegada solo admite operaciones de lectura.
+
+El Boss reúne las funciones que coinciden con su delegación y conserva un veredicto por función, incluidos los casos pendientes. El dashboard muestra la cobertura parcial y las trazas de ambos empleados. La preparación de Encargos tiene cola durable por instancia, revisión y fuente. La construcción se valida contra el Encargo vigente, guarda el plugin en el catálogo JavaScript y permite consultar su trabajo. El uso programado de esas funciones requiere una integración posterior.
+
+El Boss solicita el plan con un esquema JSON. El navegador entrega una referencia al observar la pestaña principal. El Boss incluye esa referencia y Gennie resuelve el origen para la delegación. La herramienta `ca2web_check_plan` comprueba la referencia durante la conversación. Si el plan final todavía es inválido, Gennie pide una corrección adicional con las mismas pestañas y dentro del plazo de planificación. La traza muestra el rechazo, el reintento y el progreso por función. Cada función delegada usa el ciclo compartido de Ca2Web, con hasta tres pruebas en la misma sesión y sin repetir automáticamente interacciones. El formulario espera el resultado de la construcción con los plazos del ejecutor.
+
+Si la entrega final de Ca2Web es inválida y ya existe una comprobación coincidente en la sesión, se recupera la última candidata con ese veredicto. La ficha de comprobación del plugin guardado conserva el veredicto de cada prueba y señala la que se entregó, también por función en los plugins parciales del Boss.
+
+El formulario y la traza del Boss muestran el resultado de cada función, incluido el motivo de bloqueo, error o vencimiento del plazo. La referencia de lectura se vincula a la dirección que el navegador observó al capturar la vista. Si la página cambia durante la captura, Ca2Web debe volver a capturarla antes de confirmar las lecturas.
+
+Si la exploración ya tiene una pestaña abierta, la prueba crea su propia pestaña en el contexto activo, tanto visible como en segundo plano. La primera operación de la rutina solicita directamente su pestaña y `open` manual conserva la protección del perfil al cambiar de modo. Cerrar la prueba libera solo sus pestañas.
+
+En colecciones divididas en listas o vistas, el Boss transmite el alcance. Ca2Web distingue la vista activa de la colección completa y comprueba alternativas por enlaces observados del servicio. Para acreditar una vista vacía, `list_check` acepta `rows: []` con `empty_selector` registrado durante el análisis y leído de nuevo durante la prueba. Una edición con recorrido fundamentado puede entregarse como candidata sin argumentos de prueba. Las pruebas delegadas siguen siendo de lectura.
+
 Desde la raíz del checkout abre la consola en una terminal de al menos 58 × 20:
 
 ```sh

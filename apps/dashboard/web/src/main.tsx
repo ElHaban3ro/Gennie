@@ -268,8 +268,8 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
         </div>
       </header>
       <main ref={main} className="workspace min-h-0 flex-1 overflow-auto" id="main">
-        <div className={`mx-auto px-4 pt-6 pb-8 md:px-6 ${page === "users" ? "w-full" : "max-w-390"}`}>
-          <div className="mb-5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className={`flex min-h-full w-full min-w-0 flex-col px-4 pt-6 pb-6 md:px-6 ${page === "chats" ? "lg:h-full" : ""}`}>
+          <div className="mb-5 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
             <h1 className="page-title">{title}</h1>
             {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-full border bg-card px-2.5 py-1">{snapshot.timezone}</span>}
             {page === "chats" && snapshot?.assignments_enabled && <ProactivityActivity timezone={snapshot.timezone} />}
@@ -281,10 +281,10 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
             {page === "overview" && <Overview assignmentActions={assignmentActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
               onAssignments={() => navigate("assignments")} onChats={() => navigate("chats")} onSettings={() => navigate("settings")}
               onConnect={connect} />}
-            <section hidden={page !== "chats"} aria-label="Conversaciones">
+            <section hidden={page !== "chats"} aria-label="Conversaciones" className="min-w-0 grow lg:min-h-88">
               <Chat conversationActions={conversationActions} snapshot={snapshot} assistant={assistant} visible={page === "chats"} busy={busy} onAction={action} onSelect={openChat} onNew={() => void newChat()} />
             </section>
-            {page === "assignments" && <Card className="surface">
+            {page === "assignments" && <Card className="surface min-w-0 grow">
               <div className="flex flex-wrap items-center gap-3 border-b px-3 py-2.5">
                 <Tabs value={assignmentFilter} onValueChange={setAssignmentFilter} className="min-w-0">
                   <TabsList aria-label="Estado de encargos" className="h-auto max-w-full flex-wrap justify-start"><TabsTrigger value="all">Todos</TabsTrigger><TabsTrigger value="active">Activos</TabsTrigger>
@@ -301,13 +301,13 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
               <AssignmentTable actionsFor={assignmentActions} items={filtered} zone={snapshot.timezone} onOpen={showAssignment}
                 empty={<Empty icon={Inbox} title={!snapshot.assignments_enabled ? "Encargos desactivados" : query || assignmentFilter !== "all" ? "Sin coincidencias" : "Aún no hay encargos"}
                   action={snapshot.assignments_enabled && !query && assignmentFilter === "all" ? <Button size="sm" variant="outline" onClick={() => navigate("chats")}>Ir a Chats <ArrowRight /></Button> : undefined} />} />
-              <div className="subtle border-t px-4 py-2 text-xs">{filtered.length} de {snapshot.assignments.length} encargos</div>
+              <div className="subtle mt-auto border-t px-4 py-2 text-xs">{filtered.length} de {snapshot.assignments.length} encargos</div>
             </Card>}
             {page === "plugins" && (snapshot.plugins_available
-              ? <Plugins browserEnabled={snapshot.browser_available} diagnosticsAllowed={session.is_admin} busy={busy} onBrowser={browser} activeChat={assistant?.active_id ?? null} />
-              : <Card className="surface"><Empty icon={Boxes} title="Plugins desactivados"
+              ? <Plugins browserEnabled={snapshot.browser_available} tools={snapshot.tool_plugins ?? []} busy={busy} onBrowser={browser} />
+              : <Card className="surface grow"><Empty icon={Boxes} title="Plugins desactivados"
                 action={<Button size="sm" variant="outline" onClick={() => navigate("settings")}><Settings2 /> Abrir Ajustes</Button>} /></Card>)}
-            {page === "employees" && <Employees assistants={snapshot.assistant_chats} />}
+            {page === "employees" && <Employees assistants={snapshot.assistant_chats} runningIds={snapshot.running_employee_ids ?? []} />}
             {page === "settings" && <Settings snapshot={snapshot} diagnosticsAllowed={session.is_admin} busy={busy} onAction={action} />}
             <AssignmentDetails item={selectedAssignment} zone={snapshot.timezone} onClose={() => setDetail(null)}>
               {selectedAssignment && <>

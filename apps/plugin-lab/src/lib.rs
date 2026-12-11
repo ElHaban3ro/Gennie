@@ -217,6 +217,36 @@ pub struct Artifact {
     pub functions: Vec<GeneratedFunction>,
 }
 
+impl Artifact {
+    pub fn script_bundle(self) -> Result<gennie_browser::routines::Bundle> {
+        if self.format != ArtifactFormat::LabJavascript {
+            return Err("El intento no contiene un plugin JavaScript".into());
+        }
+        let mut manifest: serde_json::Value = serde_json::from_str(&self.source)?;
+        let functions = manifest["functions"]
+            .as_array_mut()
+            .ok_or("Faltan las funciones")?;
+        if functions.len() != self.functions.len() {
+            return Err("Las funciones no coinciden con el manifiesto".into());
+        }
+        for (entry, function) in functions.iter_mut().zip(self.functions) {
+            if entry["name"] != function.name {
+                return Err("La rutina no coincide con el manifiesto".into());
+            }
+            entry
+                .as_object_mut()
+                .ok_or("Función inválida")?
+                .remove("language");
+            entry["source"] = serde_json::Value::String(
+                function
+                    .implementation
+                    .ok_or("Falta el JavaScript guardado")?,
+            );
+        }
+        gennie_browser::routines::decode(&serde_json::to_vec(&manifest)?)
+    }
+}
+
 #[derive(serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GeneratedFunction {

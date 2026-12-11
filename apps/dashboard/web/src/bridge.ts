@@ -43,6 +43,8 @@ export type Snapshot = {
   chat_available: boolean
   browser_available: boolean
   plugins_available: boolean
+  tool_plugins?: ToolPlugin[]
+  running_employee_ids?: string[]
   voice_settings: VoiceSettings | null
   voice_save: SettingsReceipt
   assignments: Assignment[]
@@ -86,13 +88,9 @@ export type Message = {
 }
 export type History = { messages: Message[]; before: Cursor | null; assistant: string }
 export type LogoSource = { kind: "web"; url: string } | { kind: "desktop"; name: string }
-export type Plugin = { revision: number; verified?: Record<string, { revision: number }>; manifest: { id: string; origin?: string; name?: string; title?: string; display_name?: string; description?: string; functions?: { name: string }[] } }
 export type McpSource = { id: string; revision: number; label?: string; name?: string; enabled?: boolean; allowed_tools?: string[]; specification?: Record<string, unknown> }
+export type ToolPlugin = { id: string; name: string; description: string; available: boolean; requirement: string }
 export type PluginCatalogue = {
-  catalogue_status?: string
-  plugins?: Plugin[]
-  jobs?: { id: string | number; plugin_id: string; origin?: string; state: string; hidden?: boolean;
-    web_pending?: { attempts?: { id: number; state: string; source_revision: number; candidate_id: string | null; active: boolean }[] } }[]
   mcp_sources?: (McpSource & { server?: McpSource })[]
 }
 export type Employee = {
@@ -100,7 +98,11 @@ export type Employee = {
   model: string; effort: string | null; personality: string; instructions: string
   read_files: boolean; write_files: boolean; run_commands: boolean; local_actions: boolean
 }
-export type EmployeeCatalogue = { profiles: Employee[] }
+export type EmployeeCatalogue = {
+  profiles: Employee[]
+  ca2web_instructions?: { analysis: string; build: string; check: string }
+  ca2web_boss_instructions?: string
+}
 export type AssignmentDocument = {
   title: string; description: string; kind: string; status: string; priority: string
   timezone: string; context: string | null; reason: string | null
@@ -138,6 +140,7 @@ type Request = DashboardAction
   | { action: "browser_debug"; request: { action: "list"; failures: boolean; plugin?: string; job?: number } | { action: "set"; enabled: boolean } | { action: "image"; id: string } }
   | { action: "source_logo"; source: LogoSource }
   | { action: "snapshot" | "plugins" | "employees" | "proactivity_activity" }
+  | { action: "employee_traces"; id: string }
   | { action: "assistant_avatar"; assistant?: string; revision: string }
   | { action: "stop"; turn: string }
   | { action: "history"; assistant: string; before: Cursor | null }
@@ -211,8 +214,10 @@ export async function authRequest<K extends keyof AuthRequests>(
 
 export async function request<T>(command: Request, signal?: AbortSignal): Promise<T> {
   const generation = sessionGeneration
+  const longScript = command.action === "plugin_change" &&
+    ["script_run", "script_generate", "script_generate_boss"].includes(String(command.change.action))
   try {
-    return await post<T>("/api/command", command, signal)
+    return await post<T>("/api/command", command, signal, !longScript)
   } catch (error) {
     if (error instanceof RequestError && error.status === 401) {
       // El sondeo puede llegar con la cookie anterior mientras se confirma el cambio.
@@ -224,16 +229,17 @@ export async function request<T>(command: Request, signal?: AbortSignal): Promis
   }
 }
 
-async function post<T>(path: string, body: object, signal?: AbortSignal): Promise<T> {
+async function post<T>(path: string, body: object, signal?: AbortSignal, useRequestTimeout = true): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" }
   if (access) headers["X-Gennie-Access"] = access
   let response: Response
+  const timeout = useRequestTimeout ? AbortSignal.timeout(47_000) : undefined
   try {
     response = await fetch(path, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(47_000)]) : AbortSignal.timeout(47_000),
+      signal: signal && timeout ? AbortSignal.any([signal, timeout]) : signal ?? timeout,
     })
   } catch (error) {
     if (error instanceof DOMException && error.name === "TimeoutError") {

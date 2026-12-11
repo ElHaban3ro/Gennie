@@ -7,7 +7,7 @@ use crate::{
 };
 use gennie_ca2web::{Analysis, CHECK_INSTRUCTIONS, Check, CheckStatus, ListCheck, Status};
 use gennie_mcp::{CallContext, ContextTool};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -18,6 +18,14 @@ use std::{
 pub(crate) struct Review {
     pub artifact: Option<Artifact>,
     pub check: Check,
+    pub trials: Vec<TrialSummary>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TrialSummary {
+    id: usize,
+    status: CheckStatus,
+    selected: bool,
 }
 
 const MAX_TESTS: usize = 3;
@@ -45,6 +53,13 @@ impl Tests {
             .filter(|index| *index < self.attempts.len())
             .ok_or("La entrega no identifica una prueba de este intento")?;
         Ok(self.attempts.swap_remove(index))
+    }
+
+    fn last_match(&self) -> Option<usize> {
+        self.attempts
+            .iter()
+            .rposition(|(_, review)| review.check.status == CheckStatus::Match)
+            .map(|index| index + 1)
     }
 }
 
@@ -78,8 +93,15 @@ pub(crate) fn generate(
         activity: activity.clone(),
         start: Instant::now(),
     };
-    let full_prompt = ca2web_prompt(common, request);
-    activity.record(
+    let common = if let Some((origin, name)) = codex.delegation() {
+        format!(
+            "{common}\n\nDelegación de Ca2Web Boss. Construye exactamente una función llamada {name} para {origin}. Prueba solo operaciones de lectura. Si confirmar una escritura requiere aplicarla, entrega la candidata sin esa prueba e indica qué queda pendiente."
+        )
+    } else {
+        common.to_owned()
+    };
+    let full_prompt = ca2web_prompt(&common, request);
+    activity.operational(
         "Ca2Web",
         "Analizando la vista y generando el JavaScript en la misma sesión",
     );
@@ -87,20 +109,38 @@ pub(crate) fn generate(
     let tests = Arc::new(Mutex::new(Tests::default()));
     let outcome = (|| -> Result<_> {
         codex.browser().check_runtime()?;
-        let web = codex.browser().serve_analysis(activity, |capture| {
-            trial_tool(flow.clone(), capture, tests.clone())
-        })?;
+        let web = codex.browser().serve_analysis(
+            activity,
+            codex.delegation().map(|(origin, _)| origin),
+            |capture| trial_tool(flow.clone(), capture, tests.clone()),
+        )?;
         let output = flow.invoke(BrowserMode::Analysis(web), &full_prompt)?;
-        let (analysis_bytes, selected) =
+        let mut trials = tests
+            .lock()
+            .map_err(|_| "Estado de pruebas de Ca2Web inválido")?
+            .attempts
+            .iter()
+            .enumerate()
+            .map(|(index, (_, trial))| TrialSummary {
+                id: index + 1,
+                status: trial.check.status,
+                selected: false,
+            })
+            .collect::<Vec<_>>();
+        let final_delivery = (|| -> Result<_> {
             if let Ok(receipt) = serde_json::from_slice::<TestReceipt>(&output.data) {
-                tests
+                let selected = tests
                     .lock()
                     .map_err(|_| "Estado de pruebas de Ca2Web inválido")?
-                    .select(receipt.test_id)?
+                    .select(receipt.test_id)?;
+                Ok((selected, Some(receipt.test_id)))
             } else {
                 let (submission, analysis_bytes, analysis) = decode_submission(&output.data)?;
+                if analysis.status == Status::Blocked {
+                    return Ok(((analysis_bytes, blocked_review(&analysis)), None));
+                }
                 let capture = output.capture.ok_or("Falta la captura de Ca2Web")?;
-                (
+                let selected = (
                     analysis_bytes,
                     match prepare_trial(submission, &analysis, &capture) {
                         Ok((artifact, _)) => review(
@@ -110,8 +150,37 @@ pub(crate) fn generate(
                         ),
                         Err(check) => check,
                     },
-                )
+                );
+                if selected.1.check.status == CheckStatus::NotRun {
+                    activity.operational("Ca2Web", "Cierre con candidata sin prueba");
+                }
+                Ok((selected, None))
+            }
+        })();
+        let ((analysis_bytes, mut selected), test_id) = final_delivery.or_else(|error| {
+            let mut tests = tests
+                .lock()
+                .map_err(|_| "Estado de pruebas de Ca2Web inválido")?;
+            let Some(test_id) = tests.last_match() else {
+                return Err(error);
             };
+            activity.operational(
+                "Ca2Web",
+                "La entrega final no era válida. Se recuperó una prueba que coincidió",
+            );
+            Ok((tests.select(test_id)?, Some(test_id)))
+        })?;
+        if let Some(test_id) = test_id {
+            trials[test_id - 1].selected = true;
+            activity.operational(
+                "Ca2Web",
+                format!(
+                    "Cierre con prueba {test_id} · {}",
+                    selected.check.status.label()
+                ),
+            );
+        }
+        selected.trials = trials;
         selected_review = Some(selected);
         Ok(analysis_bytes)
     })()
@@ -168,22 +237,33 @@ fn trial_tool(
                 .map_err(|_| "Estado de captura inválido")?
                 .capture()
                 .ok_or("Captura la vista de destino antes de probar")?;
-            let trace = ActivityLog::default();
+            let trace = flow.activity.child();
             let number = tests.attempts.len() + 1;
             flow.activity
-                .record("Ca2Web", format!("Prueba {number} de {MAX_TESTS}"));
+                .operational("Ca2Web", format!("Prueba {number} de {MAX_TESTS}"));
             let checked = flow.complete(submission, &analysis, &capture, context, &trace);
             tests.interaction_attempted = interaction_was_attempted(&trace);
             if let Ok(mut evidence) = evidence.lock() {
                 evidence.renew_inspection_budget();
             }
-            flow.activity.record(
-                "Ca2Web",
-                format!("Prueba {number} · {}", checked.check.status.label()),
-            );
+            let label = format!("Prueba {number} · {}", checked.check.status.label());
+            flow.activity
+                .detail("Ca2Web", &label, &checked.check.detail);
+            flow.activity.record("Ca2Web", label);
+            let can_retry = !tests.interaction_attempted && number < MAX_TESTS;
+            if checked.check.status != CheckStatus::Match {
+                let next = if can_retry {
+                    "Puede corregir la rutina o reunir más evidencia y volver a probar en esta sesión"
+                } else if tests.interaction_attempted {
+                    "Reintentos automáticos detenidos tras una interacción"
+                } else {
+                    "Se agotaron las pruebas de esta función"
+                };
+                flow.activity.operational("Ca2Web", next);
+            }
             let feedback = json!({
                 "test_id": number, "check": checked.check, "plugin_available":checked.artifact.is_some(),
-                "operations":trace.snapshot(), "can_retry": tests.can_test().is_ok() && number < MAX_TESTS,
+                "operations":trace.snapshot(), "can_retry":can_retry,
                 "interaction_attempted":tests.interaction_attempted
             });
             tests.attempts.push((analysis_bytes, checked));
@@ -218,11 +298,7 @@ fn prepare_trial(
     capture: &CapturedAnalysis,
 ) -> std::result::Result<(Artifact, Option<Map<String, Value>>), Review> {
     if analysis.status == Status::Blocked {
-        return Err(review(
-            None,
-            CheckStatus::Blocked,
-            "El análisis documentó un impedimento antes de generar la rutina.",
-        ));
+        return Err(blocked_review(analysis));
     }
     if !capture.inspected {
         return Err(review(
@@ -235,8 +311,12 @@ fn prepare_trial(
         .map_err(|error| review(None, CheckStatus::BuildFailed, error.to_string()))
 }
 
+fn blocked_review(analysis: &Analysis) -> Review {
+    review(None, CheckStatus::Blocked, &analysis.analysis)
+}
+
 impl Flow {
-    fn invoke(&self, mode: BrowserMode, prompt: &str) -> Result<crate::codex::CodexOutput> {
+    fn invoke(&self, mode: BrowserMode<'_>, prompt: &str) -> Result<crate::codex::CodexOutput> {
         Ok(self
             .codex
             .invoke(mode, prompt, &self.cancelled, self.start, &self.activity)?)
@@ -255,6 +335,17 @@ impl Flow {
             Err(review) => return review,
         };
         let origin = &capture.origin;
+        if let Some((expected_origin, name)) = self.codex.delegation()
+            && (origin != expected_origin
+                || artifact.functions.len() != 1
+                || artifact.functions[0].name != name)
+        {
+            return review(
+                None,
+                CheckStatus::BuildFailed,
+                "La candidata debe entregar únicamente la función y el origen delegados.",
+            );
+        }
         let Some(arguments) = arguments else {
             return review(
                 Some(artifact),
@@ -266,7 +357,7 @@ impl Flow {
             return review(Some(artifact), CheckStatus::NotRun, error.to_string());
         }
         self.activity
-            .record("Ca2Web", "Ejecutando la rutina con el navegador del banco");
+            .operational("Ca2Web", "Ejecutando la rutina con el navegador del banco");
         let source = artifact.functions[0]
             .implementation
             .as_deref()
@@ -278,7 +369,10 @@ impl Flow {
             source,
             arguments.clone(),
             context.with_shutdown(self.cancelled.clone()),
-            true,
+            runner::ExecutionOptions {
+                collect_evidence: true,
+                read_only: self.codex.delegation().is_some(),
+            },
             Some(trace),
         ) {
             Ok(result) => result,
@@ -300,7 +394,7 @@ impl Flow {
         }
         let mut matched_reference_rows = None;
         if let Some(plan) = &analysis.list_check {
-            self.activity.record(
+            self.activity.operational(
                 "Ca2Web",
                 "Comparando las filas con la referencia del análisis",
             );
@@ -311,6 +405,15 @@ impl Flow {
             let check = check_list(plan, reference.as_deref().map_err(String::as_str), actual);
             if check.status != CheckStatus::Match {
                 return review(Some(artifact), check.status, check.detail);
+            }
+            if let Some(selector) = &plan.empty_selector
+                && !observed_empty_state(selector, &capture.reads[selector], &result.observations)
+            {
+                return review(
+                    Some(artifact),
+                    CheckStatus::Inconclusive,
+                    "La ejecución no volvió a leer el aviso de lista vacía observado en el análisis.",
+                );
             }
             matched_reference_rows = Some(plan.rows.len());
         }
@@ -333,7 +436,7 @@ impl Flow {
             );
         }
         self.activity
-            .record("Ca2Web", "Comparando la respuesta real con el análisis");
+            .operational("Ca2Web", "Comparando la respuesta real con el análisis");
         let check_prompt = format!(
             "{}\n\nEvidencia de la prueba (JSON)\n{evidence}",
             CHECK_INSTRUCTIONS.trim()
@@ -356,16 +459,34 @@ impl Flow {
             Ok(check) => Review {
                 artifact: Some(artifact),
                 check,
+                trials: Vec::new(),
             },
             Err(error) => review(Some(artifact), CheckStatus::Inconclusive, error.to_string()),
         }
     }
 }
 
+fn observed_empty_state(selector: &str, expected: &str, observations: &[Value]) -> bool {
+    observations.iter().any(|observation| {
+        observation["method"] == "read"
+            && observation["arguments"]["selector"] == selector
+            && observation["response"]["data"]
+                .as_str()
+                .is_some_and(|text| text.split_whitespace().eq(expected.split_whitespace()))
+    })
+}
+
 fn reference_rows(
     plan: &ListCheck,
     reads: &BTreeMap<String, String>,
 ) -> std::result::Result<Vec<BTreeMap<String, String>>, String> {
+    if let Some(selector) = &plan.empty_selector {
+        return reads
+            .get(selector)
+            .filter(|text| !text.trim().is_empty())
+            .map(|_| Vec::new())
+            .ok_or_else(|| "Falta una lectura registrada del aviso de lista vacía.".into());
+    }
     let mut used = HashSet::new();
     let mut missing = 0;
     let mut repeated = 0;
@@ -424,6 +545,22 @@ fn check_list(
                     CheckStatus::Mismatch,
                     "La cantidad, el orden o los campos de la lista difieren de la referencia DOM.",
                 )
+            } else if expected.is_empty() {
+                if plan
+                    .continuation_pointer
+                    .as_ref()
+                    .is_some_and(|pointer| actual.pointer(pointer) != Some(&Value::Null))
+                {
+                    (
+                        CheckStatus::Mismatch,
+                        "La lista vacía debe devolver nulo en el campo de continuación declarado.",
+                    )
+                } else {
+                    (
+                        CheckStatus::Match,
+                        "La salida vacía coincide con el aviso de la vista observada.",
+                    )
+                }
             } else if let Some(pointer) = &plan.continuation_pointer {
                 if actual.pointer(pointer).is_none() {
                     (
@@ -460,6 +597,7 @@ fn looks_like_list(actual: &Value) -> bool {
 fn review(artifact: Option<Artifact>, status: CheckStatus, detail: impl Into<String>) -> Review {
     Review {
         artifact,
+        trials: Vec::new(),
         check: Check {
             status,
             detail: detail.into(),
@@ -567,7 +705,7 @@ mod tests {
     #[test]
     fn failed_read_can_be_retried_and_final_receipt_selects_the_tested_candidate() -> Result<()> {
         let trace = ActivityLog::default();
-        trace.record("Navegador", "browser.wait_for · falló · Plazo agotado");
+        trace.operational("Navegador", "browser.wait_for · falló · Plazo agotado");
         let mut tests = Tests::default();
         tests.attempts.push((
             b"primera".to_vec(),
@@ -586,6 +724,7 @@ mod tests {
         assert!(tests.can_test().is_err());
         assert!(tests.select(0).is_err());
         assert!(tests.select(4).is_err());
+        assert_eq!(tests.last_match(), Some(2));
         let (analysis, selected) = tests.select(2)?;
         assert_eq!(analysis, b"segunda");
         assert_eq!(selected.check.status, CheckStatus::Match);
@@ -595,7 +734,7 @@ mod tests {
     #[test]
     fn failed_interaction_blocks_further_automatic_tests() {
         let trace = ActivityLog::default();
-        trace.record("Navegador", "browser.click · falló · Plazo agotado");
+        trace.operational("Navegador", "browser.click · falló · Plazo agotado");
         let tests = Tests {
             interaction_attempted: interaction_was_attempted(&trace),
             ..Tests::default()
@@ -644,6 +783,40 @@ mod tests {
         let (_, _, analysis) = decode_submission(&serde_json::to_vec(&blocked)?)?;
         assert_eq!(analysis.status, Status::Blocked);
         Ok(())
+    }
+
+    #[test]
+    fn empty_list_requires_an_observed_empty_state() {
+        let plan: ListCheck = serde_json::from_value(json!({
+            "result_pointer": "/entries",
+            "continuation_pointer": "/next",
+            "empty_selector": ".empty:visible",
+            "rows": []
+        }))
+        .unwrap();
+        let selector = ".empty:visible";
+        let notice = "Lista vacía";
+        assert!(reference_rows(&plan, &BTreeMap::new()).is_err());
+        assert!(!observed_empty_state(selector, notice, &[]));
+        let observations = [json!({
+            "method": "read",
+            "arguments": {"selector": selector},
+            "response": {"data": notice}
+        })];
+        assert!(observed_empty_state(selector, notice, &observations));
+        assert!(!observed_empty_state(".other", notice, &observations));
+        let reference =
+            reference_rows(&plan, &BTreeMap::from([(selector.into(), notice.into())])).unwrap();
+        for (actual, expected) in [
+            (json!({"entries": [], "next": null}), CheckStatus::Match),
+            (json!({"entries": []}), CheckStatus::Mismatch),
+            (
+                json!({"entries": [{}], "next": null}),
+                CheckStatus::Mismatch,
+            ),
+        ] {
+            assert_eq!(check_list(&plan, Ok(&reference), &actual).status, expected);
+        }
     }
 
     #[test]

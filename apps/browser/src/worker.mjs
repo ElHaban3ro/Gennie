@@ -776,7 +776,9 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
       deferredScopes.delete(owner);
       scope = scopes.get(owner);
       if (scope) return;
-      if (!preserveVisibleScopes && context && !backgroundMode && !taskPages.size && !failurePage) await execute({ method: 'background' });
+      if (!preserveVisibleScopes && context && !backgroundMode && !taskPages.size && !scopes.size && !failurePage) {
+        await execute({ method: 'background' });
+      }
       try {
         if (!context) await open({ background: !preserveVisibleScopes, skipHomepage: preserveVisibleScopes, focus: false });
         const state = remember(await openAutomationPage(context, preserveVisibleScopes));
@@ -1151,12 +1153,14 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
         });
       }
       case 'screenshot': {
+        const url = page.url();
         if (request.full_page && (request.target || request.selector)) fail('invalid_arguments');
         if (request.full_page && await page.evaluate(() => document.documentElement.scrollHeight) > 50000) fail('image_limit');
         const options = { type: 'jpeg', quality: 65, scale: 'css', timeout: 8000 };
         const image = request.target || request.selector ? await (await target(state, request)).screenshot(options) : await page.screenshot({ ...options, fullPage: request.full_page ?? false });
+        if (page.url() !== url) fail('capture_navigation');
         if (image.length > 2 * 1024 * 1024) fail('image_limit');
-        return { page_id: state.id, ...(request.background_scope ? {} : { artifact: await artifact('screenshot', 'jpg', image) }), image: { data: image.toString('base64'), mime_type: 'image/jpeg' } };
+        return { page_id: state.id, url, ...(request.background_scope ? {} : { artifact: await artifact('screenshot', 'jpg', image) }), image: { data: image.toString('base64'), mime_type: 'image/jpeg' } };
       }
       case 'pdf': {
         const bytes = await page.pdf({ format: request.format || 'A4', printBackground: true, preferCSSPageSize: true, ...(request.page_ranges ? { pageRanges: request.page_ranges } : {}) });
@@ -1318,10 +1322,11 @@ function errorMessage(code, operation) {
     invalid_url: 'Usa una dirección HTTP/HTTPS válida, sin credenciales embebidas.',
     routine_origin: 'La pestaña o el enlace está fuera del origen declarado por la rutina.',
     stale_reference: 'La referencia ya no es válida. Obtén un browser_snapshot nuevo antes de actuar.',
+    capture_navigation: 'La página cambió durante la captura. Vuelve a capturar la vista.',
     missing_target: 'Indica target del último snapshot o un selector Playwright.',
     modal_pending: 'Hay un diálogo o selector de archivos pendiente. Consulta browser_dialog y resuélvelo con browser_dialog o browser_upload.',
     action_pending: 'La acción anterior sigue pendiente; comprueba el diálogo antes de repetirla.',
-    task_active: 'Otra construcción está usando el navegador. Espera a que termine antes de reanudar este trabajo.',
+    task_active: 'Hay trabajo web en curso. Espera a que termine para cambiar el modo del navegador.',
     unsupported_restore: 'Hay una pestaña visible que no se puede restaurar de forma segura. Ciérrala antes de continuar con el navegador en segundo plano.',
     session_restore_failed: 'No se pudo preservar o restaurar la sesión visible de Gennie Web. Comprueba la ventana antes de continuar.',
     restore_navigation_failed: 'Se reabrió la ventana, pero una o más pestañas no terminaron de cargar. Compruébalas antes de continuar.',
