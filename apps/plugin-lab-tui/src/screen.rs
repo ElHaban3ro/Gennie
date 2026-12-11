@@ -1057,6 +1057,19 @@ fn ca2web_text(analysis: &Ca2WebAnalysis) -> String {
             function.pagination
         );
     }
+    if !analysis.suggestions.is_empty() {
+        text.push_str("\n\nHallazgos adicionales");
+        for suggestion in &analysis.suggestions {
+            let _ = write!(
+                text,
+                "\n- {} · {}\n  {}\n  Evidencia · {}",
+                suggestion.kind.label(),
+                suggestion.title,
+                suggestion.benefit,
+                suggestion.evidence
+            );
+        }
+    }
     for (title, items) in [
         ("Contexto relevante", &analysis.context),
         ("Recorrido humano propuesto", &analysis.navigation),

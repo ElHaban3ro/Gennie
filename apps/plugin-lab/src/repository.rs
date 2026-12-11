@@ -927,7 +927,9 @@ mod tests {
         )?;
         let run = lab.run(id)?;
         assert_eq!(run.method, Method::Ca2Web);
-        assert_eq!(run.analysis.unwrap().function.unwrap().name, "listar");
+        let analysis = run.analysis.unwrap();
+        assert_eq!(analysis.function.unwrap().name, "listar");
+        assert!(analysis.suggestions.is_empty());
         assert!(run.plugin.is_none() && lab.plugins()?.is_empty());
         assert!(lab.artifact(id).is_err());
         assert!(lab.tasks()?[0].latest_ca2web.is_some());
@@ -935,11 +937,19 @@ mod tests {
         let ordinary = generated();
         let mut artifact = bundle::decode(&ordinary.outcome.unwrap())?;
         artifact.functions[0].verified = true;
+        let mut with_suggestions = data;
+        with_suggestions["suggestions"] = serde_json::json!([
+            {"kind":"field","title":"Disponibilidad","benefit":"Comparar opciones vigentes",
+                "evidence":"La fila muestra un indicador de disponibilidad"},
+            {"kind":"function","title":"Incompleta"},
+            {"kind":"function","title":"Filtrar resultados","benefit":"Consultar un subconjunto",
+                "evidence":"Hay un formulario de filtros en la vista"}
+        ]);
         let generated_id = lab.record(
             lab.prepare(task.id, task.revision)?,
             Generation {
                 method: Method::Ca2Web,
-                outcome: Ok(serde_json::to_vec(&data)?),
+                outcome: Ok(serde_json::to_vec(&with_suggestions)?),
                 ca2web: Some(ca2web::Review {
                     artifact: Some(artifact),
                     check: gennie_ca2web::Check {
@@ -951,7 +961,11 @@ mod tests {
             },
         )?;
         let run = lab.run(generated_id)?;
-        assert!(run.plugin.is_some() && run.analysis.is_some());
+        assert!(run.plugin.is_some());
+        let analysis = run.analysis.unwrap();
+        assert_eq!(analysis.function.unwrap().output_fields, ["hora"]);
+        assert_eq!(analysis.suggestions.len(), 2);
+        assert_eq!(analysis.suggestions[0].title, "Disponibilidad");
         assert_eq!(run.check.unwrap().status, gennie_ca2web::CheckStatus::Match);
         let history = lab.history(task.id)?;
         assert_eq!(

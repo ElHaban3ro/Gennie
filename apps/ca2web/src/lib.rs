@@ -1,6 +1,6 @@
 //! Contrato de la primera fase de Ca2Web. La orquestación vive en el banco.
 use gennie_core::Result;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 pub const INSTRUCTIONS: &str = include_str!("analysis-prompt.txt");
@@ -24,6 +24,64 @@ pub struct Analysis {
     pub uncertainties: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_check: Option<ListCheck>,
+    #[serde(
+        default,
+        deserialize_with = "read_suggestions",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub suggestions: Vec<Suggestion>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suggestion {
+    pub kind: SuggestionKind,
+    pub title: String,
+    pub benefit: String,
+    pub evidence: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuggestionKind {
+    Field,
+    Function,
+}
+
+impl SuggestionKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Field => "Dato opcional",
+            Self::Function => "Función posible",
+        }
+    }
+}
+
+fn read_suggestions<'de, D: Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Vec<Suggestion>, D::Error> {
+    let value = serde_json::Value::deserialize(input)?;
+    let serde_json::Value::Array(items) = value else {
+        return Ok(Vec::new());
+    };
+    Ok(items
+        .into_iter()
+        .filter_map(|item| serde_json::from_value::<Suggestion>(item).ok())
+        .filter(|suggestion| {
+            [
+                (&suggestion.title, 100),
+                (&suggestion.benefit, 240),
+                (&suggestion.evidence, 240),
+            ]
+            .into_iter()
+            .all(|(text, max)| {
+                !text.trim().is_empty()
+                    && text.chars().count() <= max
+                    && !text.chars().any(char::is_control)
+            })
+        })
+        .take(3)
+        .collect())
 }
 
 /// Lecturas de referencia de la vista capturada, en orden visual.
