@@ -77,10 +77,9 @@ pub struct Codex {
     browser: Browser,
 }
 
-#[derive(Clone, Copy)]
 pub(crate) enum BrowserMode {
     Exploration,
-    Analysis,
+    Analysis(crate::browser::WebSession),
     Disabled,
 }
 
@@ -161,21 +160,22 @@ impl Codex {
         if start.elapsed() >= TIME_LIMIT {
             return Err(io::Error::other("Codex superó el límite de 5 minutos"));
         }
-        let web = if matches!(mode, BrowserMode::Disabled) {
-            None
-        } else {
-            self.browser
-                .check_runtime()
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            let web = if matches!(mode, BrowserMode::Analysis) {
-                self.browser.serve_analysis(activity)
-            } else {
-                self.browser.serve(activity)
+        let exploration = matches!(&mode, BrowserMode::Exploration);
+        let web = match mode {
+            BrowserMode::Disabled => None,
+            BrowserMode::Analysis(web) => Some(web),
+            BrowserMode::Exploration => {
+                self.browser
+                    .check_runtime()
+                    .map_err(|error| io::Error::other(error.to_string()))?;
+                Some(self.browser.serve(activity).map_err(|_| {
+                    io::Error::other("No se pudo iniciar el MCP de navegador del banco")
+                })?)
             }
-            .map_err(|_| io::Error::other("No se pudo iniciar el MCP de navegador del banco"))?;
-            activity.record("Banco", "Preparó el MCP lab_browser");
-            Some(web)
         };
+        if web.is_some() {
+            activity.record("Banco", "Preparó el MCP lab_browser");
+        }
         let mut child = Command::new("codex");
         child
             .current_dir(&scratch.0)
@@ -244,12 +244,7 @@ impl Codex {
         let capture = web
             .as_ref()
             .and_then(crate::browser::WebSession::captured_analysis);
-        if matches!(mode, BrowserMode::Analysis) && capture.is_none() {
-            return Err(io::Error::other(
-                "Ca2Web terminó sin una captura de la página de destino",
-            ));
-        }
-        if matches!(mode, BrowserMode::Exploration) {
+        if exploration {
             activity.record("Banco", "Recibiendo el manifiesto del candidato");
         }
         let mut data = Vec::new();

@@ -1,23 +1,57 @@
 use crate::{
     ActivityLog, Artifact, Codex, Generation, Method, Result,
-    browser::CapturedAnalysis,
+    browser::{CapturedAnalysis, VisualEvidence},
     bundle,
     codex::{BrowserMode, ca2web_prompt},
     runner,
 };
 use gennie_ca2web::{Analysis, CHECK_INSTRUCTIONS, Check, CheckStatus, ListCheck, Status};
-use gennie_mcp::CallContext;
+use gennie_mcp::{CallContext, ContextTool};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Instant,
 };
 
 pub(crate) struct Review {
     pub artifact: Option<Artifact>,
     pub check: Check,
+}
+
+const MAX_TESTS: usize = 3;
+
+#[derive(Default)]
+struct Tests {
+    attempts: Vec<(Vec<u8>, Review)>,
+    interaction_attempted: bool,
+}
+
+impl Tests {
+    fn can_test(&self) -> Result<()> {
+        if self.interaction_attempted {
+            return Err("La prueba anterior intentó una interacción. Continúa el diagnóstico sin volver a ejecutarla automáticamente.".into());
+        }
+        if self.attempts.len() >= MAX_TESTS {
+            return Err("Ca2Web agotó las pruebas de este intento".into());
+        }
+        Ok(())
+    }
+
+    fn select(&mut self, test_id: usize) -> Result<(Vec<u8>, Review)> {
+        let index = test_id
+            .checked_sub(1)
+            .filter(|index| *index < self.attempts.len())
+            .ok_or("La entrega no identifica una prueba de este intento")?;
+        Ok(self.attempts.swap_remove(index))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TestReceipt {
+    test_id: usize,
 }
 
 #[derive(Deserialize)]
@@ -38,50 +72,174 @@ pub(crate) fn generate(
     activity: &ActivityLog,
 ) -> Generation {
     let flow = Flow {
-        codex,
-        request,
+        codex: codex.clone(),
+        request: request.into(),
         cancelled,
-        activity,
+        activity: activity.clone(),
         start: Instant::now(),
     };
-    let mut full_prompt = ca2web_prompt(common, request);
+    let full_prompt = ca2web_prompt(common, request);
     activity.record(
         "Ca2Web",
         "Analizando la vista y generando el JavaScript en la misma sesión",
     );
-    let mut review = None;
-    let outcome = flow
-        .invoke(BrowserMode::Analysis, &full_prompt)
-        .and_then(|output| {
-            let (submission, analysis_bytes, analysis) = decode_submission(&output.data)?;
-            let capture = output.capture.ok_or("Falta la captura de Ca2Web")?;
-            review = Some(flow.complete(submission, &analysis, &capture, &mut full_prompt));
-            Ok(analysis_bytes)
-        })
-        .map_err(|error| error.to_string());
+    let mut selected_review = None;
+    let tests = Arc::new(Mutex::new(Tests::default()));
+    let outcome = (|| -> Result<_> {
+        codex.browser().check_runtime()?;
+        let web = codex.browser().serve_analysis(activity, |capture| {
+            trial_tool(flow.clone(), capture, tests.clone())
+        })?;
+        let output = flow.invoke(BrowserMode::Analysis(web), &full_prompt)?;
+        let (analysis_bytes, selected) =
+            if let Ok(receipt) = serde_json::from_slice::<TestReceipt>(&output.data) {
+                tests
+                    .lock()
+                    .map_err(|_| "Estado de pruebas de Ca2Web inválido")?
+                    .select(receipt.test_id)?
+            } else {
+                let (submission, analysis_bytes, analysis) = decode_submission(&output.data)?;
+                let capture = output.capture.ok_or("Falta la captura de Ca2Web")?;
+                (
+                    analysis_bytes,
+                    match prepare_trial(submission, &analysis, &capture) {
+                        Ok((artifact, _)) => review(
+                            Some(artifact),
+                            CheckStatus::NotRun,
+                            "La candidata final no se probó durante la sesión.",
+                        ),
+                        Err(check) => check,
+                    },
+                )
+            };
+        selected_review = Some(selected);
+        Ok(analysis_bytes)
+    })()
+    .map_err(|error| error.to_string());
     Generation {
         method: Method::Ca2Web,
         model: codex.model().into(),
         duration_ms: i64::try_from(flow.start.elapsed().as_millis()).unwrap_or(i64::MAX),
         full_prompt,
         outcome,
-        ca2web: review,
+        ca2web: selected_review,
     }
 }
 
-struct Flow<'a> {
-    codex: &'a Codex,
-    request: &'a str,
+#[derive(Clone)]
+struct Flow {
+    codex: Codex,
+    request: String,
     cancelled: Arc<AtomicBool>,
-    activity: &'a ActivityLog,
+    activity: ActivityLog,
     start: Instant,
 }
 
-impl Flow<'_> {
+fn trial_tool(
+    flow: Flow,
+    evidence: Arc<Mutex<VisualEvidence>>,
+    tests: Arc<Mutex<Tests>>,
+) -> ContextTool {
+    ContextTool {
+        definition: json!({
+            "name":"ca2web_test",
+            "description":"Prueba el JavaScript candidato en una pestaña nueva. Devuelve un identificador de prueba, el veredicto y la evidencia para corregirlo en esta sesión.",
+            "inputSchema":{
+                "type":"object",
+                "properties":{
+                    "analysis":{"type":"object"},
+                    "bundle":{"type":"object"},
+                    "arguments":{"anyOf":[{"type":"object"},{"type":"null"}]}
+                },
+                "required":["analysis","bundle","arguments"],
+                "additionalProperties":false
+            }
+        }),
+        call: Box::new(move |payload, context| {
+            context.check()?;
+            let (submission, analysis_bytes, analysis) =
+                decode_submission(&serde_json::to_vec(&payload)?)?;
+            let mut tests = tests
+                .lock()
+                .map_err(|_| "Estado de pruebas de Ca2Web inválido")?;
+            tests.can_test()?;
+            let capture = evidence
+                .lock()
+                .map_err(|_| "Estado de captura inválido")?
+                .capture()
+                .ok_or("Captura la vista de destino antes de probar")?;
+            let trace = ActivityLog::default();
+            let number = tests.attempts.len() + 1;
+            flow.activity
+                .record("Ca2Web", format!("Prueba {number} de {MAX_TESTS}"));
+            let checked = flow.complete(submission, &analysis, &capture, context, &trace);
+            tests.interaction_attempted = interaction_was_attempted(&trace);
+            if let Ok(mut evidence) = evidence.lock() {
+                evidence.renew_inspection_budget();
+            }
+            flow.activity.record(
+                "Ca2Web",
+                format!("Prueba {number} · {}", checked.check.status.label()),
+            );
+            let feedback = json!({
+                "test_id": number, "check": checked.check, "plugin_available":checked.artifact.is_some(),
+                "operations":trace.snapshot(), "can_retry": tests.can_test().is_ok() && number < MAX_TESTS,
+                "interaction_attempted":tests.interaction_attempted
+            });
+            tests.attempts.push((analysis_bytes, checked));
+            Ok(feedback)
+        }),
+    }
+}
+
+fn interaction_was_attempted(trace: &ActivityLog) -> bool {
+    trace.snapshot().iter().any(|entry| {
+        entry.source == "Navegador"
+            && !matches!(
+                entry.message.split(" · ").next(),
+                Some(
+                    "browser.navigate"
+                        | "browser.read"
+                        | "browser.snapshot"
+                        | "browser.find"
+                        | "browser.wait_for"
+                        | "browser.tabs"
+                        | "browser.history"
+                        | "browser.follow"
+                        | "browser.scroll"
+                )
+            )
+    })
+}
+
+fn prepare_trial(
+    submission: Submission,
+    analysis: &Analysis,
+    capture: &CapturedAnalysis,
+) -> std::result::Result<(Artifact, Option<Map<String, Value>>), Review> {
+    if analysis.status == Status::Blocked {
+        return Err(review(
+            None,
+            CheckStatus::Blocked,
+            "El análisis documentó un impedimento antes de generar la rutina.",
+        ));
+    }
+    if !capture.inspected {
+        return Err(review(
+            None,
+            CheckStatus::NotRun,
+            "La vista se capturó, pero el análisis no confirmó ningún elemento del DOM.",
+        ));
+    }
+    decode_draft(submission, analysis, &capture.origin)
+        .map_err(|error| review(None, CheckStatus::BuildFailed, error.to_string()))
+}
+
+impl Flow {
     fn invoke(&self, mode: BrowserMode, prompt: &str) -> Result<crate::codex::CodexOutput> {
         Ok(self
             .codex
-            .invoke(mode, prompt, &self.cancelled, self.start, self.activity)?)
+            .invoke(mode, prompt, &self.cancelled, self.start, &self.activity)?)
     }
 
     fn complete(
@@ -89,33 +247,14 @@ impl Flow<'_> {
         submission: Submission,
         analysis: &Analysis,
         capture: &CapturedAnalysis,
-        full_prompt: &mut String,
+        context: CallContext,
+        trace: &ActivityLog,
     ) -> Review {
-        if analysis.status == Status::Blocked {
-            return review(
-                None,
-                CheckStatus::Blocked,
-                "El análisis documentó un impedimento antes de generar la rutina.",
-            );
-        }
-        if !capture.inspected {
-            return review(
-                None,
-                CheckStatus::NotRun,
-                "La vista se capturó, pero el análisis no confirmó ningún elemento del DOM.",
-            );
-        }
-        let origin = &capture.origin;
-        let reference = analysis
-            .list_check
-            .as_ref()
-            .and_then(|plan| reference_rows(plan, &capture.reads));
-        let built = decode_draft(submission, analysis, origin);
-        let (mut artifact, arguments) = match built {
-            Ok(draft) => draft,
-            Err(error) => return review(None, CheckStatus::BuildFailed, error.to_string()),
+        let (mut artifact, arguments) = match prepare_trial(submission, analysis, capture) {
+            Ok(candidate) => candidate,
+            Err(review) => return review,
         };
-
+        let origin = &capture.origin;
         let Some(arguments) = arguments else {
             return review(
                 Some(artifact),
@@ -132,16 +271,15 @@ impl Flow<'_> {
             .implementation
             .as_deref()
             .expect("Implementación validada");
-        let context = CallContext::default().with_shutdown(self.cancelled.clone());
         let arguments = Value::Object(arguments);
         let result = match runner::execute(
             self.codex.browser(),
             origin,
             source,
             arguments.clone(),
-            context,
+            context.with_shutdown(self.cancelled.clone()),
             true,
-            None,
+            Some(trace),
         ) {
             Ok(result) => result,
             Err(error) => {
@@ -157,6 +295,7 @@ impl Flow<'_> {
         if let Ok(preview) = serde_json::to_string_pretty(actual)
             && preview.len() <= 4096
         {
+            trace.report("Resultado de prueba", preview.clone());
             self.activity.report("Resultado real de la prueba", preview);
         }
         let mut matched_reference_rows = None;
@@ -165,6 +304,7 @@ impl Flow<'_> {
                 "Ca2Web",
                 "Comparando las filas con la referencia del análisis",
             );
+            let reference = reference_rows(plan, &capture.reads);
             let check = check_list(plan, reference.as_deref(), actual);
             if check.status != CheckStatus::Match {
                 return review(Some(artifact), check.status, check.detail);
@@ -195,8 +335,6 @@ impl Flow<'_> {
             "{}\n\nEvidencia de la prueba (JSON)\n{evidence}",
             CHECK_INSTRUCTIONS.trim()
         );
-        full_prompt.push_str("\n\n");
-        full_prompt.push_str(CHECK_INSTRUCTIONS.trim());
         match self
             .invoke(BrowserMode::Disabled, &check_prompt)
             .and_then(|output| gennie_ca2web::decode_check(&output.data))
@@ -409,6 +547,45 @@ fn validate_arguments(artifact: &Artifact, arguments: &Map<String, Value>) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_read_can_be_retried_and_final_receipt_selects_the_tested_candidate() -> Result<()> {
+        let trace = ActivityLog::default();
+        trace.record("Navegador", "browser.wait_for · falló · Plazo agotado");
+        let mut tests = Tests::default();
+        tests.attempts.push((
+            b"primera".to_vec(),
+            review(None, CheckStatus::ExecutionFailed, "Plazo agotado"),
+        ));
+        tests.interaction_attempted = interaction_was_attempted(&trace);
+        tests.can_test()?;
+        tests.attempts.push((
+            b"segunda".to_vec(),
+            review(None, CheckStatus::Match, "Coincide"),
+        ));
+        tests.attempts.push((
+            b"tercera".to_vec(),
+            review(None, CheckStatus::Mismatch, "Resultado distinto"),
+        ));
+        assert!(tests.can_test().is_err());
+        assert!(tests.select(0).is_err());
+        assert!(tests.select(4).is_err());
+        let (analysis, selected) = tests.select(2)?;
+        assert_eq!(analysis, b"segunda");
+        assert_eq!(selected.check.status, CheckStatus::Match);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_interaction_blocks_further_automatic_tests() {
+        let trace = ActivityLog::default();
+        trace.record("Navegador", "browser.click · falló · Plazo agotado");
+        let tests = Tests {
+            interaction_attempted: interaction_was_attempted(&trace),
+            ..Tests::default()
+        };
+        assert!(tests.can_test().is_err());
+    }
 
     #[test]
     fn single_submission_keeps_the_analysis_separate_from_the_validated_routine() -> Result<()> {

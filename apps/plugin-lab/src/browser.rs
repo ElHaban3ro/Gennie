@@ -39,11 +39,12 @@ const ANALYSIS_TOOLS: &[&str] = &[
     "browser_screenshot",
     "browser_find",
     "browser_read",
+    "browser_tabs",
 ];
 const MAX_DOM_CALLS: usize = 20;
 
 #[derive(Default)]
-struct VisualEvidence {
+pub(crate) struct VisualEvidence {
     url: Option<String>,
     page_id: Option<String>,
     captured: bool,
@@ -106,8 +107,14 @@ impl Browser {
         self.serve_scoped(activity, EXPLORATION_TOOLS, None, extra)
     }
 
-    pub(crate) fn serve_analysis(&self, activity: &ActivityLog) -> crate::Result<WebSession> {
-        self.serve_scoped(activity, ANALYSIS_TOOLS, Some(Arc::default()), [])
+    pub(crate) fn serve_analysis(
+        &self,
+        activity: &ActivityLog,
+        test: impl FnOnce(Arc<Mutex<VisualEvidence>>) -> ContextTool,
+    ) -> crate::Result<WebSession> {
+        let evidence = Arc::default();
+        let tool = test(Arc::clone(&evidence));
+        self.serve_scoped(activity, ANALYSIS_TOOLS, Some(evidence), [tool])
     }
 
     fn serve_scoped(
@@ -150,8 +157,12 @@ impl Browser {
         });
         registry.register(
             tools
-                .chain(extra)
-                .map(|tool| monitored(tool, activity.clone(), evidence.clone())),
+                .map(|tool| monitored(tool, activity.clone(), evidence.clone()))
+                .chain(
+                    extra
+                        .into_iter()
+                        .map(|tool| monitored(tool, activity.clone(), None)),
+                ),
         )?;
         let server = Server::start(registry, &std::env::current_exe()?)?;
         Ok(WebSession {
@@ -238,7 +249,18 @@ fn monitored(
                     arguments["limit"] = json!(5);
                 }
             }
+            let changes_tab = name == "browser_tabs"
+                && matches!(
+                    arguments["action"].as_str(),
+                    Some("create" | "select" | "close")
+                );
             let reply = call(arguments, context);
+            if changes_tab && reply.is_ok() {
+                *evidence = VisualEvidence {
+                    dom_calls: evidence.dom_calls,
+                    ..Default::default()
+                };
+            }
             if let Ok(value) = &reply
                 && name == "browser_navigate"
             {
@@ -296,18 +318,7 @@ pub(crate) struct WebSession {
 
 impl WebSession {
     pub fn captured_analysis(&self) -> Option<CapturedAnalysis> {
-        self.evidence.as_ref().and_then(|evidence| {
-            let state = evidence.lock().ok()?;
-            let url = state.url.as_deref().filter(|_| state.captured)?;
-            let (scheme, tail) = url.split_once("://")?;
-            let host = tail.split(['/', '?', '#']).next()?;
-            let origin = format!("{scheme}://{host}");
-            crate::bundle::valid_origin(&origin).then(|| CapturedAnalysis {
-                origin,
-                inspected: state.inspected,
-                reads: state.reads.clone(),
-            })
-        })
+        self.evidence.as_ref()?.lock().ok()?.capture()
     }
 
     pub fn launch(&self) -> gennie_mcp::Launch {
@@ -316,6 +327,24 @@ impl WebSession {
 
     pub fn config(&self) -> crate::Result<String> {
         self.server.launch().config_for("lab_browser")
+    }
+}
+
+impl VisualEvidence {
+    pub(crate) fn renew_inspection_budget(&mut self) {
+        self.dom_calls = 0;
+    }
+
+    pub(crate) fn capture(&self) -> Option<CapturedAnalysis> {
+        let url = self.url.as_deref().filter(|_| self.captured)?;
+        let (scheme, tail) = url.split_once("://")?;
+        let host = tail.split(['/', '?', '#']).next()?;
+        let origin = format!("{scheme}://{host}");
+        crate::bundle::valid_origin(&origin).then(|| CapturedAnalysis {
+            origin,
+            inspected: self.inspected,
+            reads: self.reads.clone(),
+        })
     }
 }
 
@@ -357,6 +386,7 @@ mod tests {
             assert_eq!(args["max_chars"], 1024);
             Ok(json!({"page_id":"1","url":"https://example.test/list","data":"Asunto sintético"}))
         });
+        let tabs = tool("browser_tabs", |_| Ok(json!({"page_id":"2"})));
         let url = json!({"url":"https://example.test/list"});
         let cell = json!({"selector":".row .subject"});
         assert!(read(cell.clone(), Default::default()).is_err());
@@ -378,6 +408,11 @@ mod tests {
         )?;
         assert!(read(cell, Default::default()).is_err());
         assert!(evidence.lock().unwrap().reads.is_empty());
+        screenshot(json!({}), Default::default())?;
+        tabs(json!({"action":"list"}), Default::default())?;
+        assert!(evidence.lock().unwrap().capture().is_some());
+        tabs(json!({"action":"create"}), Default::default())?;
+        assert!(evidence.lock().unwrap().capture().is_none());
         Ok(())
     }
 }
