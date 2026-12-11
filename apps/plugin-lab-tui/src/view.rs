@@ -21,6 +21,8 @@ const RUN_ALL_BUTTON: &str = "[ S Ejecutar todos ]";
 const CA2WEB_BUTTON: &str = "[ C Ejecutar Ca2Web ]";
 const TEST_ALL_BUTTON: &str = "[ T Probar todos ]";
 const TEST_BATCHES_BUTTON: &str = "[ T Probar lotes ]";
+const COMPACT_METHOD_WIDTH: u16 = 13;
+const FULL_METHOD_WIDTH: u16 = 20;
 
 pub fn test_all_button(area: Rect) -> Rect {
     if area.width < 58 || area.height < 20 {
@@ -143,7 +145,7 @@ pub fn draw(frame: &mut Frame, screen: &mut Screen, message: &str, model: &str) 
                     ca2web_button(area),
                 );
             }
-            let compact = area.width < 74;
+            let compact = area.width < 88;
             let rows = tasks.iter().map(|task| {
                 Row::new([
                     Cell::from(task.title.as_str()),
@@ -155,16 +157,16 @@ pub fn draw(frame: &mut Frame, screen: &mut Screen, message: &str, model: &str) 
             let widths = if compact {
                 [
                     Constraint::Min(7),
-                    Constraint::Length(13),
-                    Constraint::Length(13),
-                    Constraint::Length(13),
+                    Constraint::Length(COMPACT_METHOD_WIDTH),
+                    Constraint::Length(COMPACT_METHOD_WIDTH),
+                    Constraint::Length(COMPACT_METHOD_WIDTH),
                 ]
             } else {
                 [
                     Constraint::Min(12),
-                    Constraint::Length(19),
-                    Constraint::Length(14),
-                    Constraint::Length(14),
+                    Constraint::Length(FULL_METHOD_WIDTH),
+                    Constraint::Length(FULL_METHOD_WIDTH),
+                    Constraint::Length(FULL_METHOD_WIDTH),
                 ]
             };
             let table = table(
@@ -1139,11 +1141,19 @@ fn attempt_cell(attempt: Option<&Attempt>, compact: bool, success: (&str, &str))
             "No se pudo ejecutar"
         })
         .fg(Color::LightRed),
-        Some(attempt) => Cell::from(format!(
-            "{} · {}",
-            if compact { success.1 } else { success.0 },
-            elapsed(attempt.duration_ms)
-        )),
+        Some(attempt) => {
+            let time = elapsed(attempt.duration_ms);
+            let (text, width) = if compact {
+                (format!("{} {time}", success.1), COMPACT_METHOD_WIDTH)
+            } else {
+                (format!("{} · {time}", success.0), FULL_METHOD_WIDTH)
+            };
+            Cell::from(if text.chars().count() <= usize::from(width) {
+                text
+            } else {
+                time
+            })
+        }
         None => Cell::from("Sin ejecutar").fg(MUTED),
     }
 }
@@ -1245,5 +1255,50 @@ fn field(frame: &mut Frame, area: Rect, label: &str, field: &Field, active: bool
             inner.x + u16::try_from(column - horizontal).unwrap_or(0),
             inner.y + u16::try_from(line - vertical).unwrap_or(0),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gennie_plugin_lab::Task;
+    use ratatui::{Terminal, backend::TestBackend, widgets::TableState};
+
+    #[test]
+    fn task_table_keeps_all_elapsed_times_visible() -> Result<(), std::convert::Infallible> {
+        let attempt = |duration_ms| {
+            Some(Attempt {
+                model: "fixture".into(),
+                duration_ms,
+                failure: None,
+            })
+        };
+        for width in [58, 74, 87, 88, 160] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 20))?;
+            let mut screen = Screen::Tasks(
+                vec![Task {
+                    id: 1,
+                    revision: 1,
+                    title: "Seguimiento".into(),
+                    prompt: String::new(),
+                    latest: attempt(138_100),
+                    latest_gennie: attempt(117_600),
+                    latest_ca2web: attempt(95_400),
+                }],
+                TableState::default().with_selected(Some(0)),
+            );
+            terminal.draw(|frame| draw(frame, &mut screen, "", "fixture"))?;
+            let text = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect::<String>();
+            for time in ["138.1 s", "117.6 s", "95.4 s"] {
+                assert!(text.contains(time), "Falta {time} para un ancho de {width}");
+            }
+        }
+        Ok(())
     }
 }
