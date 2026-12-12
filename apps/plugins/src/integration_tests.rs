@@ -154,6 +154,37 @@ impl BuildJournal for Journal {
         Ok(())
     }
 }
+#[test]
+fn empty_boss_queue_does_not_compete_with_manual_javascript() {
+    let db = Database::memory().unwrap();
+    db.migrate("plugins", MIGRATIONS).unwrap();
+    let module = PluginsModule::new(
+        db,
+        gennie_browser::Controller::new(PathBuf::new()),
+        Arc::new(Journal::default()),
+        AgentSettings::shared(Arc::new(|| Ok(Settings::default()))),
+        PathBuf::new(),
+        PathBuf::new(),
+    )
+    .without_legacy_web();
+    let controller = module.controller();
+    // El aviso inicial también se envía cuando no hay encargos pendientes.
+    let manual = controller.0.script_execution.lock().unwrap();
+    let (wake, receiver) = std::sync::mpsc::sync_channel(1);
+    let (done, finished) = std::sync::mpsc::channel();
+    let employee = controller.clone();
+    let worker = std::thread::spawn(move || {
+        crate::boss::worker(employee, receiver);
+        done.send(()).unwrap();
+    });
+    wake.send(()).unwrap();
+    drop(wake);
+    let idle = finished.recv_timeout(Duration::from_secs(1));
+    drop(manual);
+    worker.join().unwrap();
+    idle.expect("La cola vacía intentó reservar la ejecución de JavaScript");
+}
+
 struct Fixture {
     root: PathBuf,
     stop: Arc<AtomicBool>,

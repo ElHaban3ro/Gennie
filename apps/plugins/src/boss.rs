@@ -529,6 +529,18 @@ fn finish_job(
 pub(crate) fn worker(controller: Controller, wake: std::sync::mpsc::Receiver<()>) {
     while wake.recv().is_ok() {
         while !controller.0.stopping.load(Ordering::Acquire) {
+            // Un aviso de arranque o duplicado no debe bloquear una creación manual.
+            // La reserva atómica se mantiene después de obtener la exclusión.
+            let pending = controller.0.store.0.with_connection(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM plugin_boss_jobs WHERE status='queued')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            });
+            if !matches!(pending, Ok(true)) {
+                break;
+            }
             let Ok(_execution) = controller.0.script_execution.lock() else {
                 return;
             };
