@@ -354,6 +354,17 @@ fn monitored(
         .as_str()
         .unwrap_or("herramienta")
         .to_owned();
+    if evidence.is_some() && name == "browser_read" {
+        tool.definition["description"] = json!(
+            "Comprueba texto puntual de la pestaña capturada con un selector del documento principal. Para obtener direcciones de enlaces usa el modo links en el JavaScript de la rutina."
+        );
+        let schema = &mut tool.definition["inputSchema"];
+        schema["required"] = json!(["selector"]);
+        if let Some(properties) = schema["properties"].as_object_mut() {
+            properties.retain(|key, _| matches!(key.as_str(), "page_id" | "selector" | "mode"));
+            properties.insert("mode".into(), json!({"type":"string","enum":["text"]}));
+        }
+    }
     let call = tool.call;
     tool.call = Box::new(move |mut arguments, context| {
         activity.operational("MCP lab_browser", format!("Llamó a {name}"));
@@ -400,9 +411,8 @@ fn monitored(
                     );
                 }
                 if evidence.dom_calls >= MAX_DOM_CALLS {
-                    return Err("Ca2Web agotó las comprobaciones DOM de este análisis".into());
+                    return Err("Ca2Web agotó las comprobaciones DOM de este análisis. Usa la evidencia recogida para construir y probar, o indica qué impide completar la función. Abrir otra pestaña no renueva el límite.".into());
                 }
-                evidence.dom_calls += 1;
                 if arguments.get("page_id").is_some()
                     && arguments["page_id"].as_str() != evidence.page_id.as_deref()
                 {
@@ -417,7 +427,8 @@ fn monitored(
                             .ok_or("Usa un selector puntual para browser_read")?
                             .to_owned(),
                     );
-                    if arguments.get("frame_id").is_some()
+                    if arguments.get("target").is_some()
+                        || arguments.get("frame_id").is_some()
                         || arguments["mode"]
                             .as_str()
                             .is_some_and(|mode| mode != "text")
@@ -427,6 +438,14 @@ fn monitored(
                     arguments["max_chars"] = json!(1024);
                 } else {
                     arguments["limit"] = json!(5);
+                }
+                // Los rechazos previos al envío no son consultas al DOM.
+                evidence.dom_calls += 1;
+                if evidence.dom_calls == MAX_DOM_CALLS {
+                    activity.operational(
+                        "Ca2Web",
+                        "Límite de inspección alcanzado. Siguiente paso: preparar una prueba con la evidencia disponible o explicar el bloqueo",
+                    );
                 }
             }
             let changes_tab = name == "browser_tabs"
@@ -467,6 +486,12 @@ fn monitored(
             if let Ok(value) = &mut reply
                 && inspect
             {
+                if let Some(fields) = value.as_object_mut() {
+                    fields.insert(
+                        "ca2web_dom_remaining".into(),
+                        json!(MAX_DOM_CALLS - evidence.dom_calls),
+                    );
+                }
                 if let Some(selector) = read_selector {
                     let registered = evidence.record_read(selector, value);
                     if let Err(reason) = registered {
@@ -687,15 +712,58 @@ mod tests {
     }
 
     #[test]
+    fn analysis_only_offers_text_reads_and_reserves_dom_calls_for_the_browser() {
+        let browser = Controller::new(PathBuf::new());
+        let make_tool = |evidence| {
+            let read = gennie_browser::scoped_contextual_tools(
+                browser.clone(),
+                Arc::new(|| Ok(Some("test".into()))),
+            )
+            .into_iter()
+            .find(|t| t.definition["name"] == "browser_read")
+            .unwrap();
+            monitored(read, ActivityLog::default(), evidence)
+        };
+        let state = Arc::new(Mutex::new(VisualEvidence {
+            url: Some("https://example.test/".into()),
+            page_id: Some("1".into()),
+            captured: true,
+            ..Default::default()
+        }));
+        let tool = make_tool(Some(state.clone()));
+        for args in [
+            json!({"selector":"a","mode":"links"}),
+            json!({"target":"ref"}),
+            json!({"selector":"a","page_id":"2"}),
+        ] {
+            assert!((tool.call)(args, Default::default()).is_err());
+        }
+        assert_eq!(state.lock().unwrap().dom_calls, 0);
+        let schema = &tool.definition["inputSchema"];
+        assert_eq!(schema["required"], json!(["selector"]));
+        assert_eq!(schema["properties"]["mode"]["enum"], json!(["text"]));
+        assert!(schema["properties"].get("target").is_none());
+        assert!(schema["properties"].get("frame_id").is_none());
+        let general = make_tool(None);
+        assert!(
+            general.definition["inputSchema"]["properties"]["mode"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("links"))
+        );
+    }
+
+    #[test]
     fn analysis_reads_require_a_capture_of_the_same_page() -> crate::Result<()> {
         let evidence = Arc::new(Mutex::new(VisualEvidence::default()));
+        let activity = ActivityLog::default();
         let tool = |name, call: fn(Value) -> crate::Result<Value>| {
             monitored(
                 ContextTool {
                     definition: json!({"name":name}),
                     call: Box::new(move |args, _| call(args)),
                 },
-                ActivityLog::default(),
+                activity.clone(),
                 Some(evidence.clone()),
             )
             .call
@@ -754,6 +822,23 @@ mod tests {
         assert!(evidence.lock().unwrap().capture().is_some());
         tabs(json!({"action":"create"}), Default::default())?;
         assert!(evidence.lock().unwrap().capture().is_none());
+        navigate(
+            json!({"url":"https://example.test/list"}),
+            Default::default(),
+        )?;
+        screenshot(json!({}), Default::default())?;
+        for remaining in (0..MAX_DOM_CALLS - 2).rev() {
+            let reply = read(json!({"selector":".row .subject"}), Default::default())?;
+            assert_eq!(reply["ca2web_dom_remaining"], remaining);
+        }
+        let error = read(json!({"selector":".row .subject"}), Default::default()).unwrap_err();
+        assert!(error.to_string().contains("Usa la evidencia recogida"));
+        assert!(
+            activity
+                .snapshot()
+                .iter()
+                .any(|event| { event.message.starts_with("Límite de inspección alcanzado") })
+        );
         Ok(())
     }
 }

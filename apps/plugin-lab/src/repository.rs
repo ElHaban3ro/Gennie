@@ -953,6 +953,7 @@ mod tests {
                 ca2web: Some(ca2web::Review {
                     artifact: Some(artifact),
                     trials: Vec::new(),
+                    interaction_attempted: false,
                     check: gennie_ca2web::Check {
                         status: gennie_ca2web::CheckStatus::Match,
                         detail: "Coincide con la prueba".into(),

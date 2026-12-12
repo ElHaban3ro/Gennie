@@ -5,7 +5,9 @@ use crate::{
     codex::{BrowserMode, ca2web_prompt},
     runner,
 };
-use gennie_ca2web::{Analysis, CHECK_INSTRUCTIONS, Check, CheckStatus, ListCheck, Status};
+use gennie_ca2web::{
+    Analysis, CHECK_INSTRUCTIONS, Check, CheckStatus, ListCheck, ListRowType, Status,
+};
 use gennie_mcp::{CallContext, ContextTool};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -19,6 +21,7 @@ pub(crate) struct Review {
     pub artifact: Option<Artifact>,
     pub check: Check,
     pub trials: Vec<TrialSummary>,
+    pub interaction_attempted: bool,
 }
 
 #[derive(Serialize)]
@@ -114,7 +117,24 @@ pub(crate) fn generate(
             codex.delegation().map(|(origin, _)| origin),
             |capture| trial_tool(flow.clone(), capture, tests.clone()),
         )?;
-        let output = flow.invoke(BrowserMode::Analysis(web), &full_prompt)?;
+        let (output, recovery_message) = match flow.invoke(BrowserMode::Analysis(web), &full_prompt)
+        {
+            Ok(output) => (
+                Ok(output),
+                "La entrega final no era válida. Se recuperó una prueba que coincidió",
+            ),
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|error| error.kind() == std::io::ErrorKind::TimedOut) =>
+            {
+                (
+                    Err(error),
+                    "Codex agotó el tiempo de entrega. Se recuperó una prueba que coincidió",
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let mut trials = tests
             .lock()
             .map_err(|_| "Estado de pruebas de Ca2Web inválido")?
@@ -127,7 +147,7 @@ pub(crate) fn generate(
                 selected: false,
             })
             .collect::<Vec<_>>();
-        let final_delivery = (|| -> Result<_> {
+        let final_delivery = output.and_then(|output| -> Result<_> {
             if let Ok(receipt) = serde_json::from_slice::<TestReceipt>(&output.data) {
                 let selected = tests
                     .lock()
@@ -148,7 +168,7 @@ pub(crate) fn generate(
                             CheckStatus::NotRun,
                             "La candidata final no se probó durante la sesión.",
                         ),
-                        Err(check) => check,
+                        Err(check) => review(None, check.status, check.detail),
                     },
                 );
                 if selected.1.check.status == CheckStatus::NotRun {
@@ -156,7 +176,7 @@ pub(crate) fn generate(
                 }
                 Ok((selected, None))
             }
-        })();
+        });
         let ((analysis_bytes, mut selected), test_id) = final_delivery.or_else(|error| {
             let mut tests = tests
                 .lock()
@@ -164,10 +184,7 @@ pub(crate) fn generate(
             let Some(test_id) = tests.last_match() else {
                 return Err(error);
             };
-            activity.operational(
-                "Ca2Web",
-                "La entrega final no era válida. Se recuperó una prueba que coincidió",
-            );
+            activity.operational("Ca2Web", recovery_message);
             Ok((tests.select(test_id)?, Some(test_id)))
         })?;
         if let Some(test_id) = test_id {
@@ -179,6 +196,19 @@ pub(crate) fn generate(
                     selected.check.status.label()
                 ),
             );
+        }
+        let tests = tests
+            .lock()
+            .map_err(|_| "Estado de pruebas de Ca2Web inválido")?;
+        selected.interaction_attempted = tests.interaction_attempted;
+        if test_id.is_none()
+            && selected.check.status == CheckStatus::NotRun
+            && let Some((_, last)) = tests.attempts.last()
+        {
+            selected.check.detail.push_str(&format!(
+                " Última prueba de una candidata anterior · {}",
+                last.check.detail
+            ));
         }
         selected.trials = trials;
         selected_review = Some(selected);
@@ -296,19 +326,24 @@ fn prepare_trial(
     submission: Submission,
     analysis: &Analysis,
     capture: &CapturedAnalysis,
-) -> std::result::Result<(Artifact, Option<Map<String, Value>>), Review> {
+) -> std::result::Result<(Artifact, Option<Map<String, Value>>), Check> {
     if analysis.status == Status::Blocked {
-        return Err(blocked_review(analysis));
+        return Err(Check {
+            status: CheckStatus::Blocked,
+            detail: analysis.analysis.clone(),
+        });
     }
     if !capture.inspected {
-        return Err(review(
-            None,
-            CheckStatus::NotRun,
-            "La vista se capturó, pero el análisis no confirmó ningún elemento del DOM.",
-        ));
+        return Err(Check {
+            status: CheckStatus::NotRun,
+            detail: "La vista se capturó, pero el análisis no confirmó ningún elemento del DOM."
+                .into(),
+        });
     }
-    decode_draft(submission, analysis, &capture.origin)
-        .map_err(|error| review(None, CheckStatus::BuildFailed, error.to_string()))
+    decode_draft(submission, analysis, &capture.origin).map_err(|error| Check {
+        status: CheckStatus::BuildFailed,
+        detail: error.to_string(),
+    })
 }
 
 fn blocked_review(analysis: &Analysis) -> Review {
@@ -332,7 +367,7 @@ impl Flow {
     ) -> Review {
         let (mut artifact, arguments) = match prepare_trial(submission, analysis, capture) {
             Ok(candidate) => candidate,
-            Err(review) => return review,
+            Err(check) => return review(None, check.status, check.detail),
         };
         let origin = &capture.origin;
         if let Some((expected_origin, name)) = self.codex.delegation()
@@ -460,6 +495,7 @@ impl Flow {
                 artifact: Some(artifact),
                 check,
                 trials: Vec::new(),
+                interaction_attempted: false,
             },
             Err(error) => review(Some(artifact), CheckStatus::Inconclusive, error.to_string()),
         }
@@ -534,7 +570,11 @@ fn check_list(
                 rows.len() == expected.len()
                     && rows.iter().zip(expected).all(|(row, fields)| {
                         fields.iter().all(|(name, expected)| {
-                            row[name].as_str().is_some_and(|value| {
+                            let value = match plan.row_type {
+                                Some(ListRowType::Text) => row.as_str(),
+                                _ => row[name].as_str(),
+                            };
+                            value.is_some_and(|value| {
                                 value.split_whitespace().eq(expected.split_whitespace())
                             })
                         })
@@ -598,6 +638,7 @@ fn review(artifact: Option<Artifact>, status: CheckStatus, detail: impl Into<Str
     Review {
         artifact,
         trials: Vec::new(),
+        interaction_attempted: false,
         check: Check {
             status,
             detail: detail.into(),
@@ -783,6 +824,38 @@ mod tests {
         let (_, _, analysis) = decode_submission(&serde_json::to_vec(&blocked)?)?;
         assert_eq!(analysis.status, Status::Blocked);
         Ok(())
+    }
+
+    #[test]
+    fn list_check_accepts_text_rows_when_the_analysis_declares_them() {
+        let plan: ListCheck = serde_json::from_value(json!({
+            "result_pointer": "",
+            "row_type": "text",
+            "rows": [{"nombre": ".first"}, {"nombre": ".second"}]
+        }))
+        .unwrap();
+        let reference = BTreeMap::from([
+            (".first".into(), "Alfa".into()),
+            (".second".into(), "Beta".into()),
+        ]);
+        let reference = reference_rows(&plan, &reference).unwrap();
+        assert_eq!(
+            check_list(&plan, Ok(&reference), &json!(["Alfa", "Beta"])).status,
+            CheckStatus::Match
+        );
+        assert_eq!(
+            check_list(&plan, Ok(&reference), &json!(["Beta", "Alfa"])).status,
+            CheckStatus::Mismatch
+        );
+        assert_eq!(
+            check_list(
+                &plan,
+                Ok(&reference),
+                &json!([{"nombre":"Alfa"},{"nombre":"Beta"}])
+            )
+            .status,
+            CheckStatus::Mismatch
+        );
     }
 
     #[test]

@@ -93,9 +93,18 @@ pub struct ListCheck {
     pub result_pointer: String,
     pub rows: Vec<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_type: Option<ListRowType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_selector: Option<String>,
     #[serde(default)]
     pub continuation_pointer: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListRowType {
+    Text,
+    Object,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -155,6 +164,7 @@ pub fn decode(data: &[u8]) -> Result<Analysis> {
             }
             || check.rows.iter().any(|row| {
                 !(1..=3).contains(&row.len())
+                    || (check.row_type == Some(ListRowType::Text) && row.len() != 1)
                     || !row.keys().eq(check.rows[0].keys())
                     || row.iter().any(|(field, selector)| {
                         field.trim().is_empty()
