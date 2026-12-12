@@ -55,6 +55,7 @@ fn mock(script: &str) -> (Client, Arc<AtomicUsize>) {
         has_mcp: false,
         cancellation: None,
         ticket: None,
+        trace: None,
     };
     (
         Client {

@@ -126,6 +126,7 @@ done
         has_mcp: false,
         cancellation: None,
         ticket: None,
+        trace: None,
     }
 }
 #[test]

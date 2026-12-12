@@ -57,6 +57,7 @@ emit({'method': 'turn/completed', 'params': {'turn': {'id': 'fixture-turn', 'sta
         has_mcp: false,
         cancellation: None,
         ticket: None,
+        trace: None,
     };
     let result = session
         .render_scoped_turn_with_timeout("isolated-bot", prompt, output, 5, false)

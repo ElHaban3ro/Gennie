@@ -361,6 +361,7 @@ mod tests {
             has_mcp: false,
             cancellation: None,
             ticket: None,
+            trace: None,
         }
     }
     fn run(session: &mut Session) -> Result<()> {

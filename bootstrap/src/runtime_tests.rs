@@ -2128,16 +2128,14 @@ fn seed_composed_monitoring(
     let conversation = append_conversation(&backend, "monitoring-origin", "Seguimiento autorizado")
         .parse::<i64>()
         .unwrap();
-    if guide_enabled {
-        let mut profile =
-            gennie_employees::load(&backend.state.db, gennie_employees::Role::Guide).unwrap();
-        profile.enabled = true;
-        if item_title.is_some() {
-            profile.provider = "openai_decisions".into();
-            profile.model = "gpt-6-luna".into();
-        }
-        gennie_employees::save(&backend.state.db, &profile).unwrap();
+    let mut profile =
+        gennie_employees::load(&backend.state.db, gennie_employees::Role::Guide).unwrap();
+    profile.enabled = guide_enabled;
+    if guide_enabled && item_title.is_some() {
+        profile.provider = "openai_decisions".into();
+        profile.model = "gpt-6-luna".into();
     }
+    gennie_employees::save(&backend.state.db, &profile).unwrap();
     let origin = gennie_presence::delegation::origin(&backend.state.db, conversation)
         .unwrap()
         .unwrap();
@@ -2869,6 +2867,9 @@ fn script_plugins_keep_the_saved_javascript_after_reopening() {
     .unwrap();
     db.close().unwrap();
     let mut backend = fixture.open();
+    let mut builder = gennie_employees::load_by_id(&backend.state.db, "ca2web").unwrap();
+    builder.enabled = false;
+    gennie_employees::save(&backend.state.db, &builder).unwrap();
     let bundle = json!({
         "format":"lab-js-v1", "id":"fixture", "name":"Script de prueba", "origin":"https://example.test",
         "description":"Prueba local",

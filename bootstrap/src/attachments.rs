@@ -196,13 +196,16 @@ mod tests {
         }
     }
     fn folder() -> Folder {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_FOLDER: AtomicUsize = AtomicUsize::new(0);
         let path = std::env::temp_dir().join(format!(
-            "gennie-attachment-probe-{}-{}",
+            "gennie-attachment-probe-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT_FOLDER.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
         Folder(path.canonicalize().unwrap())

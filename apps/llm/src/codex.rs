@@ -2543,6 +2543,7 @@ printf '%s\n' '{"id":18,"error":{"code":-32603,"message":"fixture"}}'
             has_mcp: false,
             cancellation: None,
             ticket: None,
+            trace: None,
         };
         let db = Database::memory().unwrap();
         let module = crate::LlmModule::default();
@@ -2605,6 +2606,7 @@ esac
                 has_mcp: false,
                 cancellation: None,
                 ticket: None,
+                trace: None,
             };
             if metadata_only {
                 let result = session
@@ -2676,6 +2678,7 @@ printf '%s\n' '{"id":33,"result":{"turnId":"active-turn"}}' '{"method":"item/com
             has_mcp: false,
             cancellation: None,
             ticket: None,
+            trace: None,
         };
         let mut sent = false;
         let mut acknowledged = false;
@@ -2768,6 +2771,7 @@ case "$request" in *'"method":"turn/interrupt"'*) printf '%s\n' '{"id":12,"resul
                 has_mcp: false,
                 cancellation: None,
                 ticket: None,
+                trace: None,
             };
             let error = session
                 .build_turn("Prueba sin acciones externas")
@@ -2922,6 +2926,7 @@ done
             has_mcp: false,
             cancellation: None,
             ticket: None,
+            trace: None,
         };
         assert_eq!(
             session.render_spoken("Resultado completo.", true).unwrap(),
@@ -2993,6 +2998,7 @@ done
                 has_mcp: false,
                 cancellation: None,
                 ticket: None,
+                trace: None,
             };
             let mut events = Vec::new();
             session
@@ -3334,6 +3340,7 @@ done
             has_mcp: false,
             cancellation: None,
             ticket: None,
+            trace: None,
         };
         let mut events = Vec::new();
         session
