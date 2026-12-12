@@ -232,13 +232,14 @@ impl Controller {
         request: Value,
         context: gennie_mcp::CallContext,
     ) -> Result<Value> {
-        self.automate_with_policy(request, context, true)
+        self.automate_with_policy(request, context, true, None)
     }
     fn automate_with_policy(
         &self,
         request: Value,
         context: gennie_mcp::CallContext,
         allow_program: bool,
+        routine_origin: Option<&str>,
     ) -> Result<Value> {
         context.check()?;
         if !self.inner.automation_allowed.load(Ordering::Acquire) {
@@ -255,7 +256,7 @@ impl Controller {
                     .into(),
             );
         }
-        self.call_inner(request, context, allow_program)
+        self.call_inner(request, context, allow_program, routine_origin)
     }
     /// Invoca la misma función verificada que MCP, con los permisos del navegador.
     /// Es bloqueante: consumir desde un worker, nunca desde el hilo visual.
@@ -278,7 +279,7 @@ impl Controller {
         request: Value,
         context: gennie_mcp::CallContext,
     ) -> Result<Value> {
-        self.call_inner(request, context, true)
+        self.call_inner(request, context, true, None)
     }
     /// Libera el ámbito de un turno sin arrancar el navegador si no se utilizó.
     pub fn release_scope(&self, scope: &str) -> Result<()> {
@@ -553,16 +554,20 @@ impl Controller {
         mut request: Value,
         context: gennie_mcp::CallContext,
         allow_program: bool,
+        routine_origin: Option<&str>,
     ) -> Result<Value> {
         let context = context.with_shutdown(self.inner.stopping.clone());
         context.check()?;
         if let Some(object) = request.as_object_mut() {
             object.remove("debug_enabled");
             object.remove("highlight_targets");
+            object.remove("routine_origin");
+            if let Some(origin) = routine_origin {
+                object.insert("routine_origin".into(), json!(origin));
+            }
             if self.inner.benchmark {
                 object.insert("highlight_targets".into(), json!(true));
             } else {
-                object.remove("routine_origin");
                 object.remove("retain_tabs");
             }
             if self.inner.debug_enabled.load(Ordering::Acquire) {

@@ -235,7 +235,9 @@ pub fn execute(
     let result = (|| -> Result<Execution> {
         let mut calls = 0;
         let mut observations = Vec::new();
-        let mut evidence_budget = 16 * 1024;
+        // Las esperas intercaladas no deben agotar la muestra antes de la última fila.
+        // El presupuesto incluye los dos corchetes y las comas del arreglo JSON.
+        let mut evidence_budget = 16 * 1024 - 2;
         loop {
             context.check()?;
             if start.elapsed() >= TIMEOUT {
@@ -299,11 +301,12 @@ pub fn execute(
                 let reply = match reply {
                     Ok(data) => {
                         if options.collect_evidence
-                            && observations.len() < 8
+                            && evidence_budget > 0
                             && matches!(method, "read" | "find" | "snapshot" | "wait_for")
                         {
                             let sample = json!({"method":method,"arguments":message["args"],"response":data});
-                            let size = sample.to_string().len();
+                            let size =
+                                sample.to_string().len() + usize::from(!observations.is_empty());
                             if size <= evidence_budget {
                                 evidence_budget -= size;
                                 observations.push(sample);
@@ -410,8 +413,7 @@ impl RoutineBrowser<'_> {
         }
         args["method"] = json!(method);
         args["scope"] = json!(self.scope);
-        args["routine_origin"] = json!(self.origin);
-        controller.automate_with_context(args, context.clone())
+        controller.automate_with_policy(args, context.clone(), true, Some(self.origin))
     }
 }
 
@@ -461,6 +463,63 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
+    #[ignore = "Deno y Chromium reales, con un catálogo temporal en loopback"]
+    fn routine_keeps_the_last_read_after_repeated_waits() -> Result<()> {
+        let scratch = Scratch::new()?;
+        let mut server = ChildGuard(Command::new("node")
+            .args(["-e", r#"
+                const server = require('node:http').createServer((_, res) => {
+                    res.setHeader('content-type','text/html');
+                    res.end(Array.from({length: 7}, (_, i) => '<p id="r'+i+'">dato '+i+'</p>').join(''));
+                });
+                server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+            "#])
+            .stdout(Stdio::piped()).spawn()?);
+        let mut port = String::new();
+        BufReader::new(server.0.stdout.take().unwrap()).read_line(&mut port)?;
+        let origin = format!("http://127.0.0.1:{}", port.trim().parse::<u16>()?);
+        let browser = Controller::with_runtime(
+            scratch.0.join("browser"),
+            scratch.0.join("profile"),
+            PathBuf::from(std::env::var_os("HOME").ok_or("Falta HOME")?)
+                .join("Library/Application Support/Gennie/browser"),
+            false,
+        );
+        browser.inner.enabled.store(true, Ordering::Release);
+        browser.set_automation_allowed(true);
+        let result = execute(
+            &browser,
+            &origin,
+            r#"await browser.navigate({url:origin + "/"});
+               const rows = [];
+               for (let i=0; i<7; i++) {
+                 const selector = '#r'+i;
+                 await browser.wait_for({kind:"element",selector,state:"visible"});
+                 rows.push((await browser.read({selector})).data);
+               }
+               return rows;"#,
+            json!({}),
+            CallContext::default(),
+            ExecutionOptions {
+                collect_evidence: true,
+                read_only: true,
+            },
+            None,
+        );
+        browser.stop()?;
+        let result = result?;
+        assert_eq!(result.result["data"][6], "dato 6");
+        let read_values = result
+            .observations
+            .iter()
+            .filter(|event| event["method"] == "read")
+            .map(|event| event["response"]["data"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(json!(read_values), result.result["data"]);
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requiere el runtime local de Patchright"]
     fn routine_shares_background_browser_without_switching_mode() -> Result<()> {
         let scratch = Scratch::new()?;
@@ -487,6 +546,17 @@ mod tests {
             let tabs = routine.call("tabs", json!({"action":"list"}), &CallContext::default())?;
             assert!(tabs["page_id"].is_string());
             assert_ne!(tabs["page_id"], before["page_id"]);
+            let error = routine
+                .call(
+                    "navigate",
+                    json!({"url":"about:blank"}),
+                    &CallContext::default(),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "La pestaña o el enlace está fuera del origen declarado por la rutina."
+            );
             drop(routine);
             assert_eq!(browser.automate(exploration)?, before);
             Ok(())

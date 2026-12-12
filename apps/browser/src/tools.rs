@@ -645,6 +645,7 @@ fn invoke(
             request,
             context,
             permissions.is_none_or(|policy| policy.program),
+            None,
         )?
     };
     tool_output(method, response)
