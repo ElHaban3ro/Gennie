@@ -34,7 +34,7 @@ pub enum Screen {
     RoutineEdit(RoutineEdit),
     ConstructionPrompt(ConstructionPrompt),
     Testing(RecipeTest, Worker<Value>),
-    Comparing(Comparison),
+    Comparing(Box<Comparison>),
     CodexInfo(CodexInfo),
     Document {
         label: &'static str,
@@ -687,13 +687,13 @@ impl Screen {
                         Self::run(lab, run.id, RunOrigin::Task(task.id), run.method.index())?
                     }
                     (KeyCode::Char('t'), Some(group)) if group.is_grouped() => {
-                        Self::Comparing(Comparison::new(
+                        Self::Comparing(Box::new(Comparison::new(
                             lab,
                             codex,
                             group.primary().id,
                             RunOrigin::Task(task.id),
                             None,
-                        )?)
+                        )?))
                     }
                     (KeyCode::Char('h' | 'p'), _) => CodexInfo::screen(
                         Method::Codex,
@@ -746,9 +746,9 @@ impl Screen {
                         RunOrigin::Plugins(index) => Self::plugins(lab, index)?,
                     },
                     KeyCode::Char('r') => repeat(lab, codex, run, *origin, Some(method))?,
-                    KeyCode::Char('t') if group.is_grouped() => {
-                        Self::Comparing(Comparison::new(lab, codex, run.id, *origin, Some(index))?)
-                    }
+                    KeyCode::Char('t') if group.is_grouped() => Self::Comparing(Box::new(
+                        Comparison::new(lab, codex, run.id, *origin, Some(index))?,
+                    )),
                     KeyCode::Char('l') => Self::document(
                         " Actividad del intento ",
                         format!("{} · intento #{}", run.title, run.id),

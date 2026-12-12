@@ -287,8 +287,8 @@ pub fn escalation_permitted(
 
 /// Se usa después de validar el destino, en la misma transacción que la reserva del bot.
 pub fn reserve_llm(db: &SqliteConnection, event: i64) -> Result<bool> {
-    if !configuration(db, event)?
-        .is_some_and(|(policy, _)| policy.assignment.document.monitoring.is_some())
+    if configuration(db, event)?
+        .is_none_or(|(policy, _)| policy.assignment.document.monitoring.is_none())
     {
         return Ok(false);
     }
