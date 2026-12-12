@@ -128,11 +128,14 @@ impl Codex {
         cancelled: &AtomicBool,
         activity: &ActivityLog,
     ) -> crate::Result<gennie_ca2web::BossPlan> {
+        const PLAN_ATTEMPTS: usize = 3;
         let mut codex = Self::new(settings.model.clone(), Browser::from_controller(browser))?;
         codex.effort = Some(settings.effort.clone());
         codex.browser.check_runtime()?;
+        let accepted = Arc::new(std::sync::Mutex::new(None));
         let (web, evidence) = codex.browser.serve_planner(activity, origin, |evidence| {
             let activity = activity.clone();
+            let accepted = accepted.clone();
             Ok(gennie_mcp::ContextTool {
                 definition: serde_json::json!({
                     "name":"ca2web_check_plan",
@@ -144,7 +147,12 @@ impl Codex {
                     let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
                     let candidate = validate_boss_plan(&serde_json::to_vec(&payload)?, &evidence);
                     match candidate {
-                        Ok(_) => Ok(serde_json::json!({"accepted":true})),
+                        Ok(plan) => {
+                            if plan.status == gennie_ca2web::Status::Ready {
+                                *accepted.lock().map_err(|_| "Estado del plan inválido")? = Some(plan);
+                            }
+                            Ok(serde_json::json!({"accepted":true}))
+                        }
                         Err(error) => {
                             activity.operational("Ca2Web Boss", format!("Corrigiendo el plan · {error}"));
                             Ok(serde_json::json!({
@@ -165,24 +173,20 @@ impl Codex {
         );
         let start = Instant::now();
         let mut correction = String::new();
-        loop {
-            let output = codex
-                .invoke(
+        for attempt in 1..=PLAN_ATTEMPTS {
+            let outcome: crate::Result<_> = (|| {
+                let output = codex.invoke(
                     BrowserMode::Planner(&web),
                     &format!("{prompt}{correction}"),
                     cancelled,
                     start,
                     activity,
-                )
-                .inspect_err(|_| {
-                    activity.operational(
-                        "Ca2Web Boss",
-                        "Falló la ejecución de Codex durante la planificación",
-                    )
-                })?;
-            activity.operational("Ca2Web Boss", "Validando el plan antes de delegar");
-            let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
-            match validate_boss_plan(&output.data, &evidence) {
+                )?;
+                activity.operational("Ca2Web Boss", "Validando el plan antes de delegar");
+                let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
+                validate_boss_plan(&output.data, &evidence)
+            })();
+            match outcome {
                 Ok(plan) => {
                     if plan.status == gennie_ca2web::Status::Blocked {
                         activity.operational(
@@ -193,24 +197,40 @@ impl Codex {
                     return Ok(plan);
                 }
                 Err(error) => {
-                    activity.operational("Ca2Web Boss", error.to_string());
-                    if !correction.is_empty()
-                        || cancelled.load(Ordering::Relaxed)
-                        || start.elapsed() >= TIME_LIMIT
-                    {
+                    activity.operational(
+                        "Ca2Web Boss",
+                        format!("Planificación {attempt} de {PLAN_ATTEMPTS} · {error}"),
+                    );
+                    if cancelled.load(Ordering::Relaxed) {
                         return Err(error);
                     }
+                    if let Some(plan) = accepted
+                        .lock()
+                        .map_err(|_| "Estado del plan inválido")?
+                        .take()
+                    {
+                        activity.operational(
+                            "Ca2Web Boss",
+                            "Se recuperó el plan que ya estaba vinculado a un origen observado",
+                        );
+                        return Ok(plan);
+                    }
+                    if attempt == PLAN_ATTEMPTS || start.elapsed() >= TIME_LIMIT {
+                        return Err(error);
+                    }
+                    let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
                     correction = format!(
                         "\n\nCorrige el plan anterior. Motivo: {error}\nObservaciones disponibles (identificador y origen): {}\nLas pestañas de exploración siguen disponibles. Comprueba la pestaña que contiene la aplicación y valida el plan con ca2web_check_plan antes de cerrar.",
                         serde_json::to_string(&evidence.observation_ids().collect::<Vec<_>>())?,
                     );
                     activity.operational(
                         "Ca2Web Boss",
-                        "Reintentando la planificación con las mismas pestañas",
+                        format!("Reintentando la planificación con las mismas pestañas · intento {} de {PLAN_ATTEMPTS}", attempt + 1),
                     );
                 }
             }
         }
+        Err("Se agotaron los intentos de planificación".into())
     }
 
     pub fn new(model: String, browser: Browser) -> crate::Result<Self> {
@@ -304,6 +324,7 @@ impl Codex {
             bundle,
             serde_json::json!({
                 "analysis": analysis, "check": review.check, "trials":review.trials,
+                "interaction_attempted":review.interaction_attempted,
                 "duration_ms": generation.duration_ms, "model":generation.model,
             }),
         ))

@@ -90,7 +90,7 @@ impl ActivityLog {
         self.push(source, message, true);
     }
 
-    pub(crate) fn stored(&self) -> Vec<ActivityEntry> {
+    pub fn stored(&self) -> Vec<ActivityEntry> {
         self.snapshot()
             .into_iter()
             .filter(|entry| !entry.transient)
