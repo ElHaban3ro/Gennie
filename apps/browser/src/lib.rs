@@ -239,6 +239,27 @@ impl Controller {
     ) -> Result<Value> {
         self.automate_with_policy(request, context, true, None)
     }
+    /// El banco fija la pestaña y el origen de la captura. Nunca acepta un método del modelo.
+    pub fn inspect_tree_selection(
+        &self,
+        scope: &str,
+        page: &str,
+        origin: &str,
+        tree: &str,
+        label: &str,
+        context: gennie_mcp::CallContext,
+    ) -> Result<Value> {
+        if !scope.starts_with("plugin-lab-build:")
+            || page.is_empty()
+            || !routines::valid_origin(origin)
+        {
+            return Err("La selección requiere una captura del banco".into());
+        }
+        self.automate_with_policy(
+            json!({"method":"select_treeitem","scope":scope,"page_id":page,"tree":tree,"label":label}),
+            context, false, Some(origin),
+        )
+    }
     fn automate_with_policy(
         &self,
         request: Value,

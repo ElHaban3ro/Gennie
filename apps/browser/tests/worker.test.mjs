@@ -697,7 +697,10 @@ test('árbol de listas cambia una sola vista sin activar controles de las filas'
         <div role="treeitem" hidden>Secundarias</div>
         <a role="treeitem" href="/other">Enlace</a>
       </main><h1>Principal</h1><output>0</output>
+      <input readonly value="Inicial"><input readonly type="password" value="privado">
+      <input readonly hidden value="oculto"><input value="editable">
       <script>
+        document.querySelector('input').value='Título actual';
         document.querySelector('main').onclick=e=>{
           if (e.target.tagName!=='DIV') { document.querySelector('output').textContent='error'; return; }
           document.querySelector('output').textContent++;
@@ -723,11 +726,26 @@ test('árbol de listas cambia una sola vista sin activar controles de las filas'
   const read=async selector=>(await call('read',{selector:prefix+selector})).data;
   assert.equal(await read('h1'),'Principal');
   assert.equal((await call('read',{selector:tree})).tree_items,6);
-  assert.equal((await select('Secundarias')).changed,true);
+  const selected = await select('Secundarias');
+  assert.equal(selected.changed,true);
+  assert.equal(selected.selected,true);
+  assert.equal(selected.match_count,1);
+  assert.equal(selected.option_count,6);
+  assert.equal(selected.count,6);
   assert.equal(await read('h1'),'Secundarias');
-  assert.equal((await select('Secundarias')).changed,false);
+  const again = await select('Secundarias');
+  assert.equal(again.changed,false);
+  assert.equal(again.selected,true);
+  assert.equal(again.match_count,1);
   assert.equal((await select('Duplicada')).code,'ambiguous_selector');
   for(const name of ['Bloqueada','Enlace','Borrar','Secund','Secundarias"] >> button','Ausente']) assert.ok((await select(name)).error,name);
   assert.ok((await call('select_treeitem',{tree:prefix+'button >> nth=0',label:'Principal'})).error);
   assert.equal(await read('output'),'1');
+  const inspect=(method,args={})=>session.dispatch({scope:'plugin-lab-build:1',method,...args});
+  const {page_id}=await inspect('navigate',{url:origin});
+  const selection={tree,label:'Secundarias',page_id};
+  assert.ok((await inspect('select_treeitem',{...selection,routine_origin:'https://other.test'})).error);
+  assert.equal((await inspect('select_treeitem',{...selection,routine_origin:origin})).changed,true);
+  assert.equal((await inspect('read',{selector:prefix+'input >> nth=0'})).data,'Título actual');
+  for(const i of [1,2,3]) assert.equal((await inspect('read',{selector:prefix+'input >> nth='+i})).data,'');
 });

@@ -439,18 +439,20 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
           return {error:'tree_unavailable'};
         }
         const changed = selected(rows)[0] !== item;
+        // count conserva el total histórico para las rutinas ya guardadas.
+        const confirmed = {changed, selected:true, match_count:1, option_count:rows.length, count:rows.length};
         if (changed) {
           item.click();
           for (let i = 0; i < 60; i++) {
             const current = items();
             const active = selected(current);
             const choices = named(current);
-            if (active.length === 1 && choices.length === 1 && active[0] === choices[0]) return {changed, count:rows.length};
+            if (active.length === 1 && choices.length === 1 && active[0] === choices[0]) return confirmed;
             await new Promise(resolve => setTimeout(resolve, 50));
           }
           return {error:'tree_unconfirmed'};
         }
-        return {changed, count:rows.length};
+        return confirmed;
       }, {label:request.label.trim(), origin:new URL(request.routine_origin).origin});
       if (selection.error) fail(selection.error);
       return selection;
@@ -857,8 +859,10 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
     for (const id of scope.pages) if (!pages.has(id)) scope.pages.delete(id);
     if (!scope.pages.has(scope.selected)) scope.selected = scope.pages.values().next().value;
     if (request.page_id && !scope.pages.has(request.page_id)) fail('closed');
+    // La exploración no fija origen al abrirse. Una selección queda ligada a la captura.
+    const operationOrigin = scope.origin || (request.method === 'select_treeitem' ? request.routine_origin : undefined);
     const assertOrigin = (value, blank = false) => {
-      if (scope.origin && !(blank && value === 'about:blank') && !inRoutineOrigin(value, scope.origin)) fail('routine_origin');
+      if (operationOrigin && !(blank && value === 'about:blank') && !inRoutineOrigin(value, operationOrigin)) fail('routine_origin');
     };
     const openTab = async url => {
       if (url) assertOrigin(url);
@@ -916,7 +920,7 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
       }
       request = { ...request, method: 'navigate', url: href };
     }
-    const response = await execute({ ...request, routine_origin: scope.origin, scope: owner, page_id: state.id, background_scope: true }, signal);
+    const response = await execute({ ...request, routine_origin: operationOrigin, scope: owner, page_id: state.id, background_scope: true }, signal);
     if (!state.page.isClosed()) assertOrigin(state.page.url());
     if (response.tabs) response.tabs = await scopedTabs(scope);
     return response;
@@ -1164,7 +1168,11 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
             return tables.slice(0, 10).map(table => [...table.rows].slice(0, options.limit).map(row => [...row.cells].slice(0, 30).map(cell => trim(cell.innerText).slice(0, 1000))));
           }
           const source = options.mode === 'article' ? node.querySelector('article,main,[role=main]') || node : node;
-          const data = trim(source.innerText || source.textContent);
+          // Un título de solo lectura puede estar en el valor visible, sin nodos de texto.
+          const readOnlyText = options.mode === 'text' && source.matches('input[readonly],textarea[readonly]')
+            && ['text','textarea'].includes(source.type) && source.getClientRects().length
+            && getComputedStyle(source).visibility === 'visible' && !source.closest('[aria-hidden="true"],[inert]');
+          const data = trim(readOnlyText ? source.value : source.innerText || source.textContent);
           if (options.routine && node.matches('[role="tree"]')) {
             const tree_items = [...node.querySelectorAll('[role="treeitem"]')].filter(item =>
               item.closest('[role="tree"]') === node && item.getClientRects().length && getComputedStyle(item).visibility === 'visible').length;
