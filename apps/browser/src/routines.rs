@@ -33,7 +33,69 @@ pub struct Routine {
     pub name: String,
     pub description: String,
     pub parameters: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitoring: Option<Monitoring>,
     pub source: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Monitoring {
+    pub fields: Vec<String>,
+    pub identity_field: String,
+}
+
+/// Los plugins manuales anteriores podían recibir argumentos sin describir el esquema.
+pub fn validate_saved_arguments(parameters: &Value, arguments: &Value) -> Result<()> {
+    let args = arguments
+        .as_object()
+        .ok_or("Los argumentos deben ser un objeto JSON")?;
+    if parameters
+        .as_object()
+        .is_some_and(|fields| fields.is_empty())
+    {
+        return Ok(());
+    }
+    validate_arguments(parameters, args)
+}
+
+pub fn validate_arguments(
+    parameters: &Value,
+    arguments: &serde_json::Map<String, Value>,
+) -> Result<()> {
+    let parameters = parameters.as_object().ok_or("Parámetros inválidos")?;
+    if arguments.keys().any(|name| !parameters.contains_key(name)) {
+        return Err("Los argumentos incluyen parámetros que no declara la función".into());
+    }
+    for (name, definition) in parameters {
+        let Some(argument) = arguments.get(name) else {
+            if definition["required"] != false {
+                return Err(format!("Falta el argumento obligatorio {name}").into());
+            }
+            continue;
+        };
+        let valid = match definition["type"].as_str() {
+            Some("integer") => argument.is_i64() || argument.is_u64(),
+            Some("number") => argument.is_number(),
+            Some("boolean") => argument.is_boolean(),
+            Some("string") => argument.is_string(),
+            _ => false,
+        };
+        let outside_range = argument.as_f64().is_some_and(|number| {
+            definition["minimum"]
+                .as_f64()
+                .is_some_and(|min| number < min)
+                || definition["maximum"]
+                    .as_f64()
+                    .is_some_and(|max| number > max)
+        });
+        if !valid || outside_range {
+            return Err(
+                format!("El argumento {name} no cumple el tipo o el rango declarado").into(),
+            );
+        }
+    }
+    Ok(())
 }
 
 pub fn checked_source(source: &str) -> Result<&str> {
@@ -88,6 +150,18 @@ impl Bundle {
         let mut names = HashSet::new();
         for function in &self.functions {
             checked_source(&function.source)?;
+            if let Some(m) = &function.monitoring
+                && (m.fields.is_empty()
+                    || m.fields.len() > 64
+                    || !m.fields.contains(&m.identity_field)
+                    || m.fields.iter().any(|field| !identifier(field))
+                    || m.fields.iter().collect::<HashSet<_>>().len() != m.fields.len())
+            {
+                return Err(
+                    "El seguimiento necesita campos únicos y una identidad incluida en ellos"
+                        .into(),
+                );
+            }
             if !identifier(&function.name)
                 || !names.insert(function.name.as_str())
                 || function.description.trim().is_empty()
@@ -119,11 +193,28 @@ const METHODS: &[&str] = &[
     "tabs",
     "history",
     "follow",
+    "select_treeitem",
     "dblclick",
     "drag_and_drop",
 ];
 
 pub const BROWSER_API: &str = include_str!("routine-browser-api.txt");
+
+pub fn read_only_method(method: &str) -> bool {
+    matches!(
+        method,
+        "navigate"
+            | "read"
+            | "snapshot"
+            | "find"
+            | "wait_for"
+            | "scroll"
+            | "tabs"
+            | "history"
+            | "follow"
+            | "select_treeitem"
+    )
+}
 
 pub struct Execution {
     pub result: Value,
@@ -261,28 +352,16 @@ pub fn execute(
                         "La rutina solicitó una operación de navegador fuera del contrato".into(),
                     );
                 }
+                // El banco usa el inicio del envío para impedir que se repitan efectos.
+                if options.read_only && !read_only_method(method) {
+                    return Err(format!(
+                        "La comprobación delegada solo permite operaciones de lectura. Se rechazó browser.{method} antes de enviarla al navegador."
+                    ).into());
+                }
                 if let Some(activity) = activity.as_deref_mut() {
                     activity(&format!("browser.{method} · inició"));
                 }
-                let reply = if options.read_only
-                    && !matches!(
-                        method,
-                        "navigate"
-                            | "read"
-                            | "snapshot"
-                            | "find"
-                            | "wait_for"
-                            | "scroll"
-                            | "tabs"
-                            | "history"
-                            | "follow"
-                    ) {
-                    return Err(
-                        "La comprobación delegada solo permite operaciones de lectura".into(),
-                    );
-                } else {
-                    session.call(method, message["args"].clone(), &context)
-                };
+                let reply = session.call(method, message["args"].clone(), &context);
                 if let Some(activity) = activity.as_deref_mut() {
                     let message = match &reply {
                         Ok(_) => format!("browser.{method} · respondió"),
@@ -302,7 +381,10 @@ pub fn execute(
                     Ok(data) => {
                         if options.collect_evidence
                             && evidence_budget > 0
-                            && matches!(method, "read" | "find" | "snapshot" | "wait_for")
+                            && matches!(
+                                method,
+                                "read" | "find" | "snapshot" | "wait_for" | "select_treeitem"
+                            )
                         {
                             let sample = json!({"method":method,"arguments":message["args"],"response":data});
                             let size =
@@ -374,6 +456,14 @@ impl RoutineBrowser<'_> {
         context.check()?;
         let controller = self.browser.clone();
         let schema = match method {
+            "select_treeitem" => interaction_schema(
+                json!({
+                    "tree":{"type":"string","minLength":1,"maxLength":1000},
+                    "label":{"type":"string","minLength":1,"maxLength":300},
+                    "page_id":{"type":"string","maxLength":100}
+                }),
+                &["tree", "label"],
+            ),
             "follow" => interaction_schema(
                 json!({
                     "selector":{"type":"string","minLength":1,"maxLength":1000},

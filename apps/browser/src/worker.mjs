@@ -170,6 +170,26 @@ function inRoutineOrigin(value, origin) {
     return ['http:', 'https:'].includes(url.protocol) && url.origin === new URL(origin).origin && !url.username && !url.password;
   } catch { return false; }
 }
+// El identificador de frame caduca con la observación. El prefijo se obtiene
+// del orden del DOM, que puede diferir del orden de carga de los marcos.
+async function frameSelectorPrefix(frame, main) {
+  const parts = [];
+  const origin = new URL(main.url()).origin;
+  while (frame && frame !== main && parts.length < 16) {
+    if (!inRoutineOrigin(frame.url(), origin)) return null;
+    const handle = await frame.frameElement();
+    try {
+      const {tag, index} = await handle.evaluate(node => {
+        const tag = node.localName === 'frame' ? 'frame' : 'iframe';
+        return {tag, index: Array.from(node.ownerDocument.querySelectorAll(tag)).indexOf(node)};
+      });
+      if (index < 0) return null;
+      parts.unshift(`${tag} >> nth=${index} >> internal:control=enter-frame >> `);
+    } finally { await handle.dispose(); }
+    frame = frame.parentFrame();
+  }
+  return frame === main ? parts.join('') : null;
+}
 // Esta función se serializa en la página: no depende de variables del helper.
 function elementInfo(node) {
   const visible = !!node.getClientRects().length && getComputedStyle(node).visibility !== 'hidden';
@@ -393,6 +413,48 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
     if (!frame || frame.isDetached()) fail('stale_reference');
     if (request.routine_origin && !inRoutineOrigin(frame.url(), request.routine_origin)) fail('routine_origin');
     return frame.locator(selector);
+  }
+  // La rutina identifica el árbol y aporta un nombre literal, nunca el control
+  // que se debe pulsar. El evento se dirige a la fila, sin activar sus botones.
+  async function selectTreeItem(state, request) {
+    if (!request.routine_origin || !request.scope || typeof request.label !== 'string'
+        || !request.label.trim() || request.label.length > 300) fail('invalid_arguments');
+    const tree = await target(state, {selector:request.tree, routine_origin:request.routine_origin});
+    return action(state, async () => {
+      const selection = await tree.evaluate(async (root, {label, origin}) => {
+        if (location.origin !== origin) return {error:'routine_origin'};
+        if (!root.matches('[role="tree"]') || root.getAttribute('aria-multiselectable') === 'true'
+            || root.closest('[aria-disabled="true"],[inert]')) return {error:'invalid_arguments'};
+        const items = () => [...root.querySelectorAll('[role="treeitem"]')].filter(node =>
+          node.closest('[role="tree"]') === root && node.getClientRects().length && getComputedStyle(node).visibility === 'visible');
+        const named = rows => rows.filter(node => (node.getAttribute('aria-label') || '').trim() === label
+          || node.innerText.trim() === label);
+        const selected = rows => rows.filter(node => node.getAttribute('aria-selected') === 'true');
+        const rows = items();
+        const matches = named(rows);
+        if (matches.length > 1) return {error:'ambiguous_selector'};
+        const item = matches[0];
+        if (!item || selected(rows).length !== 1 || item.isContentEditable ||
+            item.closest('a,button,input,select,textarea,summary,label,form,[inert],[disabled],[aria-disabled="true"],[aria-checked]')) {
+          return {error:'tree_unavailable'};
+        }
+        const changed = selected(rows)[0] !== item;
+        if (changed) {
+          item.click();
+          for (let i = 0; i < 60; i++) {
+            const current = items();
+            const active = selected(current);
+            const choices = named(current);
+            if (active.length === 1 && choices.length === 1 && active[0] === choices[0]) return {changed, count:rows.length};
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          return {error:'tree_unconfirmed'};
+        }
+        return {changed, count:rows.length};
+      }, {label:request.label.trim(), origin:new URL(request.routine_origin).origin});
+      if (selection.error) fail(selection.error);
+      return selection;
+    });
   }
   async function highlightTargets(page, elements, action = false) {
     // Las marcas se dibujan aparte para no cambiar el tamaño ni el estilo del elemento.
@@ -1074,6 +1136,16 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
             targets.push({ ref, frame_id: frameId, ...info, selector_evidence:await handle.evaluate(selectorEvidence).catch(()=>null) });
           }
         }
+        const prefixes = new Map();
+        for (const item of targets) {
+          const frame = state.frames.get(item.frame_id);
+          if (!frame || frame === page.mainFrame()) continue;
+          if (!prefixes.has(frame)) {
+            prefixes.set(frame, await frameSelectorPrefix(frame, page.mainFrame()).catch(() => null));
+          }
+          const prefix = prefixes.get(frame);
+          if (prefix) item.frame_selector_prefix = prefix;
+        }
         if (request.highlight_targets && !backgroundMode) {
           await highlightTargets(page, targets.slice(0, 6).map(item => state.refs.get(item.ref)?.handle).filter(Boolean));
         }
@@ -1081,7 +1153,7 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
       }
       case 'read': {
         const element = await target(state, request, 'body');
-        const data = await element.evaluate((node, options) => {
+        const result = await element.evaluate((node, options) => {
           const trim = value => (value || '').trim().slice(0, options.max_chars);
           if (options.mode === 'links') {
             const links = node.matches('a[href]') ? [node] : [...node.querySelectorAll('a[href]')];
@@ -1092,12 +1164,19 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
             return tables.slice(0, 10).map(table => [...table.rows].slice(0, options.limit).map(row => [...row.cells].slice(0, 30).map(cell => trim(cell.innerText).slice(0, 1000))));
           }
           const source = options.mode === 'article' ? node.querySelector('article,main,[role=main]') || node : node;
-          return trim(source.innerText || source.textContent);
-        }, { mode: request.mode || 'text', limit: request.limit ?? 100, max_chars: request.max_chars ?? TEXT_LIMIT });
-        const encoded = JSON.stringify(data);
+          const data = trim(source.innerText || source.textContent);
+          if (options.routine && node.matches('[role="tree"]')) {
+            const tree_items = [...node.querySelectorAll('[role="treeitem"]')].filter(item =>
+              item.closest('[role="tree"]') === node && item.getClientRects().length && getComputedStyle(item).visibility === 'visible').length;
+            return {data, tree_items};
+          }
+          return data;
+        }, { mode: request.mode || 'text', limit: request.limit ?? 100, max_chars: request.max_chars ?? TEXT_LIMIT, routine:Boolean(request.routine_origin) });
+        const reading = typeof result === 'string' || Array.isArray(result) ? {data:result} : result;
+        const encoded = JSON.stringify(reading.data);
         if (Buffer.byteLength(encoded) > 100000) fail('content_limit');
         if (request.highlight_targets && !backgroundMode) await highlightTargets(page, [element]);
-        return { page_id: state.id, url: page.url(), mode: request.mode || 'text', data };
+        return { page_id: state.id, url: page.url(), mode: request.mode || 'text', ...reading };
       }
       case 'wait_for': {
         const timeout = Math.min(request.timeout_ms ?? 6000, 8000);
@@ -1116,6 +1195,7 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
         } else fail('invalid_arguments');
         return { ok: true, page_id: state.id, needs_snapshot: true };
       }
+      case 'select_treeitem': return selectTreeItem(state, request);
       case 'dblclick': case 'drag_and_drop': {
         if (!request.routine_origin) fail('invalid_arguments');
         const source = page.locator(request.source || request.selector);
@@ -1320,6 +1400,8 @@ function errorMessage(code, operation) {
     homepage: 'Gennie Web está abierto, pero no se pudo cargar su página de inicio. Puedes recargarla.',
     closed: 'El navegador o la pestaña están cerrados. Usa browser_open o browser_tabs.',
     invalid_url: 'Usa una dirección HTTP/HTTPS válida, sin credenciales embebidas.',
+    tree_unavailable: 'La lista no está disponible como opción única de un árbol de selección simple.',
+    tree_unconfirmed: 'El árbol no confirmó el cambio de lista. Vuelve a comprobar la vista antes de leer.',
     routine_origin: 'La pestaña o el enlace está fuera del origen declarado por la rutina.',
     stale_reference: 'La referencia ya no es válida. Obtén un browser_snapshot nuevo antes de actuar.',
     capture_navigation: 'La página cambió durante la captura. Vuelve a capturar la vista.',

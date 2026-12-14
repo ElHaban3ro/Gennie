@@ -732,6 +732,7 @@ mod tests {
                 name: name.into(),
                 description: "Consulta".into(),
                 parameters: json!({}),
+                monitoring: None,
                 source: "return [];".into(),
             }],
         }

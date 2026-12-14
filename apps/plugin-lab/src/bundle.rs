@@ -11,10 +11,13 @@ pub(crate) fn decode(data: &[u8]) -> Result<Artifact> {
     let mut metadata = Vec::new();
     let mut functions = Vec::new();
     for function in bundle.functions {
-        let entry = json!({
+        let mut entry = json!({
             "name": function.name, "description": function.description,
             "parameters": function.parameters, "language": LANG
         });
+        if let Some(contract) = function.monitoring {
+            entry["monitoring"] = serde_json::to_value(contract)?;
+        }
         functions.push(GeneratedFunction {
             name: function.name,
             description: function.description,
@@ -47,6 +50,7 @@ mod tests {
             "format": FORMAT, "id": "local", "name": "Local", "description": "Fixture",
             "origin": "https://example.com", "functions": [
                 {"name": "leer", "description": "Lectura", "parameters": {},
+                 "monitoring":{"identity_field":"id","fields":["id","title"]},
                  "source": "return (await browser.read({selector: 'main'})).data;"}
             ]
         });

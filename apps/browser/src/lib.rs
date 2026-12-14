@@ -174,6 +174,11 @@ impl Controller {
             }),
         }
     }
+    pub fn automation_available(&self) -> bool {
+        self.inner.enabled.load(Ordering::Acquire)
+            && !self.inner.stopping.load(Ordering::Acquire)
+            && self.inner.automation_allowed.load(Ordering::Acquire)
+    }
     pub fn check_runtime(&self) -> Result<()> {
         process::checked_runtime(&self.inner.runtime_root).map(|_| ())
     }

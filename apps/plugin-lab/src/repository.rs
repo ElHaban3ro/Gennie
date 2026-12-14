@@ -689,9 +689,8 @@ fn execute_function<'a>(
         .implementation
         .as_deref()
         .ok_or("Falta el JavaScript guardado")?;
-    if !arguments.is_object() {
-        return Err("Los argumentos deben ser un objeto JSON".into());
-    }
+    let entry: Value = serde_json::from_str(&function.source)?;
+    gennie_browser::routines::validate_saved_arguments(&entry["parameters"], &arguments)?;
     let manifest: Value = serde_json::from_str(&artifact.source)?;
     let origin = manifest["origin"]
         .as_str()
@@ -906,6 +905,32 @@ mod tests {
             .to_string()
             .into_bytes()),
         }
+    }
+
+    #[test]
+    fn manual_trial_rejects_string_confirmation_before_javascript() -> Result<()> {
+        let bundle = serde_json::json!({
+            "format":bundle::FORMAT,"id":"board","name":"Tablero","description":"Prueba",
+            "origin":"https://example.test",
+            "functions":[{"name":"edit","description":"Vista previa",
+                "parameters":{"confirm":{"type":"boolean","required":false}},
+                "source":"return Boolean(args.confirm);"}]
+        });
+        let artifact = bundle::decode(&serde_json::to_vec(&bundle)?)?;
+        let browser = crate::Browser::from_controller(gennie_browser::Controller::new(
+            std::path::PathBuf::new(),
+        ));
+        let error = execute_function(
+            &artifact,
+            &browser,
+            "edit",
+            serde_json::json!({"confirm":"false"}),
+            Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("confirm"));
+        Ok(())
     }
 
     #[test]

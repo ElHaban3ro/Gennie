@@ -7,6 +7,44 @@ import {tmpdir, homedir} from 'node:os';
 import path from 'node:path';
 import {createBrowserSession, debugRecorder} from '../src/worker.mjs';
 const runtime=path.join(homedir(),'Library/Application Support/Gennie/browser/runtime-patchright-1.64.2');
+test('find permite volver a leer el campo del iframe observado sin confundirlo con la portada', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const server = createServer((req, res) => {
+    res.writeHead(200, {'content-type':'text/html; charset=utf-8'});
+    res.end(req.url === '/frameset' ? '<frameset rows="50%,50%"><frame src="/other"><frame src="/inner"></frameset>'
+      : req.url === '/inner' ? '<frameset cols="50%,50%"><frame src="/list"><frame src="/other"></frameset>'
+      : req.url === '/' ? '<div class="field">Portada</div><iframe src="/other"></iframe><iframe src="/list"></iframe>'
+      : req.url === '/list' ? '<div role="row"><div class="field" contenteditable="true">Tarea de prueba</div></div><div data-key="A17"></div><div data-key="A17"></div>'
+      : '<div class="field">Otra vista</div>');
+  });
+  await new Promise((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const origin = `http://127.0.0.1:${server.address().port}`;
+  const root = await mkdtemp(path.join(tmpdir(), 'gennie-frame-'));
+  const browser = createBrowserSession({runtime, profile:path.join(root,'profile'), homepage:origin, headless:true, idleMs:0});
+  t.after(async () => {
+    await browser.close();
+    await rm(root, {recursive:true, force:true});
+  });
+  const call = (method, args) => browser.dispatch({scope:'routine:frames', routine_origin:origin, method, ...args});
+  await call('navigate',{url:origin});
+  await call('wait_for',{kind:'load',state:'load'});
+  const found = await call('find',{text:'Tarea de prueba'});
+  const prefix = found.targets[0].frame_selector_prefix;
+  assert.ok(prefix, 'Falta el selector del marco de la fila');
+  const selector = prefix + '.field';
+  assert.equal((await call('read',{selector})).data,'Tarea de prueba');
+  assert.equal((await call('read',{selector:'.field'})).data,'Portada');
+  await call('navigate',{url:origin+'/frameset'});
+  await call('wait_for',{kind:'load',state:'load'});
+  const nested = await call('find',{text:'Tarea de prueba'});
+  const nestedPrefix = nested.targets[0].frame_selector_prefix;
+  assert.ok(nestedPrefix, 'Falta el selector de los dos marcos anidados');
+  assert.equal((await call('read',{selector:nestedPrefix + '.field'})).data,'Tarea de prueba');
+  const row = key => call('wait_for',{kind:'element',selector:nestedPrefix + `[data-key="${key}"]`,timeout_ms:500});
+  assert.equal((await row('A17')).code,'ambiguous_selector');
+  assert.equal((await row('Z99')).code,'timeout');
+});
+
 async function activeTab(context) {
   const worker=context.serviceWorkers().find(item=>item.url().endsWith('/gennie-browser-window.js'));
   assert.ok(worker);
@@ -645,4 +683,51 @@ test('la verificación manual abre Chromium visible y enfoca su pestaña', {skip
   assert.ok(tabs.ids.length > 1);
   assert.equal(tabs.active, Math.max(...tabs.ids));
   assert.equal((await browser.dispatch({method: 'open', skipHomepage: true})).background, false);
+});
+
+test('árbol de listas cambia una sola vista sin activar controles de las filas', {skip:!existsSync(path.join(runtime,'package.json'))}, async t=>{
+  const server = createServer((req,res)=>{
+    res.writeHead(200,{'content-type':'text/html; charset=utf-8'});
+    res.end(req.url==='/' ? '<iframe src="/lists"></iframe>' : `
+      <main role="tree" aria-label="Listas">
+        <div role="treeitem" aria-selected="true"><button>Principal</button></div>
+        <div role="treeitem" aria-selected="false"><button>Secundarias</button><button aria-label="Borrar"></button></div>
+        <div role="treeitem">Duplicada</div><div role="treeitem">Duplicada</div>
+        <div role="treeitem" aria-disabled="true">Bloqueada</div>
+        <div role="treeitem" hidden>Secundarias</div>
+        <a role="treeitem" href="/other">Enlace</a>
+      </main><h1>Principal</h1><output>0</output>
+      <script>
+        document.querySelector('main').onclick=e=>{
+          if (e.target.tagName!=='DIV') { document.querySelector('output').textContent='error'; return; }
+          document.querySelector('output').textContent++;
+          setTimeout(()=>{
+            document.querySelector('[aria-selected=true]').setAttribute('aria-selected','false');
+            e.target.setAttribute('aria-selected','true');
+            document.querySelector('h1').textContent=e.target.innerText;
+          },140);
+        }
+      </script>`);
+  });
+  await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-tree-'));
+  const origin=`http://127.0.0.1:${server.address().port}`;
+  const session=createBrowserSession({runtime,profile:path.join(root,'profile'),homepage:origin,headless:true,idleMs:0});
+  t.after(async()=>{await session.close();await rm(root,{recursive:true,force:true});});
+  const call=(method,args={})=>session.dispatch({scope:'routine:lists',routine_origin:origin,method,...args});
+  await call('navigate',{url:origin});
+  const prefix='iframe >> nth=0 >> internal:control=enter-frame >> ';
+  const tree=prefix+'[role="tree"]';
+  const select=label=>call('select_treeitem',{tree,label});
+  const read=async selector=>(await call('read',{selector:prefix+selector})).data;
+  assert.equal(await read('h1'),'Principal');
+  assert.equal((await call('read',{selector:tree})).tree_items,6);
+  assert.equal((await select('Secundarias')).changed,true);
+  assert.equal(await read('h1'),'Secundarias');
+  assert.equal((await select('Secundarias')).changed,false);
+  assert.equal((await select('Duplicada')).code,'ambiguous_selector');
+  for(const name of ['Bloqueada','Enlace','Borrar','Secund','Secundarias"] >> button','Ausente']) assert.ok((await select(name)).error,name);
+  assert.ok((await call('select_treeitem',{tree:prefix+'button >> nth=0',label:'Principal'})).error);
+  assert.equal(await read('output'),'1');
 });
