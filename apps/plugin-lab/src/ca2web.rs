@@ -1,3 +1,5 @@
+mod parameters;
+
 use crate::{
     ActivityLog, Artifact, Codex, Generation, Method, Result,
     browser::{CapturedAnalysis, VisualEvidence},
@@ -31,20 +33,60 @@ pub(crate) struct TrialSummary {
     selected: bool,
 }
 
-const MAX_TESTS: usize = 3;
+const BASE_TESTS: usize = 3;
 
 #[derive(Default)]
 struct Tests {
     attempts: Vec<(Vec<u8>, Review)>,
     interaction_attempted: bool,
+    coverage: parameters::Coverage,
+    parameter_count: usize,
 }
 
 impl Tests {
+    fn assess(
+        &mut self,
+        mut artifact: Artifact,
+        mut check: Check,
+        parameters: &[gennie_ca2web::Parameter],
+        arguments: &Value,
+        output: &Value,
+    ) -> Review {
+        if check.status == CheckStatus::Match && !parameters.is_empty() {
+            self.coverage
+                .compare(&artifact, parameters, arguments, output, &mut check);
+        }
+        artifact.functions[0].verified = check.status == CheckStatus::Match;
+        review(Some(artifact), check.status, check.detail)
+    }
+
+    fn limit(&self) -> usize {
+        BASE_TESTS + self.parameter_count
+    }
+
+    fn record(&mut self, analysis: Vec<u8>, checked: Review) {
+        // Tras una contradicción, otra lectura aislada no debe heredar toda
+        // la cobertura que permitió dar la rutina por buena anteriormente.
+        if let Some(candidate) = &checked.artifact
+            && matches!(
+                checked.check.status,
+                CheckStatus::Mismatch | CheckStatus::ExecutionFailed | CheckStatus::Inconclusive
+            )
+        {
+            self.coverage.invalidate_success(candidate);
+        }
+        self.attempts.push((analysis, checked));
+    }
+
+    fn can_check_final(&self, delegated: bool, arguments: &Value) -> bool {
+        delegated && arguments.is_object() && self.can_test().is_ok()
+    }
+
     fn can_test(&self) -> Result<()> {
         if self.interaction_attempted {
             return Err("La prueba anterior intentó una interacción. Continúa el diagnóstico sin volver a ejecutarla automáticamente.".into());
         }
-        if self.attempts.len() >= MAX_TESTS {
+        if self.attempts.len() >= self.limit() {
             return Err("Ca2Web agotó las pruebas de este intento".into());
         }
         Ok(())
@@ -55,13 +97,54 @@ impl Tests {
             .checked_sub(1)
             .filter(|index| *index < self.attempts.len())
             .ok_or("La entrega no identifica una prueba de este intento")?;
-        Ok(self.attempts.swap_remove(index))
+        let conflict = self.later_conflict(index);
+        let (analysis, mut selected) = self.attempts.swap_remove(index);
+        if let Some(id) = conflict {
+            selected.check = Check {
+                status: CheckStatus::Inconclusive,
+                detail: format!(
+                    "La prueba {id} no confirmó la misma rutina después del éxito de la prueba {test_id}. Hay que revisar la discrepancia antes de verificarla."
+                ),
+            };
+            if let Some(artifact) = selected.artifact.as_mut() {
+                artifact.functions[0].verified = false;
+            }
+        }
+        Ok((analysis, selected))
+    }
+
+    // Cada prueba conserva su resultado histórico. La entrega se decide con
+    // toda la evidencia posterior sobre el mismo manifiesto y JavaScript.
+    fn later_conflict(&self, index: usize) -> Option<usize> {
+        let selected = &self.attempts[index].1;
+        if selected.check.status != CheckStatus::Match {
+            return None;
+        }
+        let original = selected.artifact.as_ref()?;
+        self.attempts
+            .iter()
+            .enumerate()
+            .skip(index + 1)
+            .find_map(|(i, (_, trial))| {
+                let other = trial.artifact.as_ref()?;
+                (matches!(
+                    trial.check.status,
+                    CheckStatus::Mismatch
+                        | CheckStatus::ExecutionFailed
+                        | CheckStatus::Inconclusive
+                ) && original.source == other.source
+                    && original.functions[0].implementation == other.functions[0].implementation)
+                    .then_some(i + 1)
+            })
     }
 
     fn last_match(&self) -> Option<usize> {
         self.attempts
             .iter()
-            .rposition(|(_, review)| review.check.status == CheckStatus::Match)
+            .enumerate()
+            .rposition(|(i, (_, review))| {
+                review.check.status == CheckStatus::Match && self.later_conflict(i).is_none()
+            })
             .map(|index| index + 1)
     }
 }
@@ -98,7 +181,7 @@ pub(crate) fn generate(
     };
     let common = if let Some((origin, name)) = codex.delegation() {
         format!(
-            "{common}\n\nDelegación de Ca2Web Boss. Construye exactamente una función llamada {name} para {origin}. Prueba solo operaciones de lectura. Si confirmar una escritura requiere aplicarla, entrega la candidata sin esa prueba e indica qué queda pendiente."
+            "{common}\n\nDelegación de Ca2Web Boss. Construye exactamente una función llamada {name} para {origin}. En la prueba solo puedes usar navigate, read, snapshot, find, wait_for, scroll, tabs, history, follow y select_treeitem. Para cambiar de vista usa una ruta observada o select_treeitem sobre un árbol de selección simple. Si el alcance lo permite, prueba una lista distinta de la inicial y confirma el encabezado antes de leer. Si el sitio requiere una interacción diferente, conserva su implementación para el uso autorizado y declara qué parte queda sin probar. No conviertas la restricción de la prueba en un error permanente del JavaScript. Para una edición ofrece vista previa por defecto y confirmación expresa. Si faltan argumentos autorizados usa arguments: null."
         )
     } else {
         common.to_owned()
@@ -160,6 +243,36 @@ pub(crate) fn generate(
                     return Ok(((analysis_bytes, blocked_review(&analysis)), None));
                 }
                 let capture = output.capture.ok_or("Falta la captura de Ca2Web")?;
+                let mut tests = tests
+                    .lock()
+                    .map_err(|_| "Estado de pruebas de Ca2Web inválido")?;
+                if tests.can_check_final(codex.delegation().is_some(), &submission.arguments) {
+                    let id = trials.len() + 1;
+                    activity.operational(
+                        "Ca2Web",
+                        format!("Prueba {id} de la entrega final en modo de lectura"),
+                    );
+                    let trace = activity.child();
+                    let checked = flow.complete(
+                        submission,
+                        &analysis,
+                        &capture,
+                        CallContext::default(),
+                        &trace,
+                        &mut tests,
+                    );
+                    activity.detail(
+                        "Ca2Web",
+                        "Prueba de la entrega final",
+                        &checked.check.detail,
+                    );
+                    trials.push(TrialSummary {
+                        id,
+                        status: checked.check.status,
+                        selected: false,
+                    });
+                    return Ok(((analysis_bytes, checked), Some(id)));
+                }
                 let selected = (
                     analysis_bytes,
                     match prepare_trial(submission, &analysis, &capture) {
@@ -242,7 +355,7 @@ fn trial_tool(
     ContextTool {
         definition: json!({
             "name":"ca2web_test",
-            "description":"Prueba el JavaScript candidato en una pestaña nueva. Devuelve un identificador de prueba, el veredicto y la evidencia para corregirlo en esta sesión.",
+            "description":"Prueba la candidata en una pestaña nueva. Para comprobar cada parámetro repite el mismo bundle cambiando solo ese argumento. Devuelve test_id, veredicto, evidencia y pruebas restantes.",
             "inputSchema":{
                 "type":"object",
                 "properties":{
@@ -270,8 +383,9 @@ fn trial_tool(
             let trace = flow.activity.child();
             let number = tests.attempts.len() + 1;
             flow.activity
-                .operational("Ca2Web", format!("Prueba {number} de {MAX_TESTS}"));
-            let checked = flow.complete(submission, &analysis, &capture, context, &trace);
+                .operational("Ca2Web", format!("Prueba {number}"));
+            let checked =
+                flow.complete(submission, &analysis, &capture, context, &trace, &mut tests);
             tests.interaction_attempted = interaction_was_attempted(&trace);
             if let Ok(mut evidence) = evidence.lock() {
                 evidence.renew_inspection_budget();
@@ -280,7 +394,12 @@ fn trial_tool(
             flow.activity
                 .detail("Ca2Web", &label, &checked.check.detail);
             flow.activity.record("Ca2Web", label);
-            let can_retry = !tests.interaction_attempted && number < MAX_TESTS;
+            let remaining = if tests.interaction_attempted {
+                0
+            } else {
+                tests.limit() - number
+            };
+            let can_retry = remaining > 0;
             if checked.check.status != CheckStatus::Match {
                 let next = if can_retry {
                     "Puede corregir la rutina o reunir más evidencia y volver a probar en esta sesión"
@@ -293,10 +412,10 @@ fn trial_tool(
             }
             let feedback = json!({
                 "test_id": number, "check": checked.check, "plugin_available":checked.artifact.is_some(),
-                "operations":trace.snapshot(), "can_retry":can_retry,
+                "operations":trace.snapshot(), "can_retry":can_retry, "tests_remaining":remaining,
                 "interaction_attempted":tests.interaction_attempted
             });
-            tests.attempts.push((analysis_bytes, checked));
+            tests.record(analysis_bytes, checked);
             Ok(feedback)
         }),
     }
@@ -305,20 +424,12 @@ fn trial_tool(
 fn interaction_was_attempted(trace: &ActivityLog) -> bool {
     trace.snapshot().iter().any(|entry| {
         entry.source == "Navegador"
-            && !matches!(
-                entry.message.split(" · ").next(),
-                Some(
-                    "browser.navigate"
-                        | "browser.read"
-                        | "browser.snapshot"
-                        | "browser.find"
-                        | "browser.wait_for"
-                        | "browser.tabs"
-                        | "browser.history"
-                        | "browser.follow"
-                        | "browser.scroll"
-                )
-            )
+            && !entry
+                .message
+                .split(" · ")
+                .next()
+                .and_then(|operation| operation.strip_prefix("browser."))
+                .is_some_and(gennie_browser::routines::read_only_method)
     })
 }
 
@@ -364,8 +475,9 @@ impl Flow {
         capture: &CapturedAnalysis,
         context: CallContext,
         trace: &ActivityLog,
+        tests: &mut Tests,
     ) -> Review {
-        let (mut artifact, arguments) = match prepare_trial(submission, analysis, capture) {
+        let (artifact, arguments) = match prepare_trial(submission, analysis, capture) {
             Ok(candidate) => candidate,
             Err(check) => return review(None, check.status, check.detail),
         };
@@ -391,6 +503,12 @@ impl Flow {
         if let Err(error) = validate_arguments(&artifact, &arguments) {
             return review(Some(artifact), CheckStatus::NotRun, error.to_string());
         }
+        let parameters = &analysis
+            .function
+            .as_ref()
+            .expect("Función validada")
+            .parameters;
+        tests.parameter_count = tests.parameter_count.max(parameters.len());
         self.activity
             .operational("Ca2Web", "Ejecutando la rutina con el navegador del banco");
         let source = artifact.functions[0]
@@ -419,7 +537,6 @@ impl Flow {
                 );
             }
         };
-        artifact.functions[0].verified = true;
         let actual = &result.result["data"];
         if let Ok(preview) = serde_json::to_string_pretty(actual)
             && preview.len() <= 4096
@@ -459,6 +576,13 @@ impl Flow {
                 "La rutina devolvió datos sin una observación confirmada del navegador.",
             );
         }
+        if unverified_tree_scope(&arguments, &result.observations) {
+            return review(
+                Some(artifact),
+                CheckStatus::Inconclusive,
+                "La prueba solo acreditó la selección inicial. Si el alcance lo permite, comprueba el cambio a otra opción del árbol con select_treeitem y verifica allí el encabezado y las filas.",
+            );
+        }
         let evidence = json!({
             "request":self.request, "analysis":analysis, "arguments":arguments, "result":actual,
             "browser_observations":result.observations, "matched_reference_rows":matched_reference_rows
@@ -491,15 +615,54 @@ impl Flow {
                     "Faltó una referencia completa de filas observadas para acreditar la lista.",
                 )
             }
-            Ok(check) => Review {
-                artifact: Some(artifact),
-                check,
-                trials: Vec::new(),
-                interaction_attempted: false,
-            },
+            Ok(check) => {
+                // Un eco de los argumentos junto a la colección no acredita un filtro.
+                let output = analysis
+                    .list_check
+                    .as_ref()
+                    .and_then(|plan| actual.pointer(&plan.result_pointer))
+                    .unwrap_or(actual);
+                tests.assess(artifact, check, parameters, &arguments, output)
+            }
             Err(error) => review(Some(artifact), CheckStatus::Inconclusive, error.to_string()),
         }
     }
+}
+
+// Un nombre que ya estaba seleccionado no demuestra que el argumento cambie de vista.
+// Solo se contrasta dentro de la prueba. El recibo no guarda los nombres de las listas.
+fn unverified_tree_scope(arguments: &Value, observations: &[Value]) -> bool {
+    let Some(arguments) = arguments.as_object() else {
+        return false;
+    };
+    arguments
+        .values()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .any(|name| {
+            let mut offered = false;
+            for event in observations {
+                let response = &event["response"];
+                if event["method"] == "read"
+                    && response["tree_items"].as_u64().is_some_and(|n| n > 1)
+                    && response["data"]
+                        .as_str()
+                        .is_some_and(|data| data.lines().any(|line| line.trim() == name))
+                {
+                    offered = true;
+                }
+                if event["method"] == "select_treeitem"
+                    && event["arguments"]["label"].as_str().map(str::trim) == Some(name)
+                {
+                    if response["changed"] == true {
+                        return false;
+                    }
+                    offered |= response["count"].as_u64().is_some_and(|n| n > 1);
+                }
+            }
+            offered
+        })
 }
 
 fn observed_empty_state(selector: &str, expected: &str, observations: &[Value]) -> bool {
@@ -683,12 +846,22 @@ fn decode_draft(
     let Some(parameters) = entry["parameters"].as_object() else {
         return Err("Faltan los parámetros de la función generada".into());
     };
+    let mut names = HashSet::new();
     if parameters.len() != function.parameters.len()
         || function.parameters.iter().any(|parameter| {
-            parameters.get(&parameter.name).is_none_or(|definition| {
-                definition["type"].as_str() != Some(parameter.r#type.as_str())
-                    || (definition["required"] != false) != parameter.required
-            })
+            !names.insert(&parameter.name)
+                || !gennie_browser::routines::identifier(&parameter.name)
+                || !matches!(
+                    parameter.r#type.as_str(),
+                    "string" | "integer" | "number" | "boolean"
+                )
+                || parameters.get(&parameter.name).is_none_or(|definition| {
+                    definition["type"].as_str() != Some(parameter.r#type.as_str())
+                        || definition
+                            .get("required")
+                            .is_some_and(|required| !required.is_boolean())
+                        || (definition["required"] != false) != parameter.required
+                })
         })
     {
         return Err(
@@ -702,46 +875,257 @@ fn decode_draft(
 
 fn validate_arguments(artifact: &Artifact, arguments: &Map<String, Value>) -> Result<()> {
     let entry: Value = serde_json::from_str(&artifact.functions[0].source)?;
-    let parameters = entry["parameters"]
-        .as_object()
-        .ok_or("Parámetros inválidos")?;
-    if arguments.keys().any(|name| !parameters.contains_key(name)) {
-        return Err("La prueba incluye parámetros que no declara la función".into());
-    }
-    for (name, definition) in parameters {
-        let Some(argument) = arguments.get(name) else {
-            if definition["required"] != false {
-                return Err(format!("Falta el argumento obligatorio {name}").into());
-            }
-            continue;
-        };
-        let valid = match definition["type"].as_str() {
-            Some("integer") => argument.is_i64() || argument.is_u64(),
-            Some("number") => argument.is_number(),
-            Some("boolean") => argument.is_boolean(),
-            Some("string") => argument.is_string(),
-            _ => false,
-        };
-        let outside_range = argument.as_f64().is_some_and(|number| {
-            definition["minimum"]
-                .as_f64()
-                .is_some_and(|min| number < min)
-                || definition["maximum"]
-                    .as_f64()
-                    .is_some_and(|max| number > max)
-        });
-        if !valid || outside_range {
-            return Err(
-                format!("El argumento {name} no cumple el tipo o el rango declarado").into(),
-            );
-        }
-    }
-    Ok(())
+    gennie_browser::routines::validate_arguments(&entry["parameters"], arguments)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample(
+        tests: &mut Tests,
+        source: &str,
+        args: Value,
+        output: Value,
+        status: CheckStatus,
+    ) -> Review {
+        let definitions = json!({
+            "lista":{"type":"string","required":false},
+            "busqueda":{"type":"string","required":false}
+        });
+        let artifact = bundle::decode(
+            &serde_json::to_vec(&json!({
+                "format":"lab-js-v1","id":"rows","name":"Filas","description":"Lee filas",
+                "origin":"https://fixture.test",
+                "functions":[{"name":"list_rows","description":"Lee filas","parameters":definitions,
+                    "source":source}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let parameters = ["lista", "busqueda"].map(|name| gennie_ca2web::Parameter {
+            name: name.into(),
+            r#type: "string".into(),
+            required: false,
+        });
+        tests.assess(
+            artifact,
+            Check {
+                status,
+                detail: "Muestra".into(),
+            },
+            &parameters,
+            &args,
+            &output,
+        )
+    }
+
+    #[test]
+    fn later_failure_invalidates_both_receipt_and_recovery_for_the_same_code() -> Result<()> {
+        use CheckStatus::{ExecutionFailed, Inconclusive, Match, Mismatch};
+        for failure in [ExecutionFailed, Mismatch, Inconclusive] {
+            let mut tests = Tests::default();
+            let source = "return rows;";
+            sample(&mut tests, source, json!({}), json!(["A"]), Match);
+            sample(&mut tests, source, json!({}), json!(["A"]), Match);
+            sample(
+                &mut tests,
+                source,
+                json!({"lista":"Otra"}),
+                json!(["B"]),
+                Match,
+            );
+            let good = sample(
+                &mut tests,
+                source,
+                json!({"busqueda":"C"}),
+                json!([]),
+                Match,
+            );
+            assert_eq!(good.check.status, Match);
+            tests.record(vec![], good);
+            let different = sample(&mut tests, "return other;", json!({}), Value::Null, failure);
+            tests.record(vec![], different);
+            assert_eq!(tests.last_match(), Some(1));
+            let failed = sample(
+                &mut tests,
+                source,
+                json!({"lista":"Otra"}),
+                Value::Null,
+                failure,
+            );
+            tests.record(vec![], failed);
+            assert_eq!(tests.last_match(), None);
+            let isolated = sample(&mut tests, source, json!({}), json!(["A"]), Match);
+            assert_eq!(isolated.check.status, Inconclusive);
+            let (_, selected) = tests.select(1)?;
+            assert_eq!(selected.check.status, Inconclusive);
+            assert!(!selected.artifact.unwrap().functions[0].verified);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unstable_output_cannot_prove_a_filter_works() {
+        use CheckStatus::{Inconclusive, Match};
+        let mut tests = Tests::default();
+        let source = "return rows;";
+        for (args, value) in [
+            (json!({}), 1),
+            (json!({}), 2),
+            (json!({"lista":"Otra"}), 3),
+            (json!({"busqueda":"C"}), 4),
+        ] {
+            let result = sample(&mut tests, source, args, json!([value]), Match);
+            assert_eq!(result.check.status, Inconclusive);
+        }
+    }
+
+    #[test]
+    fn parameter_coverage_requires_independent_changes_on_the_same_candidate() {
+        use CheckStatus::{Inconclusive, Match, Mismatch};
+        let mut tests = Tests::default();
+        let source = "return rows;";
+        let baseline = sample(&mut tests, source, json!({}), json!(["A", "B"]), Match);
+        assert_eq!(baseline.check.status, Inconclusive);
+        assert!(!baseline.artifact.unwrap().functions[0].verified);
+        assert!(
+            baseline.check.detail.contains("lista") && baseline.check.detail.contains("busqueda")
+        );
+        let other = json!({"lista":"Segunda"});
+        let filtered = json!({"lista":"Segunda","busqueda":"D"});
+        let together = sample(&mut tests, source, filtered.clone(), json!(["D"]), Match);
+        assert_eq!(together.check.status, Inconclusive);
+        let failed = sample(
+            &mut tests,
+            source,
+            other.clone(),
+            json!(["C", "D"]),
+            Mismatch,
+        );
+        assert_eq!(failed.check.status, Mismatch);
+        assert!(!failed.artifact.unwrap().functions[0].verified);
+        let repeated = sample(&mut tests, source, filtered, json!(["D"]), Match);
+        assert_eq!(repeated.check.status, Inconclusive);
+        let success = sample(&mut tests, source, other.clone(), json!(["C", "D"]), Match);
+        assert_eq!(success.check.status, Match);
+        assert!(success.artifact.unwrap().functions[0].verified);
+        let changed = sample(&mut tests, "return other;", other, json!(["C", "D"]), Match);
+        assert_eq!(changed.check.status, Inconclusive);
+    }
+
+    #[test]
+    fn parameter_coverage_rejects_an_ignored_option_and_omits_private_values() {
+        let mut tests = Tests::default();
+        for args in [
+            json!({}),
+            json!({"lista":"Privada"}),
+            json!({"busqueda":"Secreto"}),
+        ] {
+            let result = sample(
+                &mut tests,
+                "return rows;",
+                args,
+                json!(["A"]),
+                CheckStatus::Match,
+            );
+            assert_eq!(result.check.status, CheckStatus::Inconclusive);
+            assert!(
+                !result.check.detail.contains("Privada")
+                    && !result.check.detail.contains("Secreto")
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requiere Deno 2, con datos ficticios y sin abrir el navegador"]
+    fn parameter_coverage_compares_the_outputs_executed_by_deno() -> Result<()> {
+        let browser = crate::Browser::from_controller(gennie_browser::Controller::new(
+            std::path::PathBuf::new(),
+        ));
+        let mut tests = Tests::default();
+        let source = r#"
+            const rows = args.lista === 'Otra' ? ['Uno', 'Dos'] : ['Tres'];
+            return rows.filter(row => !args.busqueda || row === args.busqueda);
+        "#;
+        for (args, expected, status) in [
+            (json!({}), json!(["Tres"]), CheckStatus::Inconclusive),
+            (
+                json!({"lista":"Otra"}),
+                json!(["Uno", "Dos"]),
+                CheckStatus::Inconclusive,
+            ),
+            (
+                json!({"lista":"Otra","busqueda":"Dos"}),
+                json!(["Dos"]),
+                CheckStatus::Inconclusive,
+            ),
+            (json!({}), json!(["Tres"]), CheckStatus::Match),
+        ] {
+            let execution = runner::execute(
+                &browser,
+                "https://fixture.test",
+                source,
+                args.clone(),
+                CallContext::default(),
+                runner::ExecutionOptions {
+                    collect_evidence: true,
+                    read_only: true,
+                },
+                None,
+            )?;
+            let output = execution.result["data"].clone();
+            assert_eq!(output, expected);
+            let result = sample(&mut tests, source, args, output, CheckStatus::Match);
+            assert_eq!(result.check.status, status);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tree_scope_requires_an_observed_switch_for_a_named_list() {
+        let args = json!({"lista":"Principal"});
+        let tree =
+            json!({"method":"read","response":{"data":"Principal\nSecundarias","tree_items":2}});
+        let mut events = vec![tree];
+        assert!(unverified_tree_scope(&args, &events));
+        assert!(!unverified_tree_scope(&json!({"busqueda":"otro"}), &events));
+        events.push(json!({"method":"select_treeitem","arguments":{"label":"Principal"},"response":{"changed":false,"count":2}}));
+        assert!(unverified_tree_scope(&args, &events));
+        events[1]["response"]["changed"] = json!(true);
+        assert!(!unverified_tree_scope(&args, &events));
+        assert!(unverified_tree_scope(
+            &json!({"lista":"Secundarias"}),
+            &events
+        ));
+        events[0]["response"]["tree_items"] = json!(1);
+        assert!(!unverified_tree_scope(
+            &json!({"lista":"Secundarias"}),
+            &events
+        ));
+    }
+
+    #[test]
+    fn final_check_respects_delegation_arguments_and_remaining_budget() {
+        let mut tests = Tests::default();
+        assert!(tests.can_check_final(true, &json!({})));
+        assert!(!tests.can_check_final(false, &json!({})));
+        assert!(!tests.can_check_final(true, &Value::Null));
+        tests.interaction_attempted = true;
+        assert!(!tests.can_check_final(true, &json!({})));
+        tests.interaction_attempted = false;
+        for _ in 0..BASE_TESTS {
+            tests
+                .attempts
+                .push((vec![], review(None, CheckStatus::ExecutionFailed, "Falló")));
+        }
+        assert!(!tests.can_check_final(true, &json!({})));
+        tests.parameter_count = 2;
+        assert!(tests.can_check_final(true, &json!({})));
+        assert_eq!(tests.limit(), BASE_TESTS + 2);
+        tests.interaction_attempted = true;
+        assert!(tests.can_test().is_err());
+    }
 
     #[test]
     fn failed_read_can_be_retried_and_final_receipt_selects_the_tested_candidate() -> Result<()> {
@@ -770,6 +1154,39 @@ mod tests {
         assert_eq!(analysis, b"segunda");
         assert_eq!(selected.check.status, CheckStatus::Match);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requiere Deno 2, sin abrir el navegador"]
+    fn rejected_delegated_click_allows_repair_without_replaying_an_action() -> Result<()> {
+        let trace = ActivityLog::default();
+        let browser = crate::Browser::from_controller(gennie_browser::Controller::new(
+            std::path::PathBuf::new(),
+        ));
+        let error = runner::execute(
+            &browser,
+            "https://example.test",
+            r#"await browser.click({selector:"button"});"#,
+            json!({}),
+            CallContext::default(),
+            runner::ExecutionOptions {
+                collect_evidence: true,
+                read_only: true,
+            },
+            Some(&trace),
+        )
+        .err()
+        .ok_or("Se envió el clic delegado")?;
+        assert!(
+            error
+                .to_string()
+                .contains("solo permite operaciones de lectura")
+        );
+        let tests = Tests {
+            interaction_attempted: interaction_was_attempted(&trace),
+            ..Tests::default()
+        };
+        tests.can_test()
     }
 
     #[test]
@@ -811,6 +1228,18 @@ mod tests {
             serde_json::from_slice::<Value>(&archived)?,
             payload["analysis"]
         );
+
+        let mut repeated = payload.clone();
+        repeated["analysis"]["function"]["parameters"] = json!([
+            {"name":"lista","type":"string","required":false},
+            {"name":"lista","type":"string","required":false}
+        ]);
+        repeated["bundle"]["functions"][0]["parameters"] = json!({
+            "lista":{"type":"string","required":false},
+            "busqueda":{"type":"string","required":false}
+        });
+        let (draft, _, spec) = decode_submission(&serde_json::to_vec(&repeated)?)?;
+        assert!(decode_draft(draft, &spec, "https://fixture.test").is_err());
 
         payload["arguments"] = json!([]);
         let (submission, archived, analysis) = decode_submission(&serde_json::to_vec(&payload)?)?;

@@ -356,7 +356,7 @@ fn monitored(
         .to_owned();
     if evidence.is_some() && name == "browser_read" {
         tool.definition["description"] = json!(
-            "Comprueba texto puntual de la pestaña capturada con un selector del documento principal. Para obtener direcciones de enlaces usa el modo links en el JavaScript de la rutina."
+            "Comprueba texto puntual en la pestaña capturada. Si browser_find ubica el elemento dentro de un marco, concatena el frame_selector_prefix de la coincidencia con el selector local del campo. Para obtener direcciones de enlaces usa el modo links en el JavaScript de la rutina."
         );
         let schema = &mut tool.definition["inputSchema"];
         schema["required"] = json!(["selector"]);
@@ -433,7 +433,7 @@ fn monitored(
                             .as_str()
                             .is_some_and(|mode| mode != "text")
                     {
-                        return Err("Ca2Web lee texto puntual del documento principal".into());
+                        return Err("Ca2Web lee texto por selector. En un marco, antepón frame_selector_prefix al selector del campo.".into());
                     }
                     arguments["max_chars"] = json!(1024);
                 } else {
