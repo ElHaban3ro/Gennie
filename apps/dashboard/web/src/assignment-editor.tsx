@@ -7,6 +7,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
+import { parseJson } from "./parse-json"
 import { request, type Assignment, type AssignmentDocument, type DashboardAction, type Snapshot } from "./bridge"
 import { date } from "./overview"
 
@@ -22,31 +23,41 @@ export function AssignmentEditor({ item, timezone, busy, onAction, onClose }: {
   const [error, setError] = useState("")
   const [technical, setTechnical] = useState<string | null>(null)
   return <Dialog open onOpenChange={open => { if (!open && !busy) onClose() }}>
-    <DialogContent className="max-h-[85vh] overflow-auto">
+    <DialogContent className="sm:max-w-xl" showCloseButton={!busy}>
       <DialogHeader><DialogTitle>{item ? "Editar encargo" : "Crear encargo"}</DialogTitle>
         <DialogDescription>Guarda el plan y sus datos para consultarlos desde Gennie.</DialogDescription></DialogHeader>
-      <form className="grid gap-3" onSubmit={async event => {
+      <form className="grid gap-4" onSubmit={async event => {
         event.preventDefault()
         setError("")
         try {
-          const parsed = technical === null ? draft : JSON.parse(technical) as AssignmentDocument
+          const parsed = technical === null ? draft : parseJson(technical, "los datos del plan") as AssignmentDocument
           if (await onAction({ action: "save_assignment", id: item?.id ?? null, revision: item?.revision ?? null, request_key: key, document: parsed })) onClose()
           else setError("El encargo no se guardó. Revisa el aviso de Gennie.")
         } catch (error) { setError((error as Error).message) }
       }}>
         {technical === null ? <>
-          <Label htmlFor="assignment-title">Título</Label>
-          <Input id="assignment-title" required value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })} />
-          <Label htmlFor="assignment-description">Descripción</Label>
-          <Textarea id="assignment-description" required value={draft.description} onChange={event => setDraft({ ...draft, description: event.target.value })} />
-          <Label htmlFor="assignment-status">Estado</Label>
-          <Select id="assignment-status" value={draft.status} disabled={busy}
-            options={[{ value: "active", label: "Activo" }, { value: "paused", label: "Pausado" }, { value: "completed", label: "Completado" }, { value: "cancelled", label: "Cancelado" }]}
-            onValueChange={status => setDraft({ ...draft, status })} />
-          <Label htmlFor="assignment-priority">Prioridad</Label>
-          <Select id="assignment-priority" value={draft.priority} disabled={busy}
-            options={[{ value: "low", label: "Baja" }, { value: "normal", label: "Normal" }, { value: "high", label: "Alta" }, { value: "critical", label: "Crítica" }]}
-            onValueChange={priority => setDraft({ ...draft, priority })} />
+          <div className="field">
+            <Label htmlFor="assignment-title">Título</Label>
+            <Input id="assignment-title" placeholder="Ej. Preparar el informe semanal" required value={draft.title} onChange={event => setDraft({ ...draft, title: event.target.value })} />
+          </div>
+          <div className="field">
+            <Label htmlFor="assignment-description">Descripción</Label>
+            <Textarea id="assignment-description" rows={4} placeholder="Describe qué debe hacer Gennie y el resultado que esperas." required value={draft.description} onChange={event => setDraft({ ...draft, description: event.target.value })} />
+          </div>
+          <div className="grid gap-3 min-[420px]:grid-cols-2">
+            <div className="field">
+              <Label htmlFor="assignment-status">Estado</Label>
+              <Select id="assignment-status" value={draft.status} disabled={busy}
+                options={[{ value: "active", label: "Activo" }, { value: "paused", label: "Pausado" }, { value: "completed", label: "Completado" }, { value: "cancelled", label: "Cancelado" }]}
+                onValueChange={status => setDraft({ ...draft, status })} />
+            </div>
+            <div className="field">
+              <Label htmlFor="assignment-priority">Prioridad</Label>
+              <Select id="assignment-priority" value={draft.priority} disabled={busy}
+                options={[{ value: "low", label: "Baja" }, { value: "normal", label: "Normal" }, { value: "high", label: "Alta" }, { value: "critical", label: "Crítica" }]}
+                onValueChange={priority => setDraft({ ...draft, priority })} />
+            </div>
+          </div>
           {draft.monitoring?.guide_provider && <div className="grid gap-2">
             <p className="text-sm text-muted-foreground">Este encargo conserva un permiso limitado a {draft.monitoring.guide_provider === "openai_decisions" ? "OpenAI directo" : "OpenRouter"}. Puedes autorizar los mismos campos para el Guía configurado en Empleados.</p>
             <Button variant="outline" size="sm" type="button" className="w-fit" onClick={() => {
@@ -59,16 +70,17 @@ export function AssignmentEditor({ item, timezone, busy, onAction, onClose }: {
           <Textarea id="assignment-document" rows={14} className="font-mono" value={technical} onChange={event => setTechnical(event.target.value)} />
           <Button variant="outline" size="sm" type="button" className="w-fit" onClick={() => {
             try {
-              const parsed = JSON.parse(technical)
+              const parsed = parseJson(technical, "los datos del plan")
               if (!parsed || Array.isArray(parsed) || typeof parsed !== "object") throw new Error("El plan debe ser un objeto JSON.")
-              setDraft(parsed)
+              setDraft(parsed as AssignmentDocument)
               setTechnical(null)
               setError("")
             } catch (error) { setError((error as Error).message) }
           }}><ArrowLeft /> Volver al formulario</Button>
         </>}
         {error && <p role="alert" className="text-destructive">{error}</p>}
-        <DialogFooter><Button disabled={busy}><Save /> {busy ? "Guardando…" : "Guardar encargo"}</Button></DialogFooter>
+        <DialogFooter><Button variant="outline" type="button" disabled={busy} onClick={onClose}>Cancelar</Button>
+          <Button disabled={busy}><Save /> {busy ? "Guardando…" : "Guardar encargo"}</Button></DialogFooter>
       </form>
     </DialogContent>
   </Dialog>
@@ -173,7 +185,7 @@ export function AssignmentRecords({ item }: { item: Assignment }) {
   const operations = {
     configure: ["Configurar política", { configuration: {
       assignment: reference, expected_policy_revision: 0, trigger: item.document.monitoring ? "preparation" : "delivery",
-      dst: { repeated: "earlier", missing: "skip" }, target: { kind: "web", plugin_id: "", function: "", revision: 1 },
+      dst: { repeated: "earlier", missing: "skip" }, target: item.script_target ?? { kind: "web", plugin_id: "", function: "", revision: 1 },
       arguments: item.document.monitoring?.source.arguments ?? {}, misfire: "skip_missed", max_lateness_minutes: 30, until: null, enabled: false,
     } }],
     pause: ["Pausar política", { policy_id: "", expected_revision: 0 }],
@@ -211,22 +223,23 @@ export function AssignmentRecords({ item }: { item: Assignment }) {
       setPending(false)
     }
   }
-  return <div className="grid gap-2">
-    <div className="flex flex-wrap gap-2">
+  return <div className="grid gap-3">
+    <div className="flex flex-wrap items-center gap-2">
       <ActionMenu label="Políticas y propuestas" icon={ListChecks} actions={[
         { label: "Ver políticas", icon: ListChecks, disabled: pending, run: () => void read("Políticas", "policies") },
         { label: "Ver propuestas", icon: FileText, disabled: pending, run: () => void read("Propuestas", "proposals") },
         { label: "Ver archivadas", icon: Archive, disabled: pending, run: () => void read("Archivadas", "archived") },
         { label: advanced ? "Ocultar gestión avanzada" : "Gestionar políticas y propuestas", icon: SlidersHorizontal, run: () => setAdvanced(!advanced) },
       ]} />
+      {pending && <span role="status" className="subtle text-xs">Consultando…</span>}
     </div>
-    {advanced && <form className="grid gap-2" onSubmit={async event => {
+    {advanced && <form className="grid gap-3 rounded-xl bg-muted p-3" onSubmit={async event => {
       event.preventDefault()
       if (!operation || !selected) return
       setPending(true)
       setError("")
       try {
-        const data = JSON.parse(payload)
+        const data = parseJson(payload, "los parámetros de la operación")
         if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Escribe un objeto JSON.")
         const value = await request({
           action: proposalActions.includes(operation) ? "assignment_proposal_change" : "assignment_policy_change",
@@ -255,7 +268,7 @@ export function AssignmentRecords({ item }: { item: Assignment }) {
       {selected && <>
         <Label htmlFor="assignment-operation-parameters">Parámetros (JSON)</Label>
         <Textarea id="assignment-operation-parameters" rows={6} required value={payload} onChange={event => setPayload(event.target.value)} className="font-mono" />
-        <Button type="submit" size="sm" disabled={pending}><Play /> {selected[0]}</Button>
+        <Button type="submit" size="sm" className="h-auto min-h-8 whitespace-normal" disabled={pending}><Play /> {selected[0]}</Button>
       </>}
     </form>}
     {error && <p role="alert" className="text-destructive">{error}</p>}

@@ -281,13 +281,13 @@ async function verifyOptionalToken() {
   await page.getByRole("heading", { name: "Resumen", exact: true }).waitFor();
   await page.getByRole("button", { name: "Usuarios", exact: true }).click();
   await page.getByText("María Pérez", { exact: true }).waitFor();
-  await page.getByText("Fernando", { exact: true }).waitFor();
+  await page.getByRole("main").getByText("Fernando", { exact: true }).waitFor();
   const failedLogin = () => post(url, "/api/auth/login", { username: "fernando", password: "incorrecta" }, { "X-Gennie-Access": token });
   for (let attempt = 0; attempt < 5; attempt++) assert.equal((await failedLogin()).status, 401);
   assert.equal((await failedLogin()).status, 429);
 }
 
-async function verifyWorkspace(page, endpoint, command) {
+async function verifyWorkspace(page, endpoint, command, errors) {
   const source = await command({ action: "plugin_change", change: {
     action: "mcp_save", expected_revision: 0,
     specification: { id: "fixture", name: "Fuente de prueba", connection: { type: "stdio", command: "/usr/bin/false", args: [], env_vars: [] }, timeout_seconds: 2 },
@@ -449,12 +449,27 @@ process.stdin.once("data", () => {
   await dialog.getByRole("button", { name: "Editar datos del plan" }).click();
   const document = dialog.getByRole("textbox", { name: "Datos del plan (JSON)" });
   const plan = JSON.parse(await document.inputValue());
+  await document.fill("{");
+  await dialog.getByRole("button", { name: "Guardar encargo" }).click();
+  await dialog.getByRole("alert").filter({ hasText: "JSON inválido en los datos del plan" }).waitFor();
+  assert.equal(await document.inputValue(), "{");
   plan.applications.push({ name: "Notas", kind: "desktop", url: null });
   await document.fill(JSON.stringify(plan));
   await dialog.getByRole("button", { name: "Guardar encargo" }).click();
   const assignment = page.getByRole("button", { name: "Encargo de prueba", exact: true });
   const assignmentRow = page.getByRole("row").filter({ has: assignment });
   const executionCell = assignmentRow.getByRole("cell").nth(2);
+  await assignmentSearch.fill("sin resultados");
+  await page.getByRole("button", { name: "Limpiar filtros" }).click();
+  assert.equal(await assignmentSearch.inputValue(), "");
+  await assignment.waitFor();
+  await page.keyboard.press("Control+k");
+  const searchDialog = page.getByRole("dialog", { name: "Buscar en Gennie" });
+  await searchDialog.getByRole("combobox").fill("Encargo de prueba");
+  await searchDialog.getByRole("option", { name: "Encargo de prueba" }).click();
+  await dialog.getByRole("heading", { name: "Encargo de prueba" }).waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
   if (process.platform === "darwin") await assignment.locator('[data-slot="source-logo"] img').waitFor();
   await assignment.click();
   if (process.platform === "darwin") await dialog.locator('[data-slot="source-logo"] img').waitFor();
@@ -484,6 +499,20 @@ process.stdin.once("data", () => {
 
   await nav.getByRole("button", { name: "Plugins" }).click();
   await page.getByRole("tab", { name: "Fuentes MCP" }).click();
+  await page.getByRole("button", { name: "Añadir fuente MCP" }).click();
+  const configuration = dialog.getByRole("textbox", { name: "Configuración JSON" });
+  await configuration.fill("{");
+  await dialog.getByRole("button", { name: "Guardar", exact: true }).click();
+  await dialog.getByRole("alert").filter({ hasText: "JSON inválido en la configuración MCP" }).waitFor();
+  assert.equal(await configuration.inputValue(), "{");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  assert.equal(await page.getByText(/JSON inválido en la configuración MCP/).count(), 0);
+  await page.getByRole("button", { name: "Añadir fuente MCP" }).click();
+  await configuration.waitFor();
+  assert.equal(await dialog.getByRole("alert").count(), 0);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
   await page.getByRole("button", { name: /^Fuente de prueba/ }).click();
   await dialog.getByRole("heading", { name: "Fuente de prueba" }).waitFor();
   await page.keyboard.press("Escape");
@@ -520,9 +549,31 @@ process.stdin.once("data", () => {
   await page.getByRole("button", { name: "Volver a la lista", exact: true }).click();
   await pluginList.getByRole("textbox", { name: "Buscar plugins" }).fill("inexistente");
   await pluginList.getByText("Sin coincidencias", { exact: true }).waitFor();
-  await pluginList.getByRole("textbox", { name: "Buscar plugins" }).clear();
+  await pluginList.getByRole("button", { name: "Limpiar filtro" }).click();
+  for (const builder of ["Ca2Web", "Ca2Web Boss"]) {
+    const name = `Construir con ${builder}`;
+    await pluginList.getByRole("button", { name, exact: true }).click();
+    await page.getByRole("heading", { name, exact: true }).waitFor();
+    await page.getByLabel("Qué debe hacer el plugin").fill("Objetivo local de prueba");
+    assert.equal(await page.getByRole("button", { name: "Construir y guardar" }).isDisabled(), true);
+    await page.getByRole("button", { name: "Cancelar", exact: true }).click();
+  }
   await pluginList.getByRole("button", { name: /Plugin ficticio/ }).click();
   await page.getByRole("heading", { name: "Plugin ficticio", exact: true }).waitFor();
+  for (const name of ["Manifiesto", "Probar", "Historial", "Código"]) {
+    const tab = page.getByRole("tab", { name, exact: true });
+    await tab.click();
+    assert.equal(await tab.getAttribute("aria-selected"), "true");
+  }
+  await page.getByRole("button", { name: "Editar", exact: true }).click();
+  await page.getByRole("button", { name: "Añadir función" }).click();
+  await page.getByRole("button", { name: "Quitar función" }).click();
+  const parameters = page.getByRole("textbox", { name: "Parámetros JSON" });
+  await parameters.fill("{");
+  await page.getByRole("button", { name: "Guardar", exact: true }).click();
+  await page.getByRole("alert").filter({ hasText: "JSON inválido en los parámetros de «consultar»" }).waitFor();
+  assert.equal(await parameters.inputValue(), "{");
+  await page.getByRole("button", { name: "Cancelar", exact: true }).click();
 
   await nav.getByRole("button", { name: "Empleados" }).click();
   await page.getByRole("columnheader", { name: "Ejecución" }).waitFor();
@@ -895,6 +946,17 @@ print("OK")
   await page.setViewportSize({ width: 390, height: 844 });
   await nav.getByRole("button", { name: "Resumen" }).click();
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await nav.getByRole("button", { name: "Chats" }).click();
+  await chatPanel.locator('[aria-controls="assistant-options"]').click();
+  await alternate.click();
+  await chatPanel.getByRole("button", { name: /^Asistente alterno/ }).waitFor();
+  for (const label of ["Empleados", "Usuarios", "Ajustes", "Mi cuenta"]) {
+    await nav.getByRole("button", { name: "Más", exact: true }).click();
+    await page.getByRole("dialog", { name: "Más secciones" }).getByRole("button", { name: label, exact: true }).click();
+    await page.getByRole("heading", { name: label, exact: true, level: 1 }).waitFor();
+    assert.equal(await page.getByRole("main").evaluate(area => area.scrollWidth <= area.clientWidth), true, label);
+  }
+  await page.setViewportSize({ width: 1280, height: 800 });
   assert.deepEqual(errors, []);
   const current = (await command({ action: "snapshot" })).result.data;
   assert.equal(current.conversations.length, 0);
@@ -949,7 +1011,7 @@ with sqlite3.connect(sys.argv[1]) as db:
   const expected = ["A", "B", "C", "D"].flatMap(letter =>
     Array.from({ length: 8 }, (_, index) => `Mensaje ${letter}${index + 1}`));
   assert.deepEqual(previousMessages, [...expected, "Mensaje del alterno"]);
-  if (!authOnly) await verifyWorkspace(page, new URL("/api/command", url), command);
+  if (!authOnly) await verifyWorkspace(page, new URL("/api/command", url), command, errors);
   await verifyAccounts(url, page);
   assert.deepEqual(errors, []);
   await stop();

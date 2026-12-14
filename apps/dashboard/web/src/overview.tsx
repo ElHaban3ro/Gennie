@@ -1,6 +1,6 @@
 import Markdown from "react-markdown"
 import {
-  Activity, ArrowRight, ArrowUpRight, AudioLines, CalendarClock,
+  Activity, ArrowRight, ArrowUpRight, AudioLines, CalendarClock, Users,
   ClipboardList, Clock3, Inbox, MessageSquareText, Radio, SquareTerminal,
   type LucideIcon,
 } from "lucide-react"
@@ -59,7 +59,7 @@ export function AssignmentTable({ items, zone, onOpen, actionsFor, empty }: {
 }) {
   if (!items.length) return empty
 
-  return <Table className="min-w-115 table-fixed">
+  return <Table className="assignment-table min-w-115 table-fixed">
     <colgroup><col /><col className="w-27" /><col className="w-39" /><col className="w-12" /></colgroup>
     <TableHeader className="bg-muted">
       <TableRow className="hover:bg-transparent">
@@ -75,7 +75,7 @@ export function AssignmentTable({ items, zone, onOpen, actionsFor, empty }: {
         const open = () => onOpen(item)
         return <RowActions key={item.id} label={item.title || "Encargo"} actions={actionsFor(item)} onOpen={open}>{control =>
           <TableRow>
-            <TableCell className="max-w-0 py-1.5 pl-2">
+            <TableCell className="max-w-0 py-1.5 pl-3">
               <Button variant="ghost" size="sm" className="h-auto min-h-9 w-full justify-start gap-3 px-2 py-1 hover:bg-transparent" onClick={open} title={item.title || undefined}>
                 <AssignmentIcon item={item} /><span className="truncate">{item.title || "Encargo sin título"}</span>
               </Button>
@@ -101,7 +101,7 @@ export function AssignmentDetails({ item, zone, onClose, children }: { item: Ass
     ["Actualizado", date(item.updated_at, zone)],
   ].filter(([, value]) => value) : []
   return <Dialog open={!!item} onOpenChange={open => { if (!open) onClose() }}>
-    {item && <DialogContent className="max-h-[85vh] overflow-auto">
+    {item && <DialogContent className="sm:max-w-xl">
       <DialogHeader className="flex-row items-start gap-3 pr-6 text-left">
         {logo && <SourceLogo {...logo} size="size-16 rounded-xl text-xl" />}
         <div className="grid min-w-0 gap-2">
@@ -159,7 +159,7 @@ export function Services({ snapshot, onConnect, onSettings, showConversationMode
       {onSettings && <Button variant="ghost" size="icon-xs" aria-label="Ir a ajustes" onClick={onSettings}><ArrowUpRight /></Button>}
     </div>
     <div className="divide-y">
-      {rows.map(({ title, detail, icon: Icon, status: [label, tone] }) => <div key={title} className="flex min-h-14 items-center gap-2.5 px-3.5 py-2">
+      {rows.map(({ title, detail, icon: Icon, status: [label, tone] }) => <div key={title} className="flex min-h-16 items-center gap-3 px-5 py-3 max-sm:px-4">
         <span className="icon-tile"><Icon size={15} /></span>
         <div className="min-w-0 flex-1"><p className="font-medium">{title}</p><p className="subtle truncate text-xs" title={title === "Telegram" ? telegram : detail}>{detail}</p></div>
         <Status label={label} tone={tone} />
@@ -175,13 +175,14 @@ function AssistantChats({ assistants, zone, onOpen, onAll }: {
   assistants: AssistantChat[]; zone: string; onOpen: (id: string) => void; onAll: () => void
 }) {
   const ordered = [...assistants].sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""))
-  return <Card className="surface grow">
+  return <Card className="surface">
     <div className="surface-header"><h2 className="section-title"><MessageSquareText size={15} className="subtle" /> Conversaciones</h2>
       <Button variant="ghost" size="sm" className="subtle" onClick={onAll}>Abrir chats <ArrowRight /></Button>
     </div>
+    {!ordered.length && <Empty icon={MessageSquareText} title="Sin asistentes" action={<Button size="sm" variant="outline" onClick={onAll}>Ir a Chats</Button>} />}
     <div className="divide-y">{ordered.slice(0, 4).map(assistant =>
       <Button key={assistant.id} variant="ghost" onClick={() => onOpen(assistant.id)}
-        className="h-auto min-h-13 w-full justify-start gap-3 rounded-none px-4 py-2 text-left">
+        className="h-auto min-h-15 w-full justify-start gap-3 rounded-none px-5 py-2.5 text-[13px] max-sm:px-4 text-left">
         <AssistantAvatar assistant={assistant} />
         <span className="min-w-0 flex-1"><span className="block truncate">{assistant.name}</span>
           {assistant.last_message && <span className="subtle block truncate text-xs font-normal">
@@ -189,10 +190,37 @@ function AssistantChats({ assistants, zone, onOpen, onAll }: {
               components={{ p: ({ children }) => <span>{children}</span> }}>
               {assistant.last_message.trim().split(/\r?\n/, 1)[0]}
             </Markdown>
-          </span>}</span>
+          </span>}{!assistant.last_message && <span className="subtle block text-xs font-normal">Sin mensajes</span>}</span>
         {assistant.updated_at && <span className="mono-data subtle">{date(assistant.updated_at, zone)}</span>}
       </Button>)}</div>
   </Card>
+}
+
+// La esfera representa la hora de la ejecución en la misma zona que el texto.
+function ExecutionClock({ value, zone }: { value?: string | null; zone: string }) {
+  const parsed = value ? new Date(value) : null
+  let time: string | undefined
+  if (parsed && !Number.isNaN(parsed.valueOf())) {
+    const options = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" } as const
+    try {
+      time = new Intl.DateTimeFormat("es", { ...options, timeZone: zone || undefined }).format(parsed)
+    } catch {
+      time = new Intl.DateTimeFormat("es", options).format(parsed)
+    }
+  }
+  const [hour, minute] = time?.split(":").map(Number) ?? [0, 0]
+  return <svg viewBox="0 0 112 112" aria-hidden className="execution-clock">
+    <circle cx="56" cy="56" r="54" fill="none" stroke="currentColor" opacity=".12" />
+    {Array.from({ length: 60 }, (_, tick) =>
+      <path key={tick} transform={`rotate(${tick * 6} 56 56)`} d={tick % 5 ? "M56 8v4" : "M56 8v9"}
+        stroke="currentColor" strokeWidth={tick % 5 ? 1 : 2} opacity={tick % 5 ? .4 : 1} />)}
+    {time && <g stroke="currentColor" strokeLinecap="round">
+      <path d="M56 56V32" strokeWidth="3.5" transform={`rotate(${hour * 30 + minute / 2} 56 56)`} />
+      <path d="M56 62V20" strokeWidth="2" transform={`rotate(${minute * 6} 56 56)`} />
+      <circle cx="56" cy="56" r="3" fill="currentColor" />
+    </g>}
+    {!time && <path d="M44 56H68" stroke="currentColor" strokeWidth="2" />}
+  </svg>
 }
 
 export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpenChat, onAssignments, onChats, onSettings, onConnect, busy }: {
@@ -206,20 +234,34 @@ export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpen
   const upcoming = scheduled[0]
   const priority = [...snapshot.assignments].sort((a, b) =>
     Number(b.status === "active") - Number(a.status === "active") || b.updated_at.localeCompare(a.updated_at))
-  return <div className="flex min-w-0 grow flex-col gap-5">
-    <Card className="surface overview-metrics grid grid-cols-1 divide-y sm:grid-cols-3 sm:divide-x sm:divide-y-0" aria-label="Resumen del espacio">
-      {[
-        { name: "Encargos activos", icon: ClipboardList, value: snapshot.assignments_enabled ? String(active.length) : "—", detail: snapshot.assignments_enabled ? `${snapshot.assignments.length} registrados` : "Módulo desactivado", action: onAssignments },
-        { name: "Próxima ejecución", icon: CalendarClock, value: upcoming?.next ? date(upcoming.next, snapshot.timezone) : "Sin programar", detail: upcoming?.title || "Encargos", action: upcoming ? () => onOpenAssignment(upcoming) : onAssignments },
-        { name: "Asistentes", icon: MessageSquareText, value: String(snapshot.assistant_chats.length), detail: "Conversaciones", action: onChats },
-      ].map(({ name, icon: Icon, value, detail, action }) => <Button key={name} variant="ghost" className="group h-auto min-w-0 flex-col items-start gap-1.5 rounded-none px-4 py-3 text-left sm:gap-2 sm:py-4" onClick={action}>
-        <span className="subtle flex w-full items-center gap-2 text-xs font-medium"><Icon size={14} /><span className="truncate">{name}</span><ArrowUpRight size={13} className="ml-auto shrink-0 opacity-60 group-hover:text-primary group-hover:opacity-100" /></span>
-        <span className="max-w-full truncate text-[clamp(1.15rem,2.15vw,1.85rem)] leading-tight font-[760] tracking-[-0.045em] text-primary tabular-nums">{value}</span>
-        <span className="subtle max-w-full truncate text-xs font-normal">{detail}</span>
-      </Button>)}
-    </Card>
-    <div className="work-grid grow">
-      <div className="flex min-w-0 flex-col gap-5">
+  return <div className="grid min-w-0 gap-5">
+    <section className="overview-metrics" aria-label="Resumen del espacio">
+      <Button variant="ghost" className="metric next-execution" onClick={upcoming ? () => onOpenAssignment(upcoming) : onAssignments}>
+        <span className="metric-label"><CalendarClock /> Próxima ejecución</span>
+        <span className="metric-value">{upcoming?.next ? date(upcoming.next, snapshot.timezone) : "Sin programar"}</span>
+        <span className="metric-caption">{upcoming?.title || "Encargos"}</span>
+        <ExecutionClock value={upcoming?.next} zone={snapshot.timezone} />
+      </Button>
+      <Button variant="ghost" className="metric" onClick={onAssignments}>
+        <span className="metric-label"><ClipboardList /> Encargos activos <ArrowUpRight /></span>
+        <span className="metric-value">{snapshot.assignments_enabled ? active.length : "—"}</span>
+        <span className="metric-caption">{snapshot.assignments_enabled
+          ? snapshot.assignments.length === 1 ? "1 registrado" : `${snapshot.assignments.length} registrados`
+          : "Módulo desactivado"}</span>
+        {snapshot.assignments_enabled && snapshot.assignments.length > 0 &&
+          <span aria-hidden className="active-ratio"><span style={{ width: `${100 * active.length / snapshot.assignments.length}%` }} /></span>}
+      </Button>
+      <Button variant="ghost" className="metric" onClick={onChats}>
+        <span className="metric-label"><Users /> Asistentes <ArrowUpRight /></span>
+        <span className="metric-value">{snapshot.assistant_chats.length}</span>
+        <span className="metric-caption">Conversaciones</span>
+        <span className="metric-avatars" aria-hidden>
+          {snapshot.assistant_chats.slice(0, 3).map(assistant => <span key={assistant.id}>{Array.from(assistant.name)[0]}</span>)}
+        </span>
+      </Button>
+    </section>
+    <div className="work-grid">
+      <div className="grid min-w-0 content-start gap-5">
         <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><ClipboardList size={15} className="subtle" /> Encargos</h2>
             <Button variant="ghost" size="sm" className="subtle" onClick={onAssignments}>Ver todos <ArrowRight /></Button>
@@ -231,22 +273,26 @@ export function Overview({ snapshot, assignmentActions, onOpenAssignment, onOpen
         </Card>
         <AssistantChats assistants={snapshot.assistant_chats} zone={snapshot.timezone} onOpen={onOpenChat} onAll={onChats} />
       </div>
-      <div className="flex min-w-0 flex-col gap-5">
-        <Services snapshot={snapshot} onConnect={onConnect} onSettings={onSettings} busy={busy} />
-        <Card className="surface grow">
+      <div className="grid min-w-0 content-start gap-5">
+        <Card className="surface">
           <div className="surface-header"><h2 className="section-title"><Clock3 size={15} className="subtle" /> Agenda</h2></div>
-          {scheduled.length ? <div className="divide-y">{scheduled.slice(0, 3).map(item =>
+          {scheduled.length ? <div className="agenda">{scheduled.slice(0, 3).map(item =>
             <RowActions key={item.id} label={item.title || "Encargo"} actions={assignmentActions(item)} onOpen={() => onOpenAssignment(item)}>{control =>
               <div className="flex items-center gap-1 pr-2">
-                <Button variant="ghost" className="h-auto min-w-0 flex-1 justify-start gap-3 rounded-none px-4 py-2.5 text-left" onClick={() => onOpenAssignment(item)}>
-                  <AssignmentIcon item={item} /><span className="min-w-0 flex-1"><span className="block truncate">{item.title || "Encargo"}</span>
-                    <span className="mono-data subtle block">{item.next && date(item.next, snapshot.timezone)}</span></span>
+                <Button variant="ghost" className="h-auto min-w-0 flex-1 justify-start gap-3 px-2 py-2.5 text-left" onClick={() => onOpenAssignment(item)}>
+                  <span className="agenda-dot" aria-hidden />
+                  <span className="grid min-w-0 flex-1 gap-1">
+                    <span className="mono-data subtle">{item.next && date(item.next, snapshot.timezone)}</span>
+                    <span className="truncate text-[13px]" title={item.title || undefined}>{item.title || "Encargo"}</span>
+                  </span>
+                  <AssignmentIcon item={item} />
                 </Button>
                 {control}
               </div>
             }</RowActions>)}</div>
             : <div className="subtle flex items-center gap-2.5 px-4 py-4 text-xs"><CalendarClock size={15} /> No hay ejecuciones programadas.</div>}
         </Card>
+        <Services snapshot={snapshot} onConnect={onConnect} onSettings={onSettings} busy={busy} />
       </div>
     </div>
   </div>

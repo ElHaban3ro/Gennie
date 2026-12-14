@@ -213,8 +213,8 @@ export function ProactivityActivity({ timezone }: { timezone: string }) {
           event.stopPropagation()
           close()
         }}
-        className="fixed right-3 bottom-3 z-40 flex max-h-[min(32rem,65dvh)] w-[min(27rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-xl border border-input bg-card shadow-2xl sm:right-6 sm:bottom-6">
-        <header className="shrink-0 border-b bg-muted px-2.5 py-2.5 sm:pr-3 sm:pl-4">
+        className="fixed right-3 bottom-18 z-40 flex max-h-[min(32rem,65dvh)] w-[min(27rem,calc(100vw-1.5rem))] flex-col overflow-hidden rounded-2xl border border-input bg-card shadow-xl sm:right-6 sm:bottom-6">
+        <header className="shrink-0 border-b bg-muted px-2.5 py-3 sm:pr-3 sm:pl-4">
           <div className="flex items-center gap-1 sm:gap-2">
             <h2 id="proactivity-title" className="mr-auto flex min-w-0 items-center gap-1.5 text-xs font-semibold sm:gap-2 sm:text-sm">
               <Activity size={15} className="shrink-0 text-primary" aria-hidden="true" />
@@ -226,7 +226,7 @@ export function ProactivityActivity({ timezone }: { timezone: string }) {
             </span>
             <Button ref={dismiss} variant="ghost" size="icon-xs" aria-label="Cerrar proactividad" onClick={close}><X /></Button>
           </div>
-          {feed && <p className="mono-data mt-1 truncate pl-[23px] text-[10px] leading-snug text-muted-foreground"
+          {feed && <p className="mono-data mt-1.5 truncate pl-[23px] text-xs leading-snug text-muted-foreground"
             title="Suma en USD de los importes registrados, incluidas las estimaciones disponibles.">
             <span className="font-medium text-foreground">Total spent</span>{" "}{price(feed.totals.cost_usd ?? 0)}
           </p>}

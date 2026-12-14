@@ -1,0 +1,73 @@
+.work-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(305px, .5fr); gap: 20px; }
+@media (max-width: 1090px) { .work-grid { grid-template-columns: minmax(0, 1fr); } }
+
+.overview-metrics {
+  @apply grid min-w-0 grid-cols-[1.55fr_1fr_1fr] gap-5;
+}
+.metric {
+  @apply relative grid h-auto min-w-0 grid-cols-[minmax(0,1fr)] content-start justify-items-start gap-1.5 rounded-[14px] border bg-card px-5 py-4 text-left hover:border-input hover:bg-muted;
+}
+.metric-label { @apply flex w-full items-center gap-2 text-[13px] text-nav; }
+.metric-label > svg:last-child:not(:first-child) { @apply ml-auto size-3.5 text-muted-foreground; }
+.metric-value { @apply text-[32px] leading-[1.2] font-[620] tracking-[-.04em]; }
+.metric-caption { @apply max-w-full truncate text-xs font-normal text-muted-foreground; }
+.next-execution {
+  @apply grid-cols-[minmax(0,1fr)_auto] gap-x-4;
+  background: linear-gradient(105deg, var(--color-card) 25%, var(--color-highlight));
+}
+.next-execution:hover { border-color: color-mix(in srgb, var(--color-primary) 32%, transparent); }
+.next-execution .metric-label > svg { @apply text-primary; }
+.next-execution .metric-value { @apply max-w-full text-[clamp(20px,2.1vw,32px)] leading-[38px]; }
+.execution-clock { @apply col-start-2 row-span-3 row-start-1 size-22! self-center text-primary; }
+.active-ratio {
+  @apply absolute right-5 bottom-5 hidden h-5 w-[33%] overflow-hidden bg-input xl:block;
+  mask: repeating-linear-gradient(to right, black 0 3px, transparent 3px 6px);
+}
+.active-ratio span { @apply block h-full bg-primary; }
+.metric-avatars { @apply absolute right-5 bottom-4 hidden -space-x-1.5 xl:flex; }
+.metric-avatars > span {
+  @apply grid size-8 place-items-center rounded-full border-2 border-card bg-secondary text-xs font-semibold uppercase;
+}
+.metric-avatars > span:nth-child(2) { @apply bg-info-panel text-info; }
+.metric-avatars > span:nth-child(3) { @apply bg-success-panel text-success; }
+.agenda { @apply border-t py-1 pl-3; }
+.agenda > div { @apply relative; }
+.agenda > div:not(:last-child)::after {
+  @apply pointer-events-none absolute top-1/2 left-3 h-full w-px bg-input;
+  content: "";
+}
+.agenda-dot { @apply z-10 size-2 shrink-0 rounded-full bg-muted-foreground ring-4 ring-card; }
+.agenda > div:first-child .agenda-dot { @apply bg-primary; }
+.agenda > div:first-child .mono-data { @apply text-primary; }
+
+@media (width < 920px) {
+  .overview-metrics { @apply grid-cols-2 gap-3; }
+  .metric { @apply gap-1 px-4 py-3; }
+  .metric-value { @apply text-2xl; }
+  .next-execution { @apply col-span-2; }
+  .next-execution .metric-value { @apply text-2xl leading-8; }
+  .execution-clock { @apply size-18!; }
+}
+@media (width < 640px) {
+  .metric-label { @apply gap-1.5 text-xs; }
+  .metric-label > svg:last-child:not(:first-child) { @apply hidden; }
+  .metric-label > svg { @apply size-3.5!; }
+  .metric { @apply px-3; }
+  .assignment-table { @apply block min-w-0; }
+  .assignment-table :is(colgroup, thead) { display: none; }
+  .assignment-table tbody { @apply block border-t; }
+  .assignment-table tbody tr {
+    @apply grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-1 px-3 py-3;
+  }
+  .assignment-table tbody td { @apply max-w-full min-w-0 p-0; }
+  .assignment-table td:first-child button { @apply min-h-0 gap-2 px-0! py-0; }
+  .assignment-table td:first-child button > span:last-child { @apply text-left whitespace-normal wrap-anywhere; }
+  .assignment-table td:nth-child(3) { @apply col-start-1 row-start-2 pl-10 text-[11px]; }
+  .assignment-table td:nth-child(4) { @apply col-start-3 row-start-1; }
+}
+@media (width < 380px) {
+  .metric-label > svg { display: none; }
+  .assignment-table tbody tr { @apply grid-cols-[minmax(0,1fr)_auto]; }
+  .assignment-table td:nth-child(2) { @apply col-start-2 row-start-2; }
+  .assignment-table td:nth-child(4) { @apply col-start-2; }
+}

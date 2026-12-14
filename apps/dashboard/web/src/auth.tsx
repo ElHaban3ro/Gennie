@@ -8,7 +8,11 @@ import { Label } from "@/components/ui/label"
 import { advanceSession, authRequest, RequestError, sessionEnded, type LocalProfile, type LocalSession } from "./bridge"
 
 export function GennieMark() {
-  return <span aria-hidden className="grid size-7 place-items-center rounded-full border border-highlight bg-accent text-base font-bold tracking-tight text-primary">G</span>
+  return <svg aria-hidden viewBox="0 0 32 32" className="size-8 shrink-0 text-primary">
+    <rect width="32" height="32" rx="10" fill="currentColor" />
+    <path d="M7.5 14v4m4.25-8v12M16 6.5v19M20.25 11v10m4.25-7v4"
+      stroke="var(--color-primary-foreground)" strokeWidth="2.6" strokeLinecap="round" />
+  </svg>
 }
 
 export function AccessGate({ children }: { children: (session: LocalSession, onSession: (session: LocalSession | null) => void) => ReactNode }) {
@@ -54,15 +58,21 @@ export function AccessGate({ children }: { children: (session: LocalSession, onS
 }
 
 function AccessPage({ title, description, children }: { title: string; description?: string; children: ReactNode }) {
-  return <main className="workspace grid min-h-dvh place-items-center px-4 py-8 sm:px-8">
-    <div className="grid w-full max-w-[27rem] gap-4">
-      <div className="flex items-center gap-2.5 px-1">
+  return <main className="access-page">
+    <svg aria-hidden viewBox="0 0 1440 480" preserveAspectRatio="none" className="access-wave">
+      {Array.from({ length: 34 }, (_, i) => (
+        <path key={i} fill="none" stroke="currentColor" opacity={0.08 + i * .008}
+          d={`M-10 ${315 + i * 3} C255 ${310 - i * 19},260 ${-125 + i * 21},600 250 S1070 ${720 - 23 * i},1450 ${115 + i * 4}`} />
+      ))}
+    </svg>
+    <div className="relative grid w-full max-w-[25rem] gap-6">
+      <div className="flex items-center justify-center gap-2.5">
         <GennieMark />
-        <span className="text-lg font-[760] tracking-[-0.026em]">Gennie<span className="text-primary">.</span></span>
+        <span className="text-2xl font-[720] tracking-[-0.045em]">Gennie<span className="text-primary">.</span></span>
       </div>
-      <Card className="gap-5 border-t-highlight">
+      <Card className="gap-6 rounded-2xl py-7 shadow-xl sm:px-2">
         <CardHeader>
-          <h1 className="page-title text-[clamp(1.625rem,5vw,2rem)]">{title}</h1>
+          <h1 className="page-title text-2xl">{title}</h1>
           {description && <CardDescription>{description}</CardDescription>}
         </CardHeader>
         <CardContent>{children}</CardContent>

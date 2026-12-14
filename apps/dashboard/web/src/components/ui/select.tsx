@@ -21,8 +21,8 @@ function Select({ value, options, onValueChange, disabled, className, ...trigger
       <SelectPrimitive.Trigger
         data-slot="select-trigger"
         className={cn(
-          "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-md border border-input bg-card px-3 text-left text-base shadow-xs outline-none transition-[color,box-shadow] md:text-sm",
-          "hover:border-ring/60 focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 data-[state=open]:border-ring disabled:cursor-not-allowed disabled:opacity-50",
+          "flex h-9 w-full min-w-0 items-center justify-between gap-2 rounded-lg border border-input bg-field px-3 text-left text-base shadow-xs outline-none transition-[background-color,border-color,box-shadow] md:text-sm",
+          "hover:border-ring/60 focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/25 data-[state=open]:border-ring disabled:cursor-not-allowed disabled:opacity-50",
           className,
         )}
         {...trigger}

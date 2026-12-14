@@ -64,13 +64,14 @@ export function UsersPage() {
         <Button variant="outline" size="sm" onClick={() => void load()}>Volver a intentar</Button>
       </div> : users ? <ul className="divide-y">
         {users.map(user => <li key={user.username} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3">
-          <div className="min-w-0">
+          <span className="initial" aria-hidden>{Array.from(user.display_name || user.username)[0]?.toLocaleUpperCase()}</span>
+          <div className="min-w-32 flex-1 pl-1">
             <p className="font-medium break-all">{user.display_name ?? user.username}</p>
             {user.display_name && <p className="mono-data subtle mt-1 break-all">{user.username}</p>}
           </div>
           <div className="flex flex-wrap gap-1.5">
             {user.is_admin && <Badge variant="outline">Administrador</Badge>}
-            {user.must_change_password && <Badge variant="secondary">Contraseña pendiente</Badge>}
+            {user.must_change_password && <Badge variant="secondary" className="tone-warn">Contraseña pendiente</Badge>}
           </div>
         </li>)}
       </ul> : <p role="status" className="px-4 py-3 text-muted-foreground">Cargando usuarios…</p>}

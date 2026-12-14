@@ -7,11 +7,12 @@ import { Label } from "@/components/ui/label"
 import { Select } from "@/components/ui/select"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import { parseJson } from "./parse-json"
 import { Alert, AlertDescription } from "@/components/ui/alert"
 import { Empty, Status } from "./overview"
 import { EmployeeTraces } from "./employee-traces"
 
-type Routine = { name: string; description: string; parameters: Record<string, unknown>; source: string }
+type Routine = { name: string; description: string; parameters: Record<string, unknown>; monitoring?: { fields: string[]; identity_field: string }; source: string }
 type Bundle = { format: "lab-js-v1"; id: string; name: string; description: string; origin: string; functions: Routine[] }
 type Entry = { id: string; name: string; origin: string; function_count: number }
 type Run = { id: number; revision: number; function: string; status: string; duration_ms: number | null; started_at: string }
@@ -31,7 +32,7 @@ const builderPurpose: Record<Builder, string> = {
   ca2web: "Úsalo para construir una función concreta, como listar los recordatorios de una lista. Ca2Web explora el sitio, escribe la rutina JavaScript y la prueba.",
   ca2web_boss: "Úsalo cuando un objetivo requiera varias funciones, como listar y buscar recordatorios. El Boss define las funciones, se las delega a Ca2Web y reúne las rutinas en un solo plugin.",
 }
-type RunResult = { status: string; revision: number; duration_ms: number; data?: unknown; error?: string; activity: string[] }
+type RunResult = { status: string; truncated?: boolean; revision: number; duration_ms: number; data?: unknown; error?: string; activity: string[] }
 
 function BuilderTraceButtons({ builder, onTrace }: { builder: Builder; onTrace: (builder: Builder) => void }) {
   const employees: Builder[] = builder === "ca2web_boss" ? ["ca2web_boss", "ca2web"] : ["ca2web"]
@@ -67,9 +68,9 @@ function download(bundle: Bundle) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
-const runLabels: Record<string, string> = { running: "En ejecución", ok: "Ejecutado", failed: "Fallido", interrupted: "Interrumpido" }
+const runLabels: Record<string, string> = { running: "En ejecución", ok: "Ejecutado", incomplete: "Lectura incompleta", failed: "Fallido", interrupted: "Interrumpido" }
 const checkLabels: Record<string, string> = {
-  match: "Coincide", mismatch: "Discrepancia", inconclusive: "No concluyente", not_run: "Sin comprobar",
+  match: "Coincide con la muestra", mismatch: "Discrepancia", inconclusive: "No concluyente", not_run: "Sin comprobar",
   execution_failed: "Falló la prueba", build_failed: "Falló la construcción", blocked: "Bloqueada", partial: "Parcial",
   timed_out: "Tiempo agotado", interrupted: "Interrumpida",
 }
@@ -186,7 +187,7 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
   async function save() {
     if (!draft) return
     const updated = { ...draft, functions: draft.functions.map((fn, index) => ({
-      ...fn, parameters: parameters[index] === undefined ? fn.parameters : JSON.parse(parameters[index]) as Routine["parameters"],
+      ...fn, parameters: parameters[index] === undefined ? fn.parameters : parseJson(parameters[index], `los parámetros de «${fn.name || index + 1}»`) as Routine["parameters"],
     })) }
     const saved = await plugin<Omit<Detail, "history">>("script_save", {
       id: detail?.bundle.id, key: detail?.key, expected_revision: detail?.revision ?? 0, bundle: updated,
@@ -200,7 +201,12 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
 
   return <div className="flex min-w-0 grow flex-col">
     {!showDetail && <>
-    <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2 sm:px-4">
+    <section aria-label="Lista de plugins" className="min-w-0">
+      <div className="catalogue-toolbar">
+        <div className="relative w-full sm:max-w-xs sm:flex-1">
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+          <Input ref={searchInput} className="pl-8" aria-label="Buscar plugins" placeholder="Buscar plugins" value={search} onChange={event => setSearch(event.target.value)} />
+        </div>
         <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={!!pending || !!draft} onClick={() => { setError(""); select(null, newBundle()) }}><Plus /> Nuevo plugin</Button>
           <Button size="sm" variant="outline" disabled={!!pending || !!draft} asChild>
@@ -212,29 +218,29 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
                   event.currentTarget.value = ""
                   if (file) void perform("Importando…", async () => {
                     if (file.size > 256 * 1024) throw new Error("El archivo supera los 256 KiB.")
-                    select(null, importedBundle(JSON.parse(await file.text())))
+                    select(null, importedBundle(parseJson(await file.text(), "el archivo del plugin")))
                   })
                 }} />
             </label>
           </Button>
         </div>
-        <div className="flex flex-wrap gap-2">
-        {(["ca2web_boss", "ca2web"] as const).map(builder => <Button key={builder} size="sm" variant="outline"
-          className="h-auto min-h-8 min-w-0 justify-start py-1.5 text-left whitespace-normal"
+      </div>
+      <div className="grid gap-2 border-b bg-background/30 p-3 sm:grid-cols-2 sm:px-4">
+        {(["ca2web", "ca2web_boss"] as const).map(builder => <Button key={builder} size="sm" variant="outline"
+          aria-label={`Construir con ${builderNames[builder]}`}
+          className="h-auto min-h-12 min-w-0 justify-start gap-3 border-border py-2 text-left whitespace-normal"
           disabled={!!pending || !!draft || !!build} onClick={() => {
           setError("")
           select(null, null)
           setBuild({ id: "", objective: "", builder })
           void perform("Consultando " + builderNames[builder] + "…", refresh)
-        }}><Hammer /><span className="min-w-0 wrap-break-word">Construir con {builderNames[builder]}</span></Button>)}
-        </div>
-    </div>
-    <section aria-label="Lista de plugins" className="min-w-0">
-      <div className="border-b px-3 py-2 sm:px-4">
-        <div className="relative max-w-md">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-          <Input ref={searchInput} className="pl-8" aria-label="Buscar plugins" placeholder="Buscar plugins" value={search} onChange={event => setSearch(event.target.value)} />
-        </div>
+        }}><Hammer className="text-primary" />
+          <span className="grid min-w-0 flex-1 gap-0.5">
+            <span>Construir con {builderNames[builder]}</span>
+            <span className="subtle font-sans text-xs font-normal">{builder === "ca2web" ? "Una función concreta" : "Varias funciones para un objetivo"}</span>
+          </span>
+          <ChevronRight className="subtle" />
+        </Button>)}
       </div>
       <div className="divide-y">
       {visible.map(item => <button key={item.kind + item.id} type="button" disabled={!!pending || !!draft}
@@ -255,12 +261,13 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
         </span>
         {item.kind === "tool"
           ? <Status label={item.available ? "Disponible" : "No disponible"} tone={item.available ? "good" : "neutral"} />
-          : <span className="hidden text-xs text-muted-foreground sm:inline">{item.function_count} {item.function_count === 1 ? "función" : "funciones"}</span>}
+          : <span className="text-xs text-muted-foreground">{item.function_count} {item.function_count === 1 ? "función" : "funciones"}</span>}
         <ChevronRight className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>)}
       </div>
       {!visible.length && <Empty icon={Plug} title={query ? "Sin coincidencias" : "Sin plugins"}
-        description={query ? undefined : "Crea un plugin o importa uno existente."} />}
+        description={query ? undefined : "Crea un plugin o importa uno existente."}
+        action={query && <Button size="sm" variant="outline" onClick={() => { setSearch(""); searchInput.current?.focus() }}>Limpiar filtro</Button>} />}
     </section>
     </>}
     {error && <Alert className="m-3 w-auto" variant="destructive"><AlertDescription>{error}</AlertDescription></Alert>}
@@ -270,7 +277,7 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
           <ArrowLeft /> Volver a la lista
         </Button>
       </div>}
-      {build ? <form className="grid gap-3 p-4" onSubmit={event => {
+      {build ? <form className="mx-auto grid max-w-3xl gap-5 p-5 sm:py-8" onSubmit={event => {
         event.preventDefault()
         void perform(builderNames[build.builder] + " está trabajando…", async () => {
           setBlocked(null)
@@ -287,17 +294,19 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
         })
       }}>
         <div className="grid gap-1">
-          <h3 className="text-base font-semibold">Construir con {builderNames[build.builder]}</h3>
+          <h3 className="text-lg font-semibold tracking-tight">Construir con {builderNames[build.builder]}</h3>
           <p className="text-sm text-muted-foreground">{builderPurpose[build.builder]}</p>
         </div>
         {!canBuild && <p className="text-sm text-muted-foreground">
           Activa {build.builder === "ca2web_boss" ? "Ca2Web Boss y Ca2Web" : "Ca2Web"} en Empleados con permiso de control de aplicaciones.
         </p>}
         {!browserEnabled && <p className="text-sm text-muted-foreground">Habilita Gennie Web para explorar el sitio.</p>}
-        <div className="grid gap-1"><Label htmlFor="build-script-id">Identificador</Label>
+        <div className="field"><Label htmlFor="build-script-id">Identificador</Label>
           <Input id="build-script-id" required pattern="[a-z][a-z0-9_]{0,63}" disabled={!!pending}
-            value={build.id} onChange={event => setBuild({ ...build, id: event.target.value })} /></div>
-        <div className="grid gap-1"><Label htmlFor="build-script-objective">Qué debe hacer el plugin</Label>
+            value={build.id} onChange={event => setBuild({ ...build, id: event.target.value })} />
+          <p className="subtle text-xs">Empieza con una letra minúscula. Usa hasta 64 letras de la a a la z, números o guiones bajos.</p>
+        </div>
+        <div className="field"><Label htmlFor="build-script-objective">Qué debe hacer el plugin</Label>
           <Textarea id="build-script-objective" rows={5} required maxLength={8000} disabled={!!pending}
             value={build.objective} onChange={event => setBuild({ ...build, objective: event.target.value })} /></div>
         {blocked && <Alert variant="destructive"><AlertDescription>
@@ -339,13 +348,14 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
           {detail?.generation && !draft && <details className="border-b px-4 py-2">
             <summary className="cursor-pointer text-sm">Comprobación de {builderNames[detail.generation.builder ?? "ca2web"]} · {checkLabels[detail.generation.check.status] ?? detail.generation.check.status}</summary>
             <p className="mt-2 text-sm text-muted-foreground">{detail.generation.check.detail}</p>
+            {detail.generation.check.status === "match" && <p className="mt-1 text-sm text-muted-foreground">La comprobación cubre los argumentos y la vista usados al construir el plugin. Para otros casos, consulta Probar e Historial.</p>}
             {detail.generation.analysis.analysis && <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{detail.generation.analysis.analysis}</p>}
             <p className="mono-data mt-1 text-xs text-muted-foreground">{detail.generation.model} · {duration(detail.generation.duration_ms)}</p>
             <TrialResults trials={detail.generation.trials} />
             <div className="mt-2 flex flex-wrap gap-2"><BuilderTraceButtons builder={detail.generation.builder ?? "ca2web"} onTrace={setTraceBuilder} /></div>
             <FunctionResults functions={detail.generation.functions} />
           </details>}
-          {confirmDelete && detail && <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2 text-sm">
+          {confirmDelete && detail && <div className="flex flex-wrap items-center gap-2 border-b bg-danger-panel px-4 py-3 text-sm wrap-anywhere">
             <span>¿Eliminar {detail.bundle.name} y su historial?</span>
             <Button size="sm" variant="destructive" disabled={!!pending} onClick={() => void perform("Eliminando…", async () => {
               await plugin("script_delete", { id: detail.bundle.id, key: detail.key, expected_revision: detail.revision })
@@ -370,7 +380,7 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
                 <TabsTrigger value="run" disabled={!!draft}>Probar</TabsTrigger>
                 <TabsTrigger value="history" disabled={!!draft}>Historial</TabsTrigger>
               </TabsList>
-              {bundle.functions.length > 0 && <Select aria-label="Función del plugin" value={String(functionIndex)}
+              {bundle.functions.length > 0 && <Select aria-label="Función del plugin" className="sm:ml-auto sm:max-w-64" value={String(functionIndex)}
                 disabled={!!pending} onValueChange={value => { setFunctionIndex(Number(value)); setArgs("{}"); setRun(null) }}
                 options={bundle.functions.map((fn, index) => ({ value: String(index), label: fn.name || "Función sin nombre" }))} />}
             </div>
@@ -408,7 +418,7 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
             </TabsContent>
             <TabsContent value="manifest" className="p-4">
               <pre className="max-h-[55vh] overflow-auto rounded-lg border bg-muted/30 p-4 text-xs">{JSON.stringify({
-                ...bundle, functions: bundle.functions.map(fn => ({ name: fn.name, description: fn.description, parameters: fn.parameters, language: "javascript" })),
+                ...bundle, functions: bundle.functions.map(fn => ({ name: fn.name, description: fn.description, parameters: fn.parameters, monitoring: fn.monitoring, language: "javascript" })),
               }, null, 2)}</pre>
             </TabsContent>
             <TabsContent value="run" className="grid gap-3 p-4">
@@ -419,12 +429,12 @@ export function PluginScripts({ browserEnabled, refreshKey, tools }: {
                 onClick={() => detail && routine && void perform("Ejecutando…", async () => {
                   setRun(null)
                   const result = await plugin<RunResult>("script_run", { id: detail.bundle.id, key: detail.key,
-                    expected_revision: detail.revision, function: routine.name, arguments: JSON.parse(args) })
+                    expected_revision: detail.revision, function: routine.name, arguments: parseJson(args, "los argumentos de la prueba") })
                   setRun(result)
                   setDetail(await plugin<Detail>("script_get", { id: detail.bundle.id }))
                 })}><Play /> Ejecutar rutina guardada</Button>
               {run && <>
-                <div className="flex flex-wrap items-center gap-2"><Status label={runLabels[run.status] ?? run.status} tone={run.status === "ok" ? "good" : "error"} />
+                <div className="flex flex-wrap items-center gap-2"><Status label={run.truncated ? runLabels.incomplete : runLabels[run.status] ?? run.status} tone={run.truncated ? "neutral" : run.status === "ok" ? "good" : "error"} />
                   <span className="mono-data">Rev. {run.revision} · {duration(run.duration_ms)}</span></div>
                 {run.error ? <Alert variant="destructive"><AlertDescription>{run.error}</AlertDescription></Alert>
                   : <pre className="max-h-[42vh] overflow-auto rounded-lg border bg-muted/30 p-4 text-xs">{JSON.stringify(run.data, null, 2)}</pre>}

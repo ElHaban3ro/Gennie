@@ -178,11 +178,11 @@ export function BrowserDebug({ plugin, job, attempt }: { plugin?: string; job?: 
       <h2 className="section-title"><Bug size={15} className="subtle" /> {plugin ? "Actividad de Playwright" : "Diagnóstico de Gennie Web"}</h2>
       {enabled && (!failures || selection) && <span className="inline-flex items-center gap-1.5 text-xs text-primary"><Radio size={14} /> {selection ? "En revisión" : "En directo"}</span>}
     </header>
-    <div className="grid gap-3 px-3 py-3 sm:px-4">
+    <div className="grid gap-4 border-t p-4 sm:p-5">
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         <div className="flex w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-2 sm:w-auto">
           <Label htmlFor={modeId} className="text-muted-foreground">Captura</Label>
-          <Select id={modeId} className="w-full sm:w-44"
+          <Select id={modeId} className="w-full sm:w-56"
             value={enabled === null ? "loading" : failures ? "failures" : !enabled ? "off" : "all"}
             options={enabled === null ? [{ value: "loading", label: "Consultando estado…" }] : modes}
             disabled={enabled === null || saving}

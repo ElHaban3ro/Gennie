@@ -4,8 +4,8 @@ import "./index.css"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { createRoot } from "react-dom/client"
 import {
-  ArrowRight, ArrowUpRight, Boxes, Check, ChevronRight, CircleAlert, ClipboardList, Command as CommandIcon,
-  Ellipsis, Eye, Globe2, Inbox, LayoutDashboard, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, UserRound, Users, X,
+  ArrowRight, ArrowUpRight, Boxes, Check, CalendarDays, CircleAlert, ClipboardList, Command as CommandIcon,
+  Ellipsis, Eye, Globe2, Inbox, LoaderCircle, MessageSquareText, PackagePlus, Pencil, Plus, Save, Search, Settings2, X,
 } from "lucide-react"
 import { Tooltip } from "radix-ui"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
@@ -25,29 +25,24 @@ import { AssignmentEditor, AssignmentRecords } from "./assignment-editor"
 import { ActionMenu, type RowAction } from "./row-actions"
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog"
 import { Label } from "@/components/ui/label"
-import { AccessGate, GennieMark } from "./auth"
+import { AccessGate } from "./auth"
 import { UsersPage } from "./users"
 import { AccountPage } from "./account"
 
-const pages = {
-  overview: { label: "Resumen", title: "Resumen", icon: LayoutDashboard },
-  chats: { label: "Chats", title: "Conversaciones", icon: MessageSquareText },
-  assignments: { label: "Encargos", title: "Encargos", icon: ClipboardList },
-  plugins: { label: "Plugins", title: "Plugins", icon: Boxes },
-  employees: { label: "Empleados", title: "Empleados", icon: Users },
-  users: { label: "Usuarios", title: "Usuarios", icon: Users },
-  settings: { label: "Ajustes", title: "Ajustes", icon: Settings2 },
-  account: { label: "Mi cuenta", title: "Mi cuenta", icon: UserRound },
-}
-type Page = keyof typeof pages
-const workspacePages: Page[] = ["overview", "chats", "assignments", "plugins", "employees"]
+import { WorkspaceNav, pages, sections, type Page } from "./workspace-nav"
+
 const mac = /Mac/.test(navigator.platform)
 
 type Notification = { kind: "error" | "success"; message: string }
 const notificationDuration = 8_000
 
+// Solo los avisos que requieren desplazamiento deben interceptar el puntero.
+function scrollableNotice(node: HTMLDivElement | null) {
+  if (node) node.style.pointerEvents = node.scrollHeight > node.clientHeight ? "auto" : ""
+}
+
 function App({ session, onSession }: { session: LocalSession; onSession: (session: LocalSession | null) => void }) {
-  const navigation: Page[] = [...workspacePages, ...(session.is_admin ? ["users" as const] : []), "settings", "account"]
+  const navigation = sections(session.is_admin)
   const [page, setPage] = useState<Page>("overview")
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [notification, setNotification] = useState<Notification | null>(null)
@@ -215,63 +210,42 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
     `${item.title ?? ""} ${item.description ?? ""}`.toLocaleLowerCase().includes(query),
   )
 
-  return <div className="grid h-dvh grid-cols-[58px_minmax(0,1fr)] overflow-hidden md:grid-cols-[188px_minmax(0,1fr)]">
-    <aside className="flex h-full min-h-0 flex-col border-r bg-card">
-      <div className="flex h-13 shrink-0 items-center justify-center border-b md:justify-start md:px-3.5">
-        <Button variant="ghost" className="h-9 justify-start gap-2.5 px-1.5 hover:bg-transparent" onClick={() => navigate("overview")} aria-label="Gennie, resumen">
-          <GennieMark />
-          <span className="hidden font-sans text-lg font-[760] tracking-[-0.026em] md:block">Gennie<span className="text-primary">.</span></span>
-        </Button>
-      </div>
-      <nav className="flex min-h-0 flex-1 flex-col" aria-label="Navegación principal">
-        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
-          <Button ref={search} variant="outline" className="h-8 w-full justify-center px-2.5 text-xs text-muted-foreground md:justify-start"
-            onClick={() => setPalette(true)} aria-label="Buscar en Gennie">
-            <Search /><span className="hidden md:block">Buscar</span>
-            <kbd className="mono-data ml-auto hidden rounded border bg-muted px-1 md:block">{mac ? "⌘K" : "Ctrl K"}</kbd>
-          </Button>
-          <div className="mt-5 grid gap-0.5">
-            <p className="subtle mb-1.5 hidden px-2 text-[10px] font-semibold tracking-[0.12em] uppercase md:block">Espacio de trabajo</p>
-            {workspacePages.map(id => <NavItem key={id} id={id} selected={page === id} onClick={() => navigate(id)} />)}
-          </div>
-        </div>
-        <div className="shrink-0 border-t px-2.5 py-2">
-          {session.is_admin && <NavItem id="users" selected={page === "users"} onClick={() => navigate("users")} />}
-          <NavItem id="settings" selected={page === "settings"} onClick={() => navigate("settings")} />
-          <NavItem id="account" selected={page === "account"} onClick={() => navigate("account")} />
-        </div>
-      </nav>
-    </aside>
-
+  return <div className="workspace-shell">
+    <WorkspaceNav session={session} page={page} navigate={navigate} />
     <div className="flex min-h-0 min-w-0 flex-col">
-      <header className="flex h-13 shrink-0 items-center gap-3 border-b bg-card px-2 sm:px-4 md:px-6">
-        <div className="hidden min-w-0 items-center gap-2 text-xs sm:flex">
-          <span className="subtle hidden lg:inline">Espacio de trabajo</span><ChevronRight size={12} className="subtle hidden lg:block" /><span className="truncate font-medium">{pages[page].label}</span>
-        </div>
-        <div className="ml-auto flex items-center gap-2 sm:gap-3">
-          {snapshot && <span className="hidden sm:inline-flex"><Status label={chatEnabled ? snapshot.connection : "Chat desactivado"} tone={chatEnabled ? connectionTone(snapshot.connection) : "neutral"} /></span>}
+      <header className="workspace-bar">
+        <Button ref={search} variant="ghost" className="workspace-search" onClick={() => setPalette(true)} aria-label="Buscar en Gennie">
+          <Search /><span className="hidden truncate sm:inline">Buscar en Gennie</span>
+          <kbd className="mono-data ml-auto hidden rounded border px-1.5 py-0.5 lg:inline">{mac ? "⌘ K" : "Ctrl K"}</kbd>
+        </Button>
+        <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-3">
+          {snapshot && <span className="connection hidden md:inline-flex"><Status label={chatEnabled ? snapshot.connection : "Chat desactivado"} tone={chatEnabled ? connectionTone(snapshot.connection) : "neutral"} /></span>}
           {snapshot?.browser_available && <Tooltip.Provider delayDuration={350}>
             <Tooltip.Root>
               <Tooltip.Trigger asChild>
-                <Button variant="outline" size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={busy} aria-busy={openingBrowser} onClick={browser}>
+                <Button variant="outline" size="sm" className="bar-button" disabled={busy} aria-busy={openingBrowser} onClick={browser}>
                   {openingBrowser ? <LoaderCircle className="motion-safe:animate-spin" /> : <Globe2 />} Abrir Gennie Web
                 </Button>
               </Tooltip.Trigger>
               <Tooltip.Portal>
-                <Tooltip.Content side="bottom" sideOffset={6} className="z-50 max-w-56 rounded-md bg-primary px-2.5 py-1.5 text-xs text-primary-foreground shadow-md">
+                <Tooltip.Content side="bottom" sideOffset={6} className="z-50 max-w-56 rounded-lg border bg-popover px-3 py-2 text-xs shadow-lg">
                   Se abre en el equipo donde corre Gennie.
                 </Tooltip.Content>
               </Tooltip.Portal>
             </Tooltip.Root>
           </Tooltip.Provider>}
-          <Button size="sm" className="max-sm:text-xs max-[359px]:has-[>svg]:px-1.5" disabled={!snapshot || !chatEnabled || !assistant?.enabled || busy || snapshot.busy} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
+          <Button variant={page === "overview" || page === "chats" ? "default" : "outline"} size="sm" className="bar-button" disabled={!snapshot || !chatEnabled || !assistant?.enabled || busy || snapshot.busy} onClick={() => void newChat()}><Plus /> Nuevo chat</Button>
         </div>
       </header>
       <main ref={main} className="workspace min-h-0 flex-1 overflow-auto" id="main">
-        <div className={`flex min-h-full w-full min-w-0 flex-col px-4 pt-6 pb-6 md:px-6 ${page === "chats" ? "lg:h-full" : ""}`}>
-          <div className="mb-5 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2">
+        <div className={`workspace-content flex min-h-full w-full min-w-0 flex-col ${page === "chats" ? "chat-page h-full" : ""}`}>
+          <div className="page-heading">
             <h1 className="page-title">{title}</h1>
-            {page === "overview" && snapshot?.timezone && <span title="Zona horaria de los encargos" className="mono-data subtle rounded-full border bg-card px-2.5 py-1">{snapshot.timezone}</span>}
+            {page === "overview" && snapshot?.timezone && <span className="subtle flex items-center gap-2 text-xs">
+              <CalendarDays size={15} className="hidden sm:block" />
+              <span className="hidden border-r pr-3 sm:block">{today(snapshot.timezone)}</span>
+              <span title="Zona horaria de los encargos" className="mono-data">{snapshot.timezone}</span>
+            </span>}
             {page === "chats" && snapshot?.assignments_enabled && <ProactivityActivity timezone={snapshot.timezone} />}
           </div>
           {page === "users" && session.is_admin && <UsersPage />}
@@ -281,26 +255,28 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
             {page === "overview" && <Overview assignmentActions={assignmentActions} snapshot={snapshot} busy={busy} onOpenAssignment={showAssignment} onOpenChat={openChat}
               onAssignments={() => navigate("assignments")} onChats={() => navigate("chats")} onSettings={() => navigate("settings")}
               onConnect={connect} />}
-            <section hidden={page !== "chats"} aria-label="Conversaciones" className="min-w-0 grow lg:min-h-88">
+            <section hidden={page !== "chats"} aria-label="Conversaciones" className="min-h-84 min-w-0 flex-1">
               <Chat conversationActions={conversationActions} snapshot={snapshot} assistant={assistant} visible={page === "chats"} busy={busy} onAction={action} onSelect={openChat} onNew={() => void newChat()} />
             </section>
             {page === "assignments" && <Card className="surface min-w-0 grow">
-              <div className="flex flex-wrap items-center gap-3 border-b px-3 py-2.5">
+              <div className="catalogue-toolbar">
                 <Tabs value={assignmentFilter} onValueChange={setAssignmentFilter} className="min-w-0">
-                  <TabsList aria-label="Estado de encargos" className="h-auto max-w-full flex-wrap justify-start"><TabsTrigger value="all">Todos</TabsTrigger><TabsTrigger value="active">Activos</TabsTrigger>
+                  <TabsList aria-label="Estado de encargos" className="h-auto! max-w-full flex-wrap justify-start"><TabsTrigger value="all">Todos</TabsTrigger><TabsTrigger value="active">Activos</TabsTrigger>
                     <TabsTrigger value="scheduled">Programados</TabsTrigger><TabsTrigger value="completed">Completados</TabsTrigger></TabsList>
                 </Tabs>
                 <div className="ml-auto flex w-full min-w-0 items-center gap-2 sm:w-auto">
                   <div className="relative min-w-0 flex-1 sm:w-56">
                     <Search size={14} className="subtle absolute top-2.5 left-2.5" />
-                    <Input aria-label="Filtrar encargos" className="h-8 pl-8" placeholder="Filtrar encargos…" value={assignmentSearch} onChange={event => setAssignmentSearch(event.target.value)} />
+                    <Input aria-label="Filtrar encargos" className="h-8 pl-8" placeholder="Filtrar…" value={assignmentSearch} onChange={event => setAssignmentSearch(event.target.value)} />
                   </div>
                   {snapshot.assignments_enabled && <Button size="sm" onClick={() => setAssignmentEdit("new")}><Plus /> Crear encargo</Button>}
                 </div>
               </div>
               <AssignmentTable actionsFor={assignmentActions} items={filtered} zone={snapshot.timezone} onOpen={showAssignment}
                 empty={<Empty icon={Inbox} title={!snapshot.assignments_enabled ? "Encargos desactivados" : query || assignmentFilter !== "all" ? "Sin coincidencias" : "Aún no hay encargos"}
-                  action={snapshot.assignments_enabled && !query && assignmentFilter === "all" ? <Button size="sm" variant="outline" onClick={() => navigate("chats")}>Ir a Chats <ArrowRight /></Button> : undefined} />} />
+                  action={snapshot.assignments_enabled && (query || assignmentFilter !== "all"
+                    ? <Button size="sm" variant="outline" onClick={() => { setAssignmentSearch(""); setAssignmentFilter("all") }}>Limpiar filtros</Button>
+                    : <Button size="sm" variant="outline" onClick={() => navigate("chats")}>Ir a Chats <ArrowRight /></Button>)} />} />
               <div className="subtle mt-auto border-t px-4 py-2 text-xs">{filtered.length} de {snapshot.assignments.length} encargos</div>
             </Card>}
             {page === "plugins" && (snapshot.plugins_available
@@ -339,12 +315,12 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
     </div>
     {notification && <Alert role={notification.kind === "error" ? "alert" : "status"}
       variant={notification.kind === "error" ? "destructive" : "default"}
-      className="pointer-events-none fixed top-16 right-3 z-[60] w-[calc(100%-1.5rem)] max-w-sm pr-12 shadow-lg sm:right-6">
+      className="notice pointer-events-none fixed top-18 right-3 z-[70] w-[calc(100%-1.5rem)] max-w-sm pr-12 shadow-lg sm:right-6">
       {notification.kind === "error" ? <CircleAlert aria-hidden /> : <Check aria-hidden />}
       {notification.kind === "error" ? <>
         <AlertTitle>Aviso de Gennie</AlertTitle>
-        <AlertDescription className="min-w-0 [overflow-wrap:anywhere]">{notification.message}</AlertDescription>
-      </> : <AlertTitle className="line-clamp-none [overflow-wrap:anywhere]">{notification.message}</AlertTitle>}
+        <AlertDescription ref={scrollableNotice} className="min-w-0 [overflow-wrap:anywhere]">{notification.message}</AlertDescription>
+      </> : <AlertTitle ref={scrollableNotice} className="line-clamp-none [overflow-wrap:anywhere]">{notification.message}</AlertTitle>}
       <Button type="button" variant="ghost" size="icon-sm" className="pointer-events-auto absolute top-2 right-2"
         aria-label="Cerrar aviso" onClick={() => setNotification(null)}><X /></Button>
     </Alert>}
@@ -374,13 +350,13 @@ function App({ session, onSession }: { session: LocalSession; onSession: (sessio
   </div>
 }
 
-function NavItem({ id, selected, onClick }: { id: Page; selected: boolean; onClick: () => void }) {
-  const { label, icon: Icon } = pages[id]
-  return <Button variant="ghost" size="sm" aria-current={selected ? "page" : undefined}
-    aria-label={label} title={label} onClick={onClick}
-    className="w-full justify-center px-2 text-muted-foreground aria-[current=page]:bg-accent aria-[current=page]:text-primary md:justify-start">
-    <Icon /><span className="hidden md:inline">{label}</span>
-  </Button>
+function today(timezone: string) {
+  const options = { weekday: "long", day: "numeric", month: "long" } as const
+  try {
+    return new Intl.DateTimeFormat("es", { ...options, timeZone: timezone }).format()
+  } catch {
+    return new Intl.DateTimeFormat("es", options).format()
+  }
 }
 
 createRoot(document.getElementById("root")!).render(<AccessGate>{(session, onSession) => <App session={session} onSession={onSession} />}</AccessGate>)

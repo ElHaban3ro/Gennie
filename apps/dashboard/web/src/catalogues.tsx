@@ -16,7 +16,9 @@ import { ActionMenu, RowActions, type RowAction } from "./row-actions"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Textarea } from "@/components/ui/textarea"
+import { parseJson } from "./parse-json"
 import { PluginScripts } from "./plugin-scripts"
+import { AssistantAvatar } from "./assistant-avatar"
 import { EmployeeTraces } from "./employee-traces"
 
 function useCatalogue<T>(kind: "plugins" | "employees") {
@@ -68,6 +70,7 @@ export function Plugins({ browserEnabled, busy, onBrowser, tools }: {
     } catch { /* El error se muestra en el catálogo. */ }
   }
   function editSource(source: McpSource | null) {
+    setOperationError("")
     setEditor({ title: source ? "Editar fuente MCP" : "Nueva fuente MCP",
       text: JSON.stringify(source?.specification ?? { id: "", name: "", connection: { type: "stdio", command: "", args: [], env_vars: [] }, timeout_seconds: 30 }, null, 2),
       save: specification => ({ action: "mcp_save", specification, expected_revision: source?.revision ?? 0 }),
@@ -80,7 +83,7 @@ export function Plugins({ browserEnabled, busy, onBrowser, tools }: {
       save: value => ({ ...(value as Record<string, unknown>), ...fixed, action }), showResult: true })
   }
   return <div className="flex min-w-0 grow flex-col gap-4">
-    {(error || operationError) && <Alert variant="destructive"><AlertDescription>{error || operationError}</AlertDescription></Alert>}
+    {(error || (!mcp && !editor && operationError)) && <Alert variant="destructive"><AlertDescription>{error || operationError}</AlertDescription></Alert>}
     <Card className="surface min-w-0 grow">
       <div className="surface-header">
         <h2 className="section-title"><Boxes size={15} className="subtle" /> Catálogo</h2>
@@ -95,7 +98,7 @@ export function Plugins({ browserEnabled, busy, onBrowser, tools }: {
           <PluginScripts browserEnabled={browserEnabled} refreshKey={revision} tools={tools} />
         </TabsContent>
         <TabsContent value="mcp">
-          <div className="border-b px-4 py-2"><Button size="sm" variant="outline" onClick={() => editSource(null)}><Plus /> Añadir fuente MCP</Button></div>
+          <div className="border-b px-4 py-2"><Button size="sm" onClick={() => editSource(null)}><Plus /> Añadir fuente MCP</Button></div>
           {!data.mcp_sources?.length ? <Empty icon={Network} title="Sin fuentes MCP configuradas" />
             : <div className="divide-y">{data.mcp_sources.map(item => {
               const source = item.server ?? item
@@ -128,12 +131,12 @@ export function Plugins({ browserEnabled, busy, onBrowser, tools }: {
       {detail && <DialogContent>
         <DialogHeader>
           <DialogTitle>{detail.label}</DialogTitle>
-          <DialogDescription className="max-h-[65vh] overflow-auto break-words whitespace-pre-wrap">{detail.description}</DialogDescription>
+          <DialogDescription className="max-h-[60dvh] overflow-auto rounded-lg border bg-field p-3 font-mono wrap-anywhere whitespace-pre-wrap">{detail.description}</DialogDescription>
         </DialogHeader>
       </DialogContent>}
     </Dialog>
     <Dialog open={!!mcp} onOpenChange={open => { if (!open) setMcp(null) }}>
-      {mcp && <DialogContent className="max-h-[85vh] overflow-auto">
+      {mcp && <DialogContent className="sm:max-w-xl">
         <DialogHeader className="flex-row items-center gap-4 pr-6 text-left">
           <span className="icon-tile size-14 shrink-0"><Network size={24} /></span>
           <div className="grid min-w-0 gap-2">
@@ -188,13 +191,18 @@ export function Plugins({ browserEnabled, busy, onBrowser, tools }: {
         </div>
       </DialogContent>}
     </Dialog>
-    <Dialog open={!!editor} onOpenChange={open => { if (!open && !pending) setEditor(null) }}>
-      {editor && <DialogContent className="max-h-[85vh] overflow-auto">
+    <Dialog open={!!editor} onOpenChange={open => {
+      if (!open && !pending) {
+        setOperationError("")
+        setEditor(null)
+      }
+    }}>
+      {editor && <DialogContent className="sm:max-w-xl">
         <DialogHeader><DialogTitle>{editor.title}</DialogTitle><DialogDescription>La configuración se valida al guardar.</DialogDescription></DialogHeader>
         <form className="grid gap-3" onSubmit={async event => {
           event.preventDefault()
           try {
-            const data = JSON.parse(editor.text)
+            const data = parseJson(editor.text, "la configuración MCP")
             if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Escribe un objeto JSON.")
             const result = await change(editor.save(data))
             if (editor.showResult) setDetail({ label: editor.title, description: JSON.stringify(result, null, 2) })
@@ -202,7 +210,7 @@ export function Plugins({ browserEnabled, busy, onBrowser, tools }: {
           } catch (error) { setOperationError((error as Error).message) }
         }}>
           <Label htmlFor="plugin-config">Configuración JSON</Label>
-          <Textarea id="plugin-config" rows={14} className="font-mono" value={editor.text} onChange={event => setEditor({ ...editor, text: event.target.value })} />
+          <Textarea id="plugin-config" className="font-mono" spellCheck={false} rows={14} value={editor.text} onChange={event => setEditor({ ...editor, text: event.target.value })} />
           {operationError && <p role="alert" className="text-destructive">{operationError}</p>}
           <div className="flex justify-end">
             <Button size="sm" disabled={pending}>{editor.showResult ? <Play /> : <Save />}{editor.showResult ? editor.title : "Guardar"}</Button>
@@ -309,17 +317,18 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
     <Card className="surface min-w-0 grow">
       <div className="surface-header"><h2 className="section-title"><Users size={15} className="subtle" /> Perfiles</h2>
         <div className="flex gap-2">
-          <Button variant="outline" size="sm" onClick={() => edit()}><UserPlus /> Crear empleado</Button>
+          <Button size="sm" onClick={() => edit()}><UserPlus /> Crear empleado</Button>
           <Button variant="ghost" size="icon-sm" disabled={loading} onClick={reload} aria-label="Actualizar empleados"><RefreshCw /></Button>
         </div>
       </div>
       {loading && !data ? <Skeleton className="m-4 h-29" /> : data && (!data.profiles?.length
         ? <Empty icon={Users} title="Sin perfiles disponibles" />
-        : <Table>
+        : <Table className="employee-table">
           <TableHeader className="bg-muted"><TableRow><TableHead className="pl-4">Nombre</TableHead><TableHead>Rol</TableHead><TableHead>Proveedor</TableHead><TableHead>Modelo</TableHead><TableHead>Esfuerzo</TableHead><TableHead>Estado</TableHead><TableHead>Ejecución</TableHead><TableHead className="w-12"><span className="sr-only">Acciones</span></TableHead></TableRow></TableHeader>
           <TableBody>{data.profiles.map(item => {
             const name = item.name || item.id
             const running = runningIds.includes(item.id)
+            const assistant = assistants.find(profile => profile.id === item.id)
             const open = () => edit(item)
             const actions: RowAction[] = [
               { label: "Editar", icon: Pencil, run: open },
@@ -336,14 +345,15 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
             return <RowActions key={item.id} label={name} actions={actions} onOpen={open}>{control =>
               <TableRow>
                 <TableCell className="py-1 pl-2">
-                  <Button variant="ghost" className="h-auto min-h-10 justify-start px-2 text-left hover:bg-transparent" onClick={open}>
-                    <span>{name}{item.id === "gennie" && <span className="subtle block text-xs">Asistente principal</span>}</span>
+                  <Button variant="ghost" className="h-auto min-h-12 max-w-full justify-start gap-3 px-2 text-left hover:bg-transparent" onClick={open}>
+                    {assistant ? <AssistantAvatar assistant={assistant} /> : <span className="initial" aria-hidden>{Array.from(name)[0]?.toLocaleUpperCase()}</span>}
+                    <span className="max-w-50 min-w-0 wrap-anywhere whitespace-normal">{name}{item.id === "gennie" && <span className="subtle block text-xs">Asistente principal</span>}</span>
                   </Button>
                 </TableCell>
                 <TableCell>{roles[item.role] ?? item.role}</TableCell>
                 <TableCell>{providers.find(option => option.value === item.provider)?.label ?? item.provider}</TableCell>
                 <TableCell className="mono-data">{item.model || "—"}</TableCell>
-                <TableCell>{efforts.find(option => option.value === item.effort)?.label ?? item.effort ?? "—"}</TableCell>
+                <TableCell><span className="mr-1 md:hidden">Esfuerzo</span>{efforts.find(option => option.value === item.effort)?.label ?? item.effort ?? "—"}</TableCell>
                 <TableCell><Status label={item.enabled ? "Activo" : "Desactivado"} tone={item.enabled ? "good" : "neutral"} /></TableCell>
                 <TableCell>{running
                   ? <Button type="button" variant="ghost" size="sm" className="h-auto px-0 hover:bg-transparent" onClick={() => setTrace({ id: item.id, name })}>
@@ -359,7 +369,7 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
     </Card>
     {trace && <EmployeeTraces key={trace.id} id={trace.id} name={trace.name} onClose={() => setTrace(null)} />}
     <Dialog open={!!draft} onOpenChange={open => { if (!open && !pending && !readingAvatar) setDraft(null) }}>
-      {draft && <DialogContent className="max-h-[85vh] overflow-auto">
+      {draft && <DialogContent showCloseButton={!pending && !readingAvatar} className="sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>{creating ? "Crear empleado" : "Editar empleado"}</DialogTitle>
           <DialogDescription>{creating ? "Configura el perfil del nuevo empleado."
@@ -368,10 +378,10 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
             : isBoss ? "Ca2Web Boss · Constructor. Planifica las funciones del Encargo y las delega a Ca2Web."
             : draft.name}</DialogDescription>
         </DialogHeader>
-        <form className="grid gap-3" onSubmit={event => { event.preventDefault(); void save() }}>
-          <div className="grid gap-2"><Label htmlFor="employee-name">Nombre</Label>
+        <form className="employee-editor" onSubmit={event => { event.preventDefault(); void save() }}>
+          <div className={`field ${isCa2Web || isBoss || baseProfiles.includes(draft.id) ? "col-span-full" : ""}`}><Label htmlFor="employee-name">Nombre</Label>
             <Input id="employee-name" required maxLength={200} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></div>
-          {isAssistant && <div className="grid gap-2">
+          {isAssistant && <div className="field col-span-full">
             <Label htmlFor="employee-avatar">Imagen del asistente</Label>
             {avatar !== "" && (avatar || savedAvatar) && <img className="size-16 rounded-full object-cover"
               alt="Imagen del asistente" src={avatar ?? savedAvatar ?? undefined} />}
@@ -396,33 +406,38 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
             </div>
             {avatarError && <p role="alert" className="text-destructive">{avatarError}</p>}
           </div>}
-          {!isCa2Web && !isBoss && !baseProfiles.includes(draft.id) && <div className="grid gap-2"><Label htmlFor="employee-role">Rol</Label>
-            <Input id="employee-role" required value={draft.role} onChange={event => setDraft({ ...draft, role: event.target.value })} /></div>}
-          <div className="grid gap-2"><Label htmlFor="employee-provider">Proveedor</Label>
-            <Select id="employee-provider" value={draft.provider} disabled={pending || (providerOptions.length === 1 && providerOptions[0].value === draft.provider)}
-              options={providerOptions}
-              onValueChange={provider => {
-                const models = guideModels[provider]
-                if (models) setDraft({ ...draft, provider, role: draft.role === "bot" || draft.role === "helper" ? "guide" : draft.role, model: models[0].value,
-                  effort: null, read_files: false, write_files: false, run_commands: false, local_actions: false })
-                else setDraft({ ...draft, provider, role: draft.role === "guide" ? "helper" : draft.role,
-                  model: llmModels[provider]?.[0] ?? "", effort: draft.effort ?? "medium" })
-              }} /></div>
-          <div className="grid gap-2"><Label htmlFor="employee-model">Modelo</Label>
-            {modelOptions ? <Select id="employee-model" value={draft.model} options={modelOptions} disabled={pending}
-              onValueChange={model => setDraft({ ...draft, model })} />
-              : <>
-                <Input id="employee-model" required maxLength={100} value={draft.model}
-                  list={llmModels[draft.provider] ? "employee-models" : undefined}
-                  onChange={event => setDraft({ ...draft, model: event.target.value })} />
-                {llmModels[draft.provider] && <datalist id="employee-models">
-                  {llmModels[draft.provider].map(model => <option key={model} value={model} />)}
-                </datalist>}
-              </>}</div>
-          {!modelOptions && <div className="grid gap-2"><Label htmlFor="employee-effort">Esfuerzo</Label>
-            <Select id="employee-effort" value={draft.effort ?? ""} options={efforts} disabled={pending}
-              onValueChange={effort => setDraft({ ...draft, effort })} /></div>}
-          {ca2webInstructions && <details className="rounded-md border px-3 py-2">
+          {!isCa2Web && !isBoss && !baseProfiles.includes(draft.id) && <div className="field"><Label htmlFor="employee-role">Rol</Label>
+            <Input id="employee-role" required list="employee-roles" value={draft.role} onChange={event => setDraft({ ...draft, role: event.target.value })} />
+            <datalist id="employee-roles">
+              {Object.entries(roles).map(([value, label]) => <option key={value} value={value} label={label} />)}
+            </datalist></div>}
+          <div className={`col-span-full grid gap-3 ${modelOptions ? "sm:grid-cols-2" : "sm:grid-cols-3"}`}>
+            <div className="field"><Label htmlFor="employee-provider">Proveedor</Label>
+              <Select id="employee-provider" value={draft.provider} disabled={pending || (providerOptions.length === 1 && providerOptions[0].value === draft.provider)}
+                options={providerOptions}
+                onValueChange={provider => {
+                  const models = guideModels[provider]
+                  if (models) setDraft({ ...draft, provider, role: draft.role === "bot" || draft.role === "helper" ? "guide" : draft.role, model: models[0].value,
+                    effort: null, read_files: false, write_files: false, run_commands: false, local_actions: false })
+                  else setDraft({ ...draft, provider, role: draft.role === "guide" ? "helper" : draft.role,
+                    model: llmModels[provider]?.[0] ?? "", effort: draft.effort ?? "medium" })
+                }} /></div>
+            <div className="field"><Label htmlFor="employee-model">Modelo</Label>
+              {modelOptions ? <Select id="employee-model" value={draft.model} options={modelOptions} disabled={pending}
+                onValueChange={model => setDraft({ ...draft, model })} />
+                : <>
+                  <Input id="employee-model" required maxLength={100} value={draft.model}
+                    list={llmModels[draft.provider] ? "employee-models" : undefined}
+                    onChange={event => setDraft({ ...draft, model: event.target.value })} />
+                  {llmModels[draft.provider] && <datalist id="employee-models">
+                    {llmModels[draft.provider].map(model => <option key={model} value={model} />)}
+                  </datalist>}
+                </>}</div>
+            {!modelOptions && <div className="field"><Label htmlFor="employee-effort">Esfuerzo</Label>
+              <Select id="employee-effort" value={draft.effort ?? ""} options={efforts} disabled={pending}
+                onValueChange={effort => setDraft({ ...draft, effort })} /></div>}
+          </div>
+          {ca2webInstructions && <details className="col-span-full rounded-lg border px-3 py-2">
             <summary className="cursor-pointer font-medium">Instrucciones de Ca2Web</summary>
             <div className="mt-3 grid gap-3">
               {([["analysis", "Análisis"], ["build", "Construcción"], ["check", "Comprobación"]] as const).map(([stage, label]) =>
@@ -432,15 +447,15 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
                 </div>)}
             </div>
           </details>}
-          {isBoss && data?.ca2web_boss_instructions && <details className="rounded-md border px-3 py-2">
+          {isBoss && data?.ca2web_boss_instructions && <details className="col-span-full rounded-lg border px-3 py-2">
             <summary className="cursor-pointer font-medium">Planificación y delegación</summary>
             <Textarea aria-label="Instrucciones de Ca2Web Boss" className="mt-3" rows={6} readOnly value={data.ca2web_boss_instructions} />
           </details>}
-          <div className="grid gap-2"><Label htmlFor="employee-personality">Personalidad</Label>
+          <div className="field"><Label htmlFor="employee-personality">Personalidad</Label>
             <Textarea id="employee-personality" value={draft.personality} onChange={event => setDraft({ ...draft, personality: event.target.value })} /></div>
-          <div className="grid gap-2"><Label htmlFor="employee-instructions">{isCa2Web || isBoss ? "Instrucciones adicionales" : "Instrucciones"}</Label>
+          <div className="field"><Label htmlFor="employee-instructions">{isCa2Web || isBoss ? "Instrucciones adicionales" : "Instrucciones"}</Label>
             <Textarea id="employee-instructions" value={draft.instructions} onChange={event => setDraft({ ...draft, instructions: event.target.value })} /></div>
-          <fieldset className="grid gap-2"><legend className="mb-2 font-medium">Activación y permisos</legend>
+          <fieldset className="col-span-full grid gap-x-3 rounded-xl border px-4 py-2 sm:grid-cols-2"><legend className="px-1 font-semibold">Activación y permisos</legend>
             {([
               ["enabled", "Perfil activo"], ["read_files", "Leer archivos"], ["write_files", "Escribir archivos"],
               ["run_commands", "Ejecutar comandos"], ["local_actions", "Control de aplicaciones"],
@@ -448,8 +463,11 @@ export function Employees({ assistants, runningIds }: { assistants: AssistantCha
               disabled={pending || (key === "enabled" ? draft.id === "gennie" : !!modelOptions)}
               onCheckedChange={checked => setDraft({ ...draft, [key]: checked })} />)}
           </fieldset>
-          {saveError && <p role="alert" className="text-destructive">{saveError}</p>}
-          <Button disabled={pending || readingAvatar || !draft.name.trim() || !draft.model.trim()}><Save /> {pending ? "Guardando…" : "Guardar empleado"}</Button>
+          {saveError && <p role="alert" className="col-span-full text-destructive">{saveError}</p>}
+          <div className="col-span-full flex flex-wrap justify-end gap-2">
+            <Button type="button" variant="outline" disabled={pending || readingAvatar} onClick={() => setDraft(null)}>Cancelar</Button>
+            <Button disabled={pending || readingAvatar || !draft.name.trim() || !draft.model.trim()}><Save /> {pending ? "Guardando…" : "Guardar empleado"}</Button>
+          </div>
         </form>
       </DialogContent>}
     </Dialog>

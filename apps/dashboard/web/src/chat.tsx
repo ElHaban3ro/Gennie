@@ -1,4 +1,4 @@
-import { ArrowUp, Ellipsis, MessageSquareText, Plus, RefreshCw, Reply, Search, Square, X } from "lucide-react"
+import { ArrowUp, ChevronDown, Ellipsis, MessageSquareText, Plus, RefreshCw, Reply, Search, Square, X } from "lucide-react"
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react"
 import Markdown from "react-markdown"
 import { Alert, AlertDescription } from "@/components/ui/alert"
@@ -22,6 +22,7 @@ type ChatProps = {
 }
 
 export function Chat({ snapshot, assistant, visible, busy, onAction, onSelect, onNew, conversationActions }: ChatProps) {
+  const [expanded, setExpanded] = useState(false)
   const [filter, setFilter] = useState("")
   const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [awaiting, setAwaiting] = useState<Awaiting | null>(null)
@@ -49,10 +50,16 @@ export function Chat({ snapshot, assistant, visible, busy, onAction, onSelect, o
     return true
   }
 
-  return <div className={`grid min-w-0 gap-4 lg:h-full ${assistant ? "lg:grid-cols-[clamp(230px,19%,320px)_minmax(0,1fr)]" : ""}`}>
-    <Card className="surface min-h-0 min-w-0">
+  return <div className={`chat-layout ${assistant ? "with-assistant" : ""}`}>
+    <Card className="surface assistant-panel" data-expanded={expanded || !assistant}>
       <div className="surface-header">
-        <h2 className="section-title">Asistentes</h2>
+        <h2 className={`section-title ${assistant ? "hidden md:flex" : ""}`}>Asistentes</h2>
+        {assistant && <Button variant="ghost" className="min-w-0 flex-1 justify-start px-1 md:hidden"
+          aria-expanded={expanded} aria-controls="assistant-options" onClick={() => setExpanded(value => !value)}>
+          <AssistantAvatar assistant={assistant} /><span className="truncate">{assistant.name}</span>
+          <ChevronDown className={expanded ? "rotate-180" : ""} />
+          {!assistant.enabled && <Status label="Desactivado" />}
+        </Button>}
         {!!snapshot.conversations.length && <ActionMenu label="Acciones del historial" icon={Ellipsis} iconOnly align="end" actions={[{
           label: "Eliminar todo el historial", disabled: busy || snapshot.busy, confirm: {
             description: "Se eliminarán los mensajes locales de todos los asistentes, incluidos los de Telegram. El historial del proveedor se administra por separado.",
@@ -66,21 +73,25 @@ export function Chat({ snapshot, assistant, visible, busy, onAction, onSelect, o
           },
         }]} />}
       </div>
-      <div className="relative border-b p-3">
-        <Search size={14} className="subtle absolute top-5 left-5.5" />
-        <Input aria-label="Filtrar asistentes" className="h-8 pl-8 text-xs" placeholder="Filtrar asistentes…" value={filter} onChange={event => setFilter(event.target.value)} />
-      </div>
-      <div className="max-h-[40dvh] min-h-0 flex-1 overflow-y-auto p-1.5 lg:max-h-none">
-        {!filtered.length && <p className="subtle px-3 py-4 text-xs">Sin coincidencias</p>}
-        {filtered.map(item =>
-          <Button key={item.id} variant={assistant?.id === item.id ? "secondary" : "ghost"} aria-pressed={assistant?.id === item.id}
-            onClick={() => onSelect(item.id)} className="h-auto min-h-12 w-full justify-start gap-2 px-2 text-left">
-            <AssistantAvatar assistant={item} />
-            <span className="min-w-0 flex-1">
-              <span className="block truncate">{item.name}</span>
-              {item.last_message && <span className="subtle block truncate text-xs font-normal">{item.last_message}</span>}
-            </span>
-          </Button>)}
+      <div id="assistant-options" className="assistant-options">
+        <div className="relative px-3 pb-3">
+          <Search size={14} className="subtle absolute top-2.5 left-5.5" />
+          <Input aria-label="Filtrar asistentes" className="h-8 pl-8 text-xs" placeholder="Filtrar asistentes…" value={filter} onChange={event => setFilter(event.target.value)} />
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
+          {!filtered.length && <div className="subtle grid justify-items-center gap-2 py-4 text-xs">
+            {filter ? <>Sin coincidencias<Button size="sm" variant="ghost" onClick={() => setFilter("")}>Limpiar filtro</Button></> : "Sin asistentes disponibles"}
+          </div>}
+          {filtered.map(item =>
+            <Button key={item.id} variant={assistant?.id === item.id ? "secondary" : "ghost"} aria-pressed={assistant?.id === item.id}
+              onClick={() => { onSelect(item.id); setExpanded(false) }} className="h-auto min-h-14 w-full justify-start gap-2.5 px-2 text-left text-[13px] aria-pressed:bg-highlight aria-pressed:text-primary">
+              <AssistantAvatar assistant={item} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate">{item.name}</span>
+                {item.last_message && <span className="subtle block truncate text-xs font-normal">{item.last_message}</span>}
+              </span>
+            </Button>)}
+        </div>
       </div>
     </Card>
 
@@ -227,8 +238,8 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
     </div>}</RowActions>
   }
 
-  return <Card className="surface grid h-[max(24rem,70dvh)] min-h-0 min-w-0 grid-rows-[auto_minmax(0,1fr)_auto] lg:h-full">
-    <div className="surface-header">
+  return <Card className="surface chat-reader">
+    <div className="surface-header hidden border-b md:flex">
       <div className="flex min-w-0 items-center gap-2.5">
         <AssistantAvatar assistant={assistant} />
         <h2 className="section-title min-w-0 truncate">{assistant.name}</h2>
@@ -251,7 +262,7 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
       {!messages.length && !reply && !readerError && <Empty icon={MessageSquareText}
         title={timeline ? "El historial está vacío." : "Cargando historial…"}
         description={timeline && canStart && !assistant.active_chat_deleted ? "Escribe un mensaje para empezar." : undefined} />}
-      <div className="mx-auto grid max-w-180 gap-4">
+      <div className="mx-auto grid max-w-180 grid-cols-[minmax(0,1fr)] gap-4">
         {messages.map(message => <Fragment key={message.id}>
           {message.starts_session && divider(message.conversation_id, message.session_started_at, message.external_channel)}
           <MessageRow message={message} assistant={assistant.name} zone={snapshot.timezone}
@@ -260,21 +271,21 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
         </Fragment>)}
         {emptySession && assistant.active_id && assistant.active_session_started_at &&
           divider(assistant.active_id, assistant.active_session_started_at)}
-        {reply && <div className="message-content max-w-[88%] rounded-lg border bg-muted p-3 leading-relaxed" aria-live="off"><SafeMarkdown text={reply} /></div>}
+        {reply && <div className="message-content min-w-0" aria-live="off"><SafeMarkdown text={reply} /></div>}
       </div>
     </div>
-    <div className="border-t bg-muted p-3">
+    <div className="px-3 pb-3 sm:px-5 sm:pb-5">
       {!assistant.enabled || !snapshot.chat_available ? <p className="subtle text-xs">{assistant.enabled ? "El servicio de conversación está desactivado." : "Este asistente está desactivado."}</p>
         : assistant.active_chat_deleted ? <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="subtle text-xs">Abre una sesión para volver a escribirle a {assistant.name}.</span>
           <Button variant="outline" size="sm" disabled={busy} onClick={onNew}><Plus /> Nuevo chat</Button>
-        </div> : <form className="grid gap-2" onSubmit={event => { event.preventDefault(); void submit() }}>
+        </div> : <form className="composer" onSubmit={event => { event.preventDefault(); void submit() }}>
           {draft.quote && <div className="subtle flex items-center gap-2 rounded border bg-background px-2 py-1 text-xs">
             <Reply size={14} /><span className="min-w-0 flex-1 truncate">{draft.quote.text}</span>
             <Button variant="ghost" size="icon-xs" type="button" aria-label="Quitar cita" onClick={() => onEdit({ ...draft, quote: null })}><X /></Button>
           </div>}
           <Textarea ref={composer} value={draft.text} onChange={event => onEdit({ ...draft, text: event.target.value })}
-            aria-label="Mensaje" placeholder={`Escribe a ${assistant.name}…`} className="min-h-16 max-h-36 resize-y bg-background"
+            aria-label="Mensaje" placeholder={`Escribe a ${assistant.name}…`} rows={2} className="min-h-12 max-h-36 resize-y border-0 bg-transparent px-1 py-0 shadow-none focus-visible:ring-0"
             onKeyDown={event => {
               if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
                 event.preventDefault()
@@ -282,7 +293,7 @@ function Timeline({ snapshot, assistant, visible, canStart, busy, awaiting, draf
               }
             }} />
           <div className="flex items-center justify-between gap-2">
-            <span className="subtle text-xs">Mayús + Intro para una nueva línea</span>
+            <span className="subtle text-[11px]">Mayús + Intro para una nueva línea</span>
             {turn ? <Button type="button" variant="outline" size="sm" disabled={stopping || turn.stopping} onClick={() => void stop(turn.id)}>
               <Square /> {turn.stopping || stopping ? "Deteniendo…" : "Detener"}
             </Button> : <Button size="sm" type="submit" disabled={!canStart || awaiting || !draft.text.trim()}><ArrowUp /> Enviar</Button>}
@@ -301,10 +312,10 @@ function MessageRow({ message, assistant, zone, onQuote }: { message: Message; a
   const label = user ? "Tú" : message.speaker === "system" ? "Sistema" : assistant
   return <RowActions label="Mensaje" direct={{ icon: <Reply /> }}
     actions={onQuote ? [{ label: "Citar mensaje", run: onQuote }] : []}>{control =>
-    <div className={`grid gap-1.5 ${user ? "justify-items-end" : "justify-items-start"}`}>
-      <div className="flex items-center gap-2 text-xs"><span className="font-medium">{label}</span><span className="mono-data subtle">{date(message.created_at, zone)}</span>
+    <div className={`grid min-w-0 grid-cols-[minmax(0,1fr)] gap-1 ${user ? "justify-items-end" : "justify-items-start"}`}>
+      <div className="flex max-w-full items-center gap-2 text-xs"><span className={`truncate font-semibold ${user ? "text-nav" : "text-primary"}`}>{label}</span><span className="mono-data subtle shrink-0 text-[11px]">{date(message.created_at, zone)}</span>
         {control}</div>
-      <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[88%] rounded-lg border p-3 leading-relaxed break-words ${user ? "border-highlight bg-accent" : "bg-muted"}`}>
+      <div onContextMenu={event => { if (window.getSelection()?.toString()) event.stopPropagation() }} className={`message-content min-w-0 max-w-[94%] ${user ? "rounded-2xl rounded-tr-sm bg-accent px-4 py-2.5" : "pb-1"}`}>
         {message.quote && <blockquote className="line-clamp-3">{message.quote.text}</blockquote>}
         {user ? <p className="whitespace-pre-wrap">{message.text}</p> : <SafeMarkdown text={message.text} />}
         {message.assignment_notice && <p className="mt-2 text-xs text-muted-foreground">

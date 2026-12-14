@@ -7,8 +7,8 @@ import { ConfirmActionDialog } from "./confirm-action"
 type ConfirmedAction = { confirm: { description: string; run: () => Promise<boolean> } }
 export type RowAction = { label: string; disabled?: boolean; icon?: LucideIcon } & (ConfirmedAction | { run: () => void })
 
-const contentClass = "z-60 min-w-44 max-w-[calc(100vw-1rem)] max-h-[var(--radix-popper-available-height)] overflow-auto rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
-const itemClass = "flex min-h-8 cursor-default items-center gap-2 rounded-sm px-2 py-1 text-sm outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-disabled:opacity-50"
+const contentClass = "z-60 min-w-44 max-w-[calc(100vw-1rem)] max-h-[var(--radix-popper-available-height)] overflow-auto rounded-xl border border-input bg-popover p-1.5 text-popover-foreground shadow-xl"
+const itemClass = "flex min-h-9 cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px] outline-none data-highlighted:bg-accent data-highlighted:text-accent-foreground data-disabled:opacity-50"
 
 function useActionMenu(actions: RowAction[]) {
   const button = useRef<HTMLButtonElement>(null)

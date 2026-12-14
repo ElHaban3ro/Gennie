@@ -1,0 +1,135 @@
+.workspace-shell {
+  --gutter: clamp(20px, 2.5vw, 44px);
+  display: grid;
+  grid-template-columns: 64px minmax(0, 1fr);
+  height: 100dvh;
+  overflow: hidden;
+}
+.workspace-nav {
+  @apply flex min-h-0 min-w-0 flex-col border-r bg-sidebar;
+}
+.workspace-nav nav {
+  @apply flex min-h-0 flex-1 flex-col gap-7 overflow-y-auto px-2 pt-5 pb-4;
+}
+.brand-link {
+  @apply h-16 w-full justify-center gap-2.5 rounded-none px-0 text-[22px] font-[720] tracking-[-.045em] hover:bg-transparent;
+}
+.brand-link > span:last-child { @apply hidden; }
+.nav-group { @apply grid min-w-0 gap-1; }
+.nav-heading { @apply mb-1.5 hidden px-3 text-[11px] font-medium text-muted-foreground; }
+.nav-item, .nav-profile {
+  @apply h-10 w-full min-w-0 gap-3 rounded-lg px-2 text-[13px] font-medium text-nav;
+}
+.nav-profile { @apply h-14 text-foreground; }
+.nav-item > svg { @apply size-[17px] stroke-[1.7]; }
+.nav-item:is([aria-current], [data-selected=true]), .nav-profile[aria-current] {
+  @apply bg-highlight text-primary;
+}
+.nav-menu .nav-item { @apply justify-start px-3; }
+.initial {
+  @apply grid size-8 shrink-0 place-content-center rounded-full bg-secondary text-sm font-semibold text-foreground;
+}
+.workspace-bar {
+  @apply flex h-16 shrink-0 items-center justify-between gap-3 border-b;
+  padding-inline: var(--gutter);
+}
+.workspace-search {
+  @apply h-9 min-w-0 shrink justify-start gap-2 rounded-lg border bg-card px-3 text-[13px] font-normal text-muted-foreground;
+  width: min(35%, 340px);
+}
+.workspace-bar .bar-button { @apply h-9 gap-2 px-3 text-[13px]; }
+.workspace-content { padding: 24px var(--gutter) 28px; }
+.page-heading { @apply mb-5 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-2; }
+.connection .tone-good, .connection .tone-neutral, .connection .tone-open { @apply bg-transparent; }
+.connection .status-dot { box-shadow: 0 0 0 3px color-mix(in srgb, currentColor 10%, transparent); }
+@media (min-width: 1024px) {
+  .workspace-shell { grid-template-columns: clamp(204px, 16vw, 252px) minmax(0, 1fr); }
+  .workspace-nav nav { @apply px-3; }
+  .brand-link { @apply justify-start px-6!; }
+  .brand-link > span:last-child, .nav-heading { @apply block; }
+  .workspace-nav .nav-item { @apply justify-start px-3 text-sm; }
+}
+@media (640px <= width < 1024px) {
+  .workspace-nav .nav-item > span { @apply hidden; }
+}
+@media (width < 640px) {
+  .workspace-shell {
+    --gutter: 16px;
+    grid-template-rows: minmax(0,1fr) auto;
+    grid-template-columns: minmax(0,1fr);
+  }
+  .brand-link, .nav-group.hidden { display: none; }
+  .workspace-nav { @apply order-last border-t border-r-0 bg-card; padding-bottom: env(safe-area-inset-bottom); }
+  .workspace-nav nav { @apply grid grid-cols-5 gap-0 overflow-visible p-1; }
+  .nav-group:first-child { display: contents; }
+  .workspace-nav .nav-item { @apply flex h-13 flex-col gap-1 px-0 text-[10px]; }
+  .workspace-nav .nav-item > svg { @apply size-[18px]; }
+  .workspace-bar { @apply h-14 gap-1.5 px-3; }
+  .workspace-bar .bar-button { @apply gap-1.5 px-2.5 text-xs; }
+  .workspace-search { @apply size-9 shrink-0 justify-center px-0; }
+  .workspace-content { padding-block: 18px; }
+  .page-heading { @apply mb-4; }
+}
+@media (width < 380px) {
+  .catalogue-toolbar [data-slot="tabs"] { @apply w-full; }
+  .catalogue-toolbar [data-slot="tabs-list"] { @apply grid w-full grid-cols-2; }
+}
+@media (width < 360px) {
+  .workspace-shell { --gutter: 12px; }
+  .workspace-bar { @apply px-2; }
+  .workspace-bar .bar-button { @apply px-1.5; }
+}
+
+.access-page { @apply relative isolate grid min-h-dvh place-items-center overflow-hidden px-4 py-8; }
+.access-wave { @apply overflow-visible pointer-events-none absolute inset-x-0 top-1/2 h-[min(50vh,32rem)] w-full -translate-y-1/2 text-primary; }
+.access-page :is(input, button[type="submit"]) { @apply h-10; }
+
+.chat-layout { @apply grid h-full min-w-0 grid-rows-[minmax(0,1fr)] gap-4; }
+.chat-layout.with-assistant { grid-template-columns: clamp(218px,24%,320px) minmax(0, 1fr); }
+.assistant-panel, .assistant-options { @apply min-h-0 min-w-0; }
+.assistant-options { @apply flex flex-1 flex-col; }
+.chat-reader { @apply grid min-h-0 grid-cols-[minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto]; }
+.composer {
+  @apply mx-auto grid max-w-180 grid-cols-[minmax(0,1fr)] gap-1.5 rounded-2xl border border-input bg-field p-3 transition-colors focus-within:border-primary/70;
+}
+.message-content [data-slot="badge"] { @apply max-w-full whitespace-normal; }
+@media (width < 768px) {
+  .chat-page { @apply pb-3; }
+  .chat-page .page-heading { @apply mb-3; }
+  .chat-page .page-title { @apply text-xl; }
+  .chat-layout.with-assistant { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 8px; }
+  .assistant-panel .surface-header { @apply min-h-12 flex-nowrap px-2 py-1; }
+  .with-assistant .assistant-options { max-height: min(30dvh, 200px); }
+  .assistant-panel[data-expanded=false] .assistant-options { display: none; }
+  .chat-reader { grid-template-rows: minmax(0,1fr) auto; }
+  .composer { @apply gap-1 p-2; }
+}
+
+.employee-editor { @apply grid grid-cols-1 gap-4 sm:grid-cols-2; }
+.employee-editor textarea { @apply min-h-24; }
+.employee-table { @apply text-[13px]; }
+.employee-table td { @apply py-2.5; }
+.employee-table .initial { @apply rounded-lg text-nav; }
+@media (width < 768px) {
+  .employee-table { @apply block; }
+  .employee-table thead { display: none; }
+  .employee-table tbody { @apply block border-t; }
+  .employee-table tbody tr {
+    @apply grid items-center gap-x-2 gap-y-1 p-4;
+    grid-template-columns: minmax(0,1fr) auto auto;
+    grid-template-areas: "name name menu" "role state state" "provider run run" "model effort effort";
+  }
+  .employee-table tbody td { @apply min-w-0 p-0 text-xs text-nav whitespace-normal wrap-anywhere; }
+  .employee-table tbody td:nth-child(1) { grid-area: name; }
+  .employee-table tbody td:first-child button { @apply min-h-9 px-0 py-0 text-foreground; }
+  .employee-table tbody td:nth-child(2) { grid-area: role; }
+  .employee-table tbody td:nth-child(3) { grid-area: provider; }
+  .employee-table tbody td:nth-child(4) { grid-area: model; }
+  .employee-table tbody td:nth-child(5) { grid-area: effort; }
+  .employee-table tbody td:nth-child(6) { grid-area: state; }
+  .employee-table tbody td:nth-child(7) { grid-area: run; }
+  .employee-table tbody td:nth-child(8) { grid-area: menu; }
+  .employee-table tbody td:nth-child(n+5) { @apply text-right; }
+  .settings-tabs { @apply grid w-full grid-cols-2; }
+  .settings-tabs [data-slot="tabs-trigger"] { @apply justify-start whitespace-normal; }
+}

@@ -44,9 +44,9 @@ export function AccountPage({ session, onSession }: {
     })
   }
 
-  return <div className="w-full min-w-0">
-    <header className="flex items-center gap-4 border-b pt-1 pb-6 sm:gap-5">
-      <span className="icon-tile size-13 sm:size-14"><UserRound className="size-6" aria-hidden /></span>
+  return <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)]">
+    <header className="col-span-full flex items-center gap-4 pb-1">
+      <span className="grid size-14 shrink-0 place-items-center rounded-full bg-highlight text-primary"><UserRound className="size-6" aria-hidden /></span>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
           <p className="min-w-0 text-xl leading-tight font-semibold tracking-tight break-words sm:text-2xl">
@@ -58,9 +58,9 @@ export function AccountPage({ session, onSession }: {
       </div>
     </header>
 
-    <section aria-labelledby="account-profile-heading" className="border-b py-6">
+    <section aria-labelledby="account-profile-heading" className="rounded-[14px] border bg-card p-5">
       <h2 id="account-profile-heading" className="text-base font-semibold tracking-tight">Perfil</h2>
-      <form className="mt-4 grid max-w-md min-w-0 gap-4" onSubmit={save} onChange={() => setNotice("")}>
+      <form className="mt-5 grid min-w-0 gap-5" onSubmit={save} onChange={() => setNotice("")}>
         <ProfileFields key={JSON.stringify([session.username, session.display_name])} profile={session} pending={pending} />
         <AccessError message={error} />
         <div className="flex flex-wrap items-center gap-3">
@@ -70,7 +70,7 @@ export function AccountPage({ session, onSession }: {
       </form>
     </section>
 
-    <section aria-labelledby="account-security-heading" className="pt-6">
+    <section aria-labelledby="account-security-heading" className="rounded-[14px] border bg-card p-5">
       <h2 id="account-security-heading" className="text-base font-semibold tracking-tight">Seguridad</h2>
       <div className="mt-2">
         <Dialog open={passwordOpen} onOpenChange={next => {
