@@ -33,12 +33,23 @@ fn main() -> Result<()> {
     if mode == "--mcp" {
         return gennie_mcp::bridge(Path::new(&args.next().ok_or("Falta el socket")?));
     }
-    let replay = mode == "--replay";
+    let fixture = mode == "--local-board";
+    let replay = mode == "--replay" || fixture;
     if mode != "--public" && !replay {
-        return Err("Usa --public o --replay con una carpeta nueva".into());
+        return Err("Usa --public, --replay o --local-board con una carpeta nueva".into());
     }
     let root = PathBuf::from(args.next().ok_or("Falta la carpeta de prueba")?);
     let case: Value = serde_json::from_reader(std::io::stdin().lock())?;
+    if fixture {
+        let addr: std::net::SocketAddr = case["origin"]
+            .as_str()
+            .and_then(|url| url.strip_prefix("http://"))
+            .ok_or("La prueba manual requiere un servidor de loopback")?
+            .parse()?;
+        if !addr.ip().is_loopback() || case["id"] != "board" || addr.port() == 0 {
+            return Err("La prueba de edición solo admite el tablero local".into());
+        }
+    }
     fs::DirBuilder::new().mode(0o700).create(&root)?;
     let database_path = root.join("test.sqlite3");
     let state = AppState {
@@ -120,9 +131,46 @@ fn main() -> Result<()> {
         if bundle.origin != case["origin"] {
             return Err("Origen distinto al solicitado".into());
         }
+        if fixture {
+            // Solo la aplicación de prueba local. El resto de la sonda conserva read_only.
+            let mut runs = vec![];
+            for args in case["inputs"]
+                .as_array()
+                .ok_or("Faltan entradas del tablero")?
+            {
+                let result = api.request(json!({
+                    "action":"script_run","id":id,"key":stored["key"],
+                    "expected_revision":stored["revision"],"function":"renombrar","arguments":args
+                }))?;
+                runs.push(result);
+            }
+            let history = api.request(json!({"action":"script_get","id":id}))?;
+            fs::write(root.join("runs.json"), serde_json::to_vec_pretty(&runs)?)?;
+            fs::write(
+                root.join("history.json"),
+                serde_json::to_vec_pretty(&history["history"])?,
+            )?;
+            return Ok(());
+        }
+        if let Some(invalid) = case["invalid"].as_array() {
+            let mut rejected = 0;
+            for f in &bundle.functions {
+                for args in invalid {
+                    if routines::validate_saved_arguments(&f.parameters, args).is_ok() {
+                        return Err("La validación previa aceptó una entrada inválida".into());
+                    }
+                    rejected += 1;
+                }
+            }
+            fs::write(
+                root.join("validation.json"),
+                json!({"rejected":rejected}).to_string(),
+            )?;
+        }
         let mut runs = vec![];
         for f in bundle.functions {
             for args in case["inputs"].as_array().ok_or("Faltan pruebas")? {
+                routines::validate_saved_arguments(&f.parameters, args)?;
                 let mut steps = vec![];
                 let result = routines::execute(
                     &browser.controller(),

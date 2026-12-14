@@ -2,6 +2,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
+import { compare } from './compare.mjs';
 import { cases } from './cases.mjs';
 
 const [refDir, ...roots] = process.argv.slice(2);
@@ -10,33 +11,6 @@ if (complete) roots.shift();
 const replay = roots[0] === '--replay' ? roots.splice(0, 2)[1] : undefined;
 const seen = new Set();
 const read = (path) => JSON.parse(readFileSync(path, 'utf8'));
-const normalize = (s) => typeof s === 'string' ? s.trim().replace(/\s+/g, ' ') : null;
-function compare(c, expected, run, input) {
-  if (!run || run.error) return run?.error || 'sin respuesta';
-  if (run.args?.limit !== input.limit) return 'parámetros';
-  const { items, total, internal, distinct } = run.data ?? {};
-  if (!Array.isArray(items) || items.length !== input.limit) return 'cantidad';
-  for (const [i, item] of items.entries()) {
-    for (const key of [c.key, c.value]) {
-      if (!expected[i][key] || normalize(item?.[key]) !== normalize(expected[i][key])) {
-        return key + '[' + i + ']';
-      }
-    }
-  }
-  const values = expected.slice(0, input.limit).map((r) => r[c.value]);
-  if (
-    c.mode === 'sum' &&
-    total !== Math.round(values.reduce((acc, s) => acc + Number(s.replace(/[$£,]/g, '')), 0) * 100) / 100
-  ) return 'total';
-  if (c.mode === 'distinct' && distinct !== new Set(values.map((s) => normalize(s).toLowerCase())).size) {
-    return 'distinct';
-  }
-  if (c.mode === 'links' && internal !== values.filter((url) => new URL(url).origin === c.origin).length) {
-    return 'internal';
-  }
-  if (!run.steps.some((s) => /^browser\.(read|find|snapshot) · respondió/.test(s))) return 'sin lectura';
-  return 'ok';
-}
 let count = 0, ok = 0;
 for (const root of roots) {
   for (const c of cases) {

@@ -2,6 +2,8 @@
 
 **Campaña del 11 de diciembre de 2026 · macOS ARM64 · Gennie local**
 
+La [ampliación del 12 de diciembre](ca2web-extended.md) vuelve a importar estos 31 paquetes y añade 20 páginas y un tablero de edición aislado.
+
 ## Qué se comprobó
 
 El perfil que descompone la tarea se llama **Ca2Web Boss** (`ca2web_boss`). El perfil **Ca2Web** (`ca2web`) recibe una función por delegación, estudia la página, escribe JavaScript y prueba candidatas. La ruta se inició desde `script_generate_boss` en el controlador de plugins. Se usaron Codex con ChatGPT, el modelo `gpt-6.2-sol` de los dos perfiles de prueba, Chromium de Gennie Web y Deno. El botón del dashboard, la entrada por voz y la preparación desde un Encargo quedaron fuera de esta medición.

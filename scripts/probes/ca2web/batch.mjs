@@ -3,20 +3,27 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { cases, catalog } from './cases.mjs';
+import { extended, positive } from './extended.mjs';
+import { invalidInputs, replayInputs, unknownInput } from './inputs.mjs';
 
 const [folder, ...names] = process.argv.slice(2);
 const replay = names[0] === '--replay' ? names.splice(0, 2)[1] : undefined;
 if (!folder || !names.length) throw Error('Indica carpeta e identificadores de caso o --all');
 const root = resolve(folder);
 mkdirSync(root, { recursive: true, mode: 0o700 });
-const queue = names[0] === '--all' ? [...cases] : names.map((id) => {
-  const c = [...cases, catalog].find((c) => c.id === id);
-  if (!c) throw Error('Caso desconocido ' + id);
-  return c;
-});
+const queue = names[0] === '--extended'
+  ? [...positive]
+  : names[0] === '--all'
+  ? [...cases]
+  : names.map((id) => {
+    const c = [...cases, catalog, ...extended].find((c) => c.id === id);
+    if (!c) throw Error('Caso desconocido ' + id);
+    return c;
+  });
 async function worker() {
   while (queue.length) {
-    const { id, objective, origin, inputs } = queue.shift();
+    const c = queue.shift();
+    const { id, objective, origin, inputs } = c;
     const dir = join(root, id);
     const receipt = join(root, id + '.json');
     const start = Date.now();
@@ -34,7 +41,8 @@ async function worker() {
       const bundle = replay
         ? JSON.parse(readFileSync(join(replay, id, 'generation.json'))).bundle
         : undefined;
-      const args = replay && id !== catalog.id ? [...inputs, { limit: 2 }] : inputs;
+      const args = replay ? replayInputs(c) : inputs;
+      const invalid = [...invalidInputs(id), unknownInput(c)];
       const child = spawn('target/debug/examples/ca2web_public', [replay ? '--replay' : '--public', dir], {
         stdio: ['pipe', 'ignore', 'pipe'],
       });
@@ -47,7 +55,9 @@ async function worker() {
         child.on('error', rej);
         child.on('close', (code, signal) => res(code ?? signal));
       });
-      child.stdin.end(JSON.stringify({ id, origin, objective, inputs: args, bundle }));
+      child.stdin.end(
+        JSON.stringify({ id, origin, objective, inputs: args, bundle, invalid }),
+      );
       const exit = await done;
       const seconds = Math.round((Date.now() - start) / 1000);
       const generation = join(dir, 'generation.json');

@@ -4,6 +4,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cases, catalog } from './cases.mjs';
+import { extended } from './extended.mjs';
+import { invalidInputs, unknownInput } from './inputs.mjs';
 
 const runner = fileURLToPath(new URL('../../../apps/browser/src/routine-runner.mjs', import.meta.url));
 const methods = [
@@ -27,18 +29,19 @@ const methods = [
   'drag_and_drop',
 ];
 let total = 0, failed = 0;
-for (const root of process.argv.slice(2)) {
-  for (const c of [...cases, catalog]) {
+const roots = process.argv.slice(2);
+const unknown = roots[0] === '--unknown';
+if (unknown) roots.shift();
+for (const root of roots) {
+  for (const c of [...cases, catalog, ...extended]) {
     const file = join(root, c.id, 'generation.json');
     if (!existsSync(file)) continue;
     const { bundle } = JSON.parse(readFileSync(file));
     if (!bundle) continue;
     for (const f of bundle.functions) {
-      const key = c.id === 'catalog' ? 'position' : 'limit';
-      for (const value of [undefined, '2', 1.5, 0, 999]) {
+      for (const args of unknown ? [unknownInput(c)] : invalidInputs(c.id)) {
         total++;
-        const input =
-          JSON.stringify({ source: f.source, origin: bundle.origin, args: { [key]: value }, methods }) + '\n';
+        const input = JSON.stringify({ source: f.source, origin: bundle.origin, args, methods }) + '\n';
         const run = spawnSync('deno', [
           'run',
           '--no-config',
@@ -65,7 +68,7 @@ for (const root of process.argv.slice(2)) {
         }
         if (run.status !== 0 || typeof result?.error !== 'string' || !result.error.trim()) {
           failed++;
-          console.log(c.id, f.name, JSON.stringify({ [key]: value }), result?.method || 'sin rechazo');
+          console.log(c.id, f.name, JSON.stringify(args), result?.method || 'sin rechazo');
         }
       }
     }
