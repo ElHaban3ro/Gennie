@@ -232,6 +232,36 @@ impl Browser {
         );
         let tool_scope = scope.clone();
         let mut registry = Registry::default();
+        if let Some(state) = &evidence {
+            let browser = self.0.clone();
+            let owner = scope.clone();
+            let tool = ContextTool {
+                definition: json!({
+                    "name":"browser_select_treeitem",
+                    "description":"Selecciona una lista autorizada por su nombre literal en un árbol simple de la vista capturada. Después vuelve a capturar y comprueba el encabezado.",
+                    "inputSchema":{"type":"object","additionalProperties":false,
+                        "properties":{"tree":{"type":"string"},"label":{"type":"string"}},
+                        "required":["tree","label"]}
+                }),
+                call: Box::new(move |args, context| {
+                    browser.inspect_tree_selection(
+                        &owner,
+                        args["page_id"].as_str().ok_or("Falta la pestaña")?,
+                        args["origin"].as_str().ok_or("Falta el origen")?,
+                        args["tree"].as_str().ok_or("Falta el selector del árbol")?,
+                        args["label"]
+                            .as_str()
+                            .ok_or("Falta el nombre de la lista")?,
+                        context,
+                    )
+                }),
+            };
+            let tool = match &planning {
+                Some(plan) => planning_tool(tool, plan.clone()),
+                None => tool,
+            };
+            registry.register([monitored(tool, activity.clone(), Some(state.clone()))])?;
+        }
         let tools = gennie_browser::scoped_contextual_tools(
             self.0.clone(), Arc::new(move || Ok(Some(tool_scope.clone()))),
         ).into_iter().filter_map(|mut tool| {
@@ -401,6 +431,23 @@ fn monitored(
                     dom_calls: evidence.dom_calls,
                     ..VisualEvidence::default()
                 };
+            }
+            if name == "browser_select_treeitem" {
+                let capture = evidence
+                    .capture()
+                    .filter(|c| c.inspected)
+                    .ok_or("Captura e inspecciona el árbol antes de cambiar de lista")?;
+                if evidence.dom_calls >= MAX_DOM_CALLS {
+                    return Err("Se agotaron las inspecciones de esta prueba".into());
+                }
+                arguments["origin"] = json!(capture.origin);
+                arguments["page_id"] = json!(evidence.page_id);
+                evidence.dom_calls += 1;
+                // Una selección sin confirmar también puede haber cambiado el panel.
+                evidence.captured = false;
+                evidence.inspected = false;
+                evidence.reads.clear();
+                return call(arguments, context);
             }
             let inspect = matches!(name.as_str(), "browser_find" | "browser_read");
             let mut read_selector = None;
@@ -659,8 +706,14 @@ mod tests {
             "observation_id":observed["ca2web_observation_id"],
             "functions":[{"name":"listar","objective":"Devuelve los elementos"}]
         });
+        let pinned = crate::codex::validate_boss_plan(
+            &serde_json::to_vec(&draft)?,
+            &evidence,
+            Some("consultar"),
+        )?;
+        assert_eq!(pinned.functions[0].name, "consultar");
         let validate = |draft: &Value| {
-            crate::codex::validate_boss_plan(&serde_json::to_vec(draft)?, &evidence)
+            crate::codex::validate_boss_plan(&serde_json::to_vec(draft)?, &evidence, None)
         };
         assert_eq!(
             validate(&draft)?.origin.as_deref(),
@@ -785,6 +838,11 @@ mod tests {
             Ok(json!({"page_id":"1","url":"https://example.test/list","data":"Asunto sintético"}))
         });
         let tabs = tool("browser_tabs", |_| Ok(json!({"page_id":"2"})));
+        let select = tool("browser_select_treeitem", |args| {
+            assert_eq!(args["page_id"], "1");
+            assert_eq!(args["origin"], "https://example.test");
+            Err("selección no confirmada".into())
+        });
         let url = json!({"url":"https://example.test/loading"});
         let cell = json!({"selector":".row .subject"});
         assert!(read(cell.clone(), Default::default()).is_err());
@@ -808,6 +866,11 @@ mod tests {
             );
             assert_eq!(state.reads.len(), 1);
         }
+        let selection =
+            json!({"origin":"https://other.test","page_id":"2","tree":"nav","label":"Otra"});
+        assert!(select(selection, Default::default()).is_err());
+        assert!(evidence.lock().unwrap().capture().is_none());
+        assert!(read(cell.clone(), Default::default()).is_err());
         screenshot(json!({}), Default::default())?;
         assert!(evidence.lock().unwrap().reads.is_empty());
         read(cell.clone(), Default::default())?;
@@ -827,7 +890,7 @@ mod tests {
             Default::default(),
         )?;
         screenshot(json!({}), Default::default())?;
-        for remaining in (0..MAX_DOM_CALLS - 2).rev() {
+        for remaining in (0..MAX_DOM_CALLS - 3).rev() {
             let reply = read(json!({"selector":".row .subject"}), Default::default())?;
             assert_eq!(reply["ca2web_dom_remaining"], remaining);
         }

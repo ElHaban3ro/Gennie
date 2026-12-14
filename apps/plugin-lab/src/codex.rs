@@ -14,6 +14,17 @@ use std::{
 
 const TIME_LIMIT: Duration = Duration::from_secs(300);
 const TIMEOUT_MESSAGE: &str = "Codex superó el límite de 5 minutos";
+const TRIAL_TIMEOUT: &str = "Ca2Web pasó 5 minutos sin iniciar ni terminar una prueba";
+const DELIVERY_SCHEMA: &str = r#"{
+  "type":"object","additionalProperties":false,
+  "properties":{"test_id":{"type":"integer"},"blocked_reason":{"type":["string","null"]}},
+  "required":["test_id","blocked_reason"]
+}"#;
+const CHECK_SCHEMA: &str = r#"{
+  "type":"object","additionalProperties":false,
+  "properties":{"status":{"type":"string","enum":["match","mismatch","inconclusive"]},"detail":{"type":"string"}},
+  "required":["status","detail"]
+}"#;
 const BOSS_PLAN_SCHEMA: &str = r#"{
   "type": "object",
   "additionalProperties": false,
@@ -65,6 +76,76 @@ const DISABLED_FEATURES: &[&str] = &[
     "memories",
 ];
 
+// Solo se fija un identificador inequívoco. Una petición en prosa puede
+// describir una acción sin definir el nombre público de la función.
+pub(crate) fn requested_name(request: &str) -> Option<&str> {
+    let mut found = None;
+    let lower = request.to_ascii_lowercase();
+    for marker in [
+        "función llamada ",
+        "función denominada ",
+        "función con nombre exacto ",
+        "crea solo ",
+        "crea únicamente ",
+    ] {
+        for (offset, _) in lower.match_indices(marker) {
+            if lower[..offset].ends_with(char::is_alphanumeric) {
+                continue;
+            }
+            let tail = request[offset + marker.len()..].trim_start();
+            let quoted = tail.starts_with(['`', '"', '«', '\'']);
+            let tail = tail.trim_start_matches(['`', '"', '«', '\'']);
+            let end = tail
+                .find(|c: char| !c.is_alphanumeric() && c != '_')
+                .unwrap_or(tail.len());
+            let name = &tail[..end];
+            if tail[end..].starts_with('-')
+                || (quoted && !tail[end..].starts_with(['`', '"', '»', '\'']))
+            {
+                continue;
+            }
+            if marker.starts_with("crea ")
+                && !tail[end..]
+                    .trim_start_matches(['`', '"', '»', '\''])
+                    .starts_with(", una función")
+            {
+                continue;
+            }
+            if !gennie_browser::routines::identifier(name)
+                || (!quoted && matches!(name, "una" | "la" | "para" | "que" | "de"))
+            {
+                continue;
+            }
+            if found.is_some_and(|previous| previous != name) {
+                return None;
+            }
+            found = Some(name);
+        }
+    }
+    found
+}
+
+#[test]
+fn explicit_names_do_not_match_free_text_or_ambiguous_requests() {
+    assert_eq!(
+        requested_name("En https://example.org crea solo consultar, una función de lectura"),
+        Some("consultar")
+    );
+    assert_eq!(
+        requested_name("Una función llamada `listar_tareas` para hoy"),
+        Some("listar_tareas")
+    );
+    assert_eq!(requested_name("Crea solo una función para leer"), None);
+    assert_eq!(
+        requested_name("función llamada leer y función llamada editar"),
+        None
+    );
+    assert_eq!(requested_name("función llamada LÉER"), None);
+    assert_eq!(requested_name("Devuelve el nombre exacto del país"), None);
+    assert_eq!(requested_name("función llamada `leer datos`"), None);
+    assert_eq!(requested_name("función llamada buscar-notas"), None);
+}
+
 pub(crate) fn full_prompt(instructions: &str, request: &str) -> String {
     use std::fmt::Write;
     let mut prompt = format!("{instructions}\n\nHerramientas durante esta generación:\n");
@@ -76,6 +157,12 @@ pub(crate) fn full_prompt(instructions: &str, request: &str) -> String {
         "\n{WEB_ACCESS_MARKER}. Usa browser_open para preparar la pestaña, browser_navigate para navegar, browser_snapshot y browser_read para inspeccionar el DOM y browser_screenshot para observar la interfaz. Investiga con el perfil del banco, comprueba los selectores que uses y, si la cuenta requiere acceso, indica que el usuario puede abrir el navegador con B e iniciar sesión. Usa el MCP solo para explorar y confirmar elementos del sitio. El JSON y el JavaScript se guardan en el banco para que el usuario los revise y ejecute.\n\nSolicitud:\n"
     );
     prompt.push_str(request);
+    if let Some(name) = requested_name(request) {
+        let _ = write!(
+            prompt,
+            "\nEl identificador público solicitado es {name}. Consérvalo literalmente."
+        );
+    }
     prompt
 }
 
@@ -93,7 +180,7 @@ pub(crate) fn ca2web_prompt(common: &str, request: &str) -> String {
     let analysis = gennie_ca2web::INSTRUCTIONS.trim();
     let build = gennie_ca2web::BUILD_INSTRUCTIONS.trim();
     format!(
-        "{common}\n\n{analysis}\n\n{build}\n\nCompleta el análisis y la generación en esta misma sesión. La envoltura de entrega indicada por Ca2Web se aplica a la respuesta final.\n{WEB_ACCESS_MARKER}. Apertura, navegación y captura: browser_open, browser_navigate y browser_screenshot.\n{CA2WEB_DOM_ACCESS}, solo después de capturar la última vista.\n\nSolicitud:\n{request}"
+        "{common}\n\n{analysis}\n\n{build}\n\nCompleta el análisis y la generación en esta misma sesión. El manifiesto lab-js-v1 del prompt común va exclusivamente en la herramienta ca2web_test. Tu respuesta final es el recibo de Ca2Web con test_id y blocked_reason.\n{WEB_ACCESS_MARKER}. Apertura, navegación y captura: browser_open, browser_navigate y browser_screenshot.\n{CA2WEB_DOM_ACCESS}, solo después de capturar la última vista.\n\nSolicitud:\n{request}"
     )
 }
 
@@ -107,7 +194,7 @@ pub struct Codex {
 
 pub(crate) enum BrowserMode<'a> {
     Exploration,
-    Analysis(crate::browser::WebSession),
+    Analysis(crate::browser::WebSession, &'a std::sync::Mutex<Instant>),
     Planner(&'a crate::browser::WebSession),
     Disabled,
 }
@@ -132,10 +219,12 @@ impl Codex {
         let mut codex = Self::new(settings.model.clone(), Browser::from_controller(browser))?;
         codex.effort = Some(settings.effort.clone());
         codex.browser.check_runtime()?;
+        let name = requested_name(objective).map(str::to_owned);
         let accepted = Arc::new(std::sync::Mutex::new(None));
         let (web, evidence) = codex.browser.serve_planner(activity, origin, |evidence| {
             let activity = activity.clone();
             let accepted = accepted.clone();
+            let name=name.clone();
             Ok(gennie_mcp::ContextTool {
                 definition: serde_json::json!({
                     "name":"ca2web_check_plan",
@@ -145,7 +234,7 @@ impl Codex {
                 call: Box::new(move |payload, context| {
                     context.check()?;
                     let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
-                    let candidate = validate_boss_plan(&serde_json::to_vec(&payload)?, &evidence);
+                    let candidate = validate_boss_plan(&serde_json::to_vec(&payload)?, &evidence, name.as_deref());
                     match candidate {
                         Ok(plan) => {
                             if plan.status == gennie_ca2web::Status::Ready {
@@ -184,7 +273,7 @@ impl Codex {
                 )?;
                 activity.operational("Ca2Web Boss", "Validando el plan antes de delegar");
                 let evidence = evidence.lock().map_err(|_| "Estado del plan inválido")?;
-                validate_boss_plan(&output.data, &evidence)
+                validate_boss_plan(&output.data, &evidence, name.as_deref())
             })();
             match outcome {
                 Ok(plan) => {
@@ -296,7 +385,7 @@ impl Codex {
         );
         let generation = crate::ca2web::generate(self, &common, objective, cancelled, activity);
         let analysis = gennie_ca2web::decode(&generation.outcome.map_err(|message| {
-            let kind = if message == TIMEOUT_MESSAGE {
+            let kind = if message == TIMEOUT_MESSAGE || message == TRIAL_TIMEOUT {
                 io::ErrorKind::TimedOut
             } else {
                 io::ErrorKind::Other
@@ -383,16 +472,32 @@ impl Codex {
         if cancelled.load(Ordering::Relaxed) {
             return Err(io::Error::other("Cancelado"));
         }
-        if start.elapsed() >= TIME_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT_MESSAGE));
+        let progress = match &mode {
+            BrowserMode::Analysis(_, clock) => Some(*clock),
+            _ => None,
+        };
+        if expired(start, progress) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                if progress.is_some() {
+                    TRIAL_TIMEOUT
+                } else {
+                    TIMEOUT_MESSAGE
+                },
+            ));
         }
         let exploration = matches!(&mode, BrowserMode::Exploration);
-        let planner = matches!(&mode, BrowserMode::Planner(_));
+        let output_schema = match &mode {
+            BrowserMode::Planner(_) => Some(BOSS_PLAN_SCHEMA),
+            BrowserMode::Analysis(..) => Some(DELIVERY_SCHEMA),
+            BrowserMode::Disabled => Some(CHECK_SCHEMA),
+            BrowserMode::Exploration => None,
+        };
         let owned_web;
         let web = match mode {
             BrowserMode::Disabled => None,
             BrowserMode::Planner(web) => Some(web),
-            BrowserMode::Analysis(web) => {
+            BrowserMode::Analysis(web, _) => {
                 owned_web = web;
                 Some(&owned_web)
             }
@@ -450,10 +555,10 @@ impl Codex {
                 ),
             ]);
         }
-        if planner {
-            let schema = scratch.0.join("plan-schema.json");
-            fs::write(&schema, BOSS_PLAN_SCHEMA)
-                .map_err(|_| io::Error::other("No se pudo preparar el formato del plan"))?;
+        if let Some(format) = output_schema {
+            let schema = scratch.0.join("output-schema.json");
+            fs::write(&schema, format)
+                .map_err(|_| io::Error::other("No se pudo preparar el formato de respuesta"))?;
             child.arg("--output-schema").arg(schema);
         }
         child
@@ -483,7 +588,7 @@ impl Codex {
                     observer.record("Banco", "Se interrumpió la lectura de actividad de Codex");
                 }
             })?;
-        let result = wait_for_exit(&mut child, cancelled, start);
+        let result = wait_for_exit(&mut child, cancelled, start, progress);
         drop(child);
         reader
             .join()
@@ -505,6 +610,7 @@ impl Codex {
 pub(crate) fn validate_boss_plan(
     bytes: &[u8],
     evidence: &crate::browser::PlanningEvidence,
+    name: Option<&str>,
 ) -> crate::Result<gennie_ca2web::BossPlan> {
     let mut draft: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(bytes).map_err(|_| "Ca2Web Boss no devolvió un plan válido")?;
@@ -528,10 +634,35 @@ pub(crate) fn validate_boss_plan(
         Some(origin)
     };
     draft.insert("origin".into(), serde_json::json!(origin));
-    gennie_ca2web::BossPlan::decode(&serde_json::to_vec(&draft)?)
+    let mut plan = gennie_ca2web::BossPlan::decode(&serde_json::to_vec(&draft)?)?;
+    if let (Some(name), [function]) = (name, plan.functions.as_mut_slice()) {
+        function.name = name.to_owned();
+    }
+    Ok(plan)
 }
 
-fn wait_for_exit(child: &mut OwnedChild, cancelled: &AtomicBool, start: Instant) -> io::Result<()> {
+fn expired(start: Instant, progress: Option<&std::sync::Mutex<Instant>>) -> bool {
+    let last = progress
+        .and_then(|clock| clock.lock().ok().map(|time| *time))
+        .unwrap_or(start);
+    last.max(start).elapsed() >= TIME_LIMIT
+}
+
+#[test]
+fn active_trial_at_minute_five_keeps_its_delivery_window() {
+    let start = Instant::now() - Duration::from_secs(301);
+    let progress = std::sync::Mutex::new(start + Duration::from_secs(277));
+    assert!(!expired(start, Some(&progress)));
+    assert!(expired(start, None));
+    assert!(expired(start, Some(&std::sync::Mutex::new(start))));
+}
+
+fn wait_for_exit(
+    child: &mut OwnedChild,
+    cancelled: &AtomicBool,
+    start: Instant,
+    progress: Option<&std::sync::Mutex<Instant>>,
+) -> io::Result<()> {
     loop {
         if let Some(status) = child
             .0
@@ -549,8 +680,15 @@ fn wait_for_exit(child: &mut OwnedChild, cancelled: &AtomicBool, start: Instant)
         if cancelled.load(Ordering::Relaxed) {
             return Err(io::Error::other("Cancelado"));
         }
-        if start.elapsed() >= TIME_LIMIT {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, TIMEOUT_MESSAGE));
+        if expired(start, progress) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                if progress.is_some() {
+                    TRIAL_TIMEOUT
+                } else {
+                    TIMEOUT_MESSAGE
+                },
+            ));
         }
         thread::sleep(Duration::from_millis(75));
     }

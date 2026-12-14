@@ -7,7 +7,15 @@ pub(crate) use gennie_browser::routines::{FORMAT, OUTPUT_LIMIT, checked_source, 
 pub(crate) const INSTRUCTIONS: &str = include_str!("construction-prompt.txt");
 
 pub(crate) fn decode(data: &[u8]) -> Result<Artifact> {
-    let bundle = gennie_browser::routines::decode(data)?;
+    decode_for_request(data, None)
+}
+
+pub(crate) fn decode_for_request(data: &[u8], name: Option<&str>) -> Result<Artifact> {
+    let mut bundle = gennie_browser::routines::decode(data)?;
+    if let (Some(name), [function]) = (name, bundle.functions.as_mut_slice()) {
+        function.name = name.to_owned();
+        bundle.validate()?;
+    }
     let mut metadata = Vec::new();
     let mut functions = Vec::new();
     for function in bundle.functions {
@@ -55,6 +63,12 @@ mod tests {
             ]
         });
         let artifact = decode(&serde_json::to_vec(&bundle)?)?;
+        let pinned = decode_for_request(&serde_json::to_vec(&bundle)?, Some("consultar"))?;
+        assert_eq!(pinned.script_bundle()?.functions[0].name, "consultar");
+        assert_eq!(
+            pinned.functions[0].implementation,
+            artifact.functions[0].implementation
+        );
         assert_eq!(artifact.format, ArtifactFormat::LabJavascript);
         assert!(
             artifact.functions[0]

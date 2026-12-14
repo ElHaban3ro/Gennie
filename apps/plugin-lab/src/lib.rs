@@ -218,7 +218,7 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    pub fn script_bundle(self) -> Result<gennie_browser::routines::Bundle> {
+    pub fn script_bundle(&self) -> Result<gennie_browser::routines::Bundle> {
         if self.format != ArtifactFormat::LabJavascript {
             return Err("El intento no contiene un plugin JavaScript".into());
         }
@@ -229,7 +229,7 @@ impl Artifact {
         if functions.len() != self.functions.len() {
             return Err("Las funciones no coinciden con el manifiesto".into());
         }
-        for (entry, function) in functions.iter_mut().zip(self.functions) {
+        for (entry, function) in functions.iter_mut().zip(&self.functions) {
             if entry["name"] != function.name {
                 return Err("La rutina no coincide con el manifiesto".into());
             }
@@ -240,6 +240,7 @@ impl Artifact {
             entry["source"] = serde_json::Value::String(
                 function
                     .implementation
+                    .clone()
                     .ok_or("Falta el JavaScript guardado")?,
             );
         }

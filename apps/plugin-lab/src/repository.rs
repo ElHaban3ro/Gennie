@@ -621,7 +621,10 @@ impl Lab {
                     return Ok(("Análisis de Ca2Web".into(), result.analysis, source, None));
                 }
             } else {
-                &bundle::decode(&data).map_err(|error| error.to_string())?
+                let name = (generation.method == Method::Codex)
+                    .then(|| crate::codex::requested_name(&request.prompt))
+                    .flatten();
+                &bundle::decode_for_request(&data, name).map_err(|error| error.to_string())?
             };
             let functions =
                 serde_json::to_string(&artifact.functions).map_err(|error| error.to_string())?;
