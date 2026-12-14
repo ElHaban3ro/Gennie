@@ -75,6 +75,21 @@ pub(crate) fn validate(d: &Document) -> Result<()> {
     }
     Ok(())
 }
+impl Document {
+    pub fn has_web_origin(&self, origin: &str) -> bool {
+        self.applications
+            .iter()
+            .filter(|app| app.kind == crate::AppKind::Web)
+            .filter_map(|app| url::Url::parse(app.url.as_deref()?).ok())
+            .any(|url| {
+                matches!(url.scheme(), "http" | "https")
+                    && url.username().is_empty()
+                    && url.password().is_none()
+                    && url.origin().ascii_serialization() == origin
+            })
+    }
+}
+
 /// Solo evidencia del catálogo, nunca una afirmación de haber ejecutado el encargo.
 pub fn resolve(d: &Document, catalogue: &[Value]) -> Option<Value> {
     let method = d.method.as_ref()?;
@@ -98,6 +113,58 @@ pub fn resolve(d: &Document, catalogue: &[Value]) -> Option<Value> {
         let selected = routes.iter().find(|r| r["status"] == "available").cloned();
         return Some(
             json!({"status":if selected.is_some(){"available"}else{"unresolved"},"plugin_revision":server["revision"],"routes":routes,"selected":selected,"execution_enabled":false}),
+        );
+    }
+    if let Some(script) = catalogue
+        .iter()
+        .find(|s| s["kind"] == "script" && s["id"] == method.plugin_id)
+    {
+        let allowed = authorization.allowed_routes.contains(&Route::Web);
+        let same_origin = script["origin"]
+            .as_str()
+            .is_some_and(|origin| d.has_web_origin(origin));
+        let routes = method
+            .functions
+            .iter()
+            .map(|name| {
+                let function = script["functions"]
+                    .as_array()
+                    .and_then(|fs| fs.iter().find(|f| f["name"] == *name));
+                let verified = function.is_some_and(|f| f["verified"] == true);
+                let supports_monitoring = d.monitoring.as_ref().is_none_or(|plan| {
+                    function.is_some_and(|f| {
+                        let contract = &f["monitoring"];
+                        contract["identity_field"] == plan.source.identity_field
+                            && contract["fields"].as_array().is_some_and(|fields| {
+                                plan.required_fields()
+                                    .iter()
+                                    .all(|name| fields.iter().any(|field| field == *name))
+                            })
+                    })
+                });
+                let status = if function.is_none() {
+                    "function_missing"
+                } else if !allowed {
+                    "not_authorized"
+                } else if !same_origin {
+                    "origin_mismatch"
+                } else if script["available"] != true {
+                    "permission_required"
+                } else if !supports_monitoring {
+                    "reading_contract_unavailable"
+                } else if !verified {
+                    "verification_required"
+                } else {
+                    "ready"
+                };
+                json!({"function":name,"route":"web","allowed":allowed,"verified":verified,
+                "status":status,"target":function.map(|f|&f["target"])})
+            })
+            .collect::<Vec<_>>();
+        let selected = routes.iter().find(|r| r["status"] == "ready").cloned();
+        return Some(
+            json!({"status":if selected.is_some(){"ready"}else{"unresolved"},"plugin_revision":script["revision"],
+            "plugin_key":script["key"],"origin":script["origin"],"routes":routes,"selected":selected,"execution_enabled":false}),
         );
     }
     let Some(plugin) = catalogue

@@ -7,7 +7,7 @@ apps/dashboard → API Rust (bootstrap/src/api.rs) → runtime.rs
 bootstrap → assignments, auth, browser, config, configs, core, db, employees, live, llm, mcp, plugins, presence, proactivity, telegram, tools, transcription, tts
 auth → db
 browser → core, db, mcp
-plugins → browser, core, db, employees, llm, mcp
+plugins → browser, ca2web, core, db, employees, llm, mcp, plugin-lab
 proactivity → core
 telegram → core, db, mcp
 tools → core, mcp
@@ -39,7 +39,7 @@ Desarrollo con `cargo run`. Distribución con `cargo build --release --locked`. 
 
 [Navegador D-026](../decisions/browser.md): `apps/browser` coordina el perfil persistente Chromium entre la ventana del usuario y ámbitos headless separados para chat y tareas, con IPC multiplexado. Node/Patchright se preparan explícitamente por usuario; el perfil queda en Application Support/Gennie, separado de SQLite y del navegador habitual. El módulo no abre ventanas al arrancar y las herramientas respetan el control de aplicaciones configurado.
 
-[Plugins web D-027](../decisions/web-plugins.md): browser guarda recetas HTTP/DOM y bloques JavaScript programables, permite verificar y reutilizar funciones desde MCP/Rust y abre headless bajo demanda. El login se solicita solo si la operación lo necesita y la sesión existente no basta. El constructor aislado y los mensajes al chat de origen están implementados; el constructor no ejecuta horarios. Esa función pertenece a Assignments bajo D-031; [plan del constructor](../plans/web-plugins.md).
+[Plugins JavaScript en Gennie](../decisions/plugin-lab.md) comparte el catálogo de Plugins entre el asistente y [Encargos](../decisions/assignment-execution.md). Ca2Web Boss recibe pedidos del chat y de Encargos y delega funciones a Ca2Web. Browser ejecuta el JavaScript con Deno y el perfil de Gennie Web. Assignments conserva los horarios. Las [recetas históricas D-027](../decisions/web-plugins.md) se conservan para compatibilidad y pruebas.
 
 Proactivity proporciona decisiones bajo demanda con Jev por OpenRouter y OpenAI directo. Bootstrap inyecta las credenciales fuera de AppState y conecta al Guía con la cola de Encargos. El worker local decide qué novedades guarda, avisa con plantilla o escala al buzón del bot. [Decisiones sobre novedades](../decisions/proactivity.md#decisiones-sobre-novedades).
 

@@ -6,7 +6,7 @@
 
 Bootstrap registraba todas las herramientas de Plugins únicamente con plugins, browser y llm activos. Por tanto, una fuente MCP configurada podía consultarse/probarse manualmente después de D-039, pero el bot no recibía plugin_mcp_catalog/plugin_mcp_run si Gennie Web estaba apagado. El transporte MCP y sus permisos no necesitan ese navegador.
 
-El registro ahora requiere plugins y llm; sin browser publica solo esos dos proxies MCP. Con browser conserva el conjunto anterior, incluido el constructor. Las herramientas web/de construcción siguen condicionadas a browser. No habilita módulos, conecta fuentes, concede permisos ni crea Encargos. Los callbacks y su validación/diario son los mismos; no cambia el comportamiento del constructor o los límites guardados del bot.
+El registro requiere plugins y llm. Sin browser publica solo esos dos proxies MCP. Con browser, el backend actual añade las [cuatro herramientas JavaScript](plugin-lab.md#Acceso-del-asistente-y-de-Encargos) para catálogo, ejecución, construcción y consulta de estado. La ruta histórica conserva el constructor antiguo para sus pruebas. El inventario de plugins funciona aunque Encargos esté desactivado. Registrar herramientas deja intactos los permisos y los horarios existentes.
 
 ## Evidencia
 

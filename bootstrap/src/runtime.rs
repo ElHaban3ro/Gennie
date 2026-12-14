@@ -675,6 +675,14 @@ fn tool_settings(
     conversation_settings(db, &thread)
 }
 
+fn require_script_control(db: &Database, invocation: &Mutex<Option<String>>) -> Result<()> {
+    let settings = tool_settings(db, invocation)?;
+    if !settings.local_actions || !settings.run_commands {
+        return Err(gennie_browser::AutomationPermissionRequired.into());
+    }
+    Ok(())
+}
+
 fn configure_browser_permissions(
     browser: &gennie_browser::Controller,
     settings: Option<&gennie_llm::Settings>,
@@ -688,6 +696,8 @@ fn configure_browser_permissions(
 }
 
 struct Backend {
+    #[cfg(test)]
+    test_invocation: Arc<Mutex<Option<String>>>,
     legacy_web: bool,
     employee_traces: gennie_employees::traces::Traces,
     voice_relay: Option<Arc<gennie_telegram::live_relay::Relay>>,
@@ -841,6 +851,8 @@ impl Backend {
                     Ok(result)=>result["plugins"].as_array().ok_or("Catálogo web inválido")?.clone(),
                     Err(_)=>vec![serde_json::json!({"kind":"web_unavailable"})],
                 }
+            }else if !legacy_web && ids.iter().any(|id| !id.starts_with("mcp:")) {
+                catalogue_plugins.script_catalogue(ids).unwrap_or_else(|_|vec![serde_json::json!({"kind":"web_unavailable"})])
             }else{Vec::new()};
             for id in ids.iter().filter_map(|id|id.strip_prefix("mcp:")) {
                 match catalogue_plugins.request(serde_json::json!({"action":"mcp_get","server_id":id})) {
@@ -1140,7 +1152,11 @@ impl Backend {
                         }),
                     });
                 }
-                if !legacy_web && active.contains("plugins") && active.contains("browser") {
+                if !legacy_web
+                    && active.contains("llm")
+                    && active.contains("plugins")
+                    && active.contains("browser")
+                {
                     let service = plugins.clone();
                     let records = assignments.clone();
                     let origin = chat_origin.clone();
@@ -1169,7 +1185,8 @@ impl Backend {
                         }),
                         call:Box::new(move |input| {
                             origin()?.ok_or("Falta el chat de origen del Encargo")?;
-                            service.boss_job(input["job_id"].as_i64().ok_or("Falta el trabajo")?)
+                            let job=service.boss_job(input["job_id"].as_i64().ok_or("Falta el trabajo")?)?;
+                            Ok(boss_progress(&job))
                         }),
                     });
                 }
@@ -1184,6 +1201,32 @@ impl Backend {
                         }),
                         chat_origin,
                     ));
+                }
+                if !legacy_web {
+                    for tool in &mut assignment_tools {
+                        let activation =
+                            tool.definition["name"] == "assignments_execution_activate";
+                        if !activation
+                            && !matches!(
+                                tool.definition["name"].as_str(),
+                                Some("assignments_prepare" | "assignments_construction_status")
+                            )
+                        {
+                            continue;
+                        }
+                        let db = state.db.clone();
+                        let invocation = llm.invocation_context();
+                        let previous = std::mem::replace(
+                            &mut tool.call,
+                            Box::new(|_| Err("Preparando la herramienta".into())),
+                        );
+                        tool.call = Box::new(move |args| {
+                            if !activation || args["target"]["kind"] == "script" {
+                                require_script_control(&db, &invocation)?;
+                            }
+                            previous(args)
+                        });
+                    }
                 }
                 tools.register(assignment_tools)?;
                 if active.contains("llm") {
@@ -1285,16 +1328,21 @@ impl Backend {
                         )
                     });
                 }
+                if !legacy_web && active.contains("browser") {
+                    plugin_tools.extend(gennie_plugins::script_tools(plugins.clone()));
+                }
                 let plugin_db = state.db.clone();
                 let invocation = llm.invocation_context();
                 tools.register(plugin_tools.into_iter().map(|tool| {
                     let db = plugin_db.clone();
                     let invocation = invocation.clone();
+                    let script = tool.definition["name"].as_str().is_some_and(|name|name.starts_with("plugin_script_"));
                     gennie_mcp::ContextTool {
                         definition: tool.definition,
                         call: Box::new(move |args, context| {
-                            // El controlador conserva la validación cuando no hay un turno conversacional.
-                            if let Some(thread) = invocation.lock().map_err(|_| "Contexto emisor inválido")?.clone() {
+                            if script {
+                                require_script_control(&db,&invocation)?;
+                            } else if let Some(thread) = invocation.lock().map_err(|_| "Contexto emisor inválido")?.clone() {
                                 let settings = conversation_settings(&db, &thread)?;
                                 if !settings.local_actions || !settings.run_commands {
                                     return Err("El control de aplicaciones está desactivado para este asistente".into());
@@ -1323,6 +1371,8 @@ impl Backend {
         };
         let local_live = host_microphone && active.contains("live");
         let mut backend = Self {
+            #[cfg(test)]
+            test_invocation: llm.invocation_context(),
             legacy_web,
             employee_traces,
             voice_relay,
@@ -2808,7 +2858,8 @@ fn boss_assignment_source(
         use std::fmt::Write;
         let _ = write!(
             objective,
-            "\nCampos necesarios para el seguimiento: {}.",
+            "\nPara el seguimiento, delega una lectura completa con contrato monitoring, identidad estable por {} y campos {}. La rutina devuelve items y complete. No declare cobertura completa si no pudo observar todo el ámbito.",
+            monitoring.source.identity_field,
             monitoring
                 .required_fields()
                 .into_iter()
@@ -2823,6 +2874,16 @@ fn boss_assignment_source(
         source: u32::try_from(index)?,
         origin,
         objective,
+    })
+}
+
+// Incluso una preparación repetida puede devolver un trabajo terminado. El chat solo
+// necesita su recibo y el estado, sin trazas, candidatos ni actividad del navegador.
+fn boss_progress(job: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "job_id":job["job_id"], "assignment_id":job["assignment_id"],
+        "revision":job["revision"], "source":job["source"], "plugin_id":job["plugin_id"],
+        "status":job["status"], "check":job["generation"]["check"]["status"], "detail":job["detail"]
     })
 }
 
@@ -2843,7 +2904,7 @@ fn prepare_boss_assignment(
     }
     let jobs = sources
         .iter()
-        .map(|source| plugins.enqueue_boss(source))
+        .map(|source| plugins.enqueue_boss(source).map(|job| boss_progress(&job)))
         .collect::<Result<Vec<_>>>()?;
     Ok(serde_json::json!({"builder":"ca2web_boss","jobs":jobs,"execution_enabled":false}))
 }

@@ -351,3 +351,29 @@ fn native_mcp_error_block_keeps_reason_with_review() {
     );
     assert!(!format!("{usage:?}").contains("QA_TOKEN_SYNTHETIC_GENNIE_8721"));
 }
+
+#[test]
+fn javascript_evidence_keeps_only_identity_and_result_category() {
+    let mut value = event("item/completed");
+    let item = &mut value["params"]["item"];
+    item["tool"] = json!("plugin_script_run");
+    item["arguments"].as_object_mut().unwrap().remove("action");
+    item["status"] = json!("completed");
+    item["result"] = json!({"structuredContent":{"plugin_id":"mail","function_name":"list","plugin_name":"Consulta","error":"PRIVATE_MESSAGE"}});
+    for (code, outcome) in [
+        ("execution_failed", ToolOutcome::Failed),
+        ("result_uncertain", ToolOutcome::Unknown),
+        ("ok", ToolOutcome::Completed),
+    ] {
+        value["params"]["item"]["result"]["structuredContent"]["status"] = json!(code);
+        let usage = from_notification(&value, "active", "turn")
+            .unwrap()
+            .unwrap();
+        assert_eq!(usage.outcome, outcome);
+        assert_eq!(usage.plugin_id.as_deref(), Some("mail"));
+        assert_eq!(usage.function_name.as_deref(), Some("list"));
+        assert_eq!(usage.operation.as_deref(), Some("run"));
+        assert!(!usage.confirms_web_change(&value));
+        assert!(!format!("{usage:?}").contains("PRIVATE"));
+    }
+}

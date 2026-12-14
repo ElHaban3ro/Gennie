@@ -40,7 +40,9 @@ impl Action {
         self.target.validate()?;
         if !matches!(
             (&self.target, &self.route),
-            (Target::Mcp { .. }, Route::Mcp) | (Target::Web { .. }, Route::Http | Route::Web)
+            (Target::Mcp { .. }, Route::Mcp)
+                | (Target::Script { .. }, Route::Web)
+                | (Target::Web { .. }, Route::Http | Route::Web)
         ) {
             return Err("La vía de la acción no coincide con su función".into());
         }

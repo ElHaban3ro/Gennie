@@ -12,6 +12,7 @@ export type Assignment = {
   next: string | null
   updated_at: string
   method_status: string | null
+  script_target?: { kind: "script"; plugin_id: string; key: number; function: string; revision: number } | null
   applications: string[]
 }
 export type TelegramAccount = {

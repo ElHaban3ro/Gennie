@@ -60,9 +60,7 @@ impl MonitoringProcessor {
         let binding = job.observed_gmail_thread(action);
         let arguments =
             binding.map_or_else(|| action.arguments.clone(), |(id, _)| json!({"id":id}));
-        let prepared = self
-            .plugins
-            .request(super::request(&action.target, &arguments, true));
+        let prepared = super::dispatch(&self.plugins, &action.target, &arguments, true, true);
         if prepared
             .as_ref()
             .ok()
@@ -99,8 +97,7 @@ impl MonitoringProcessor {
             self.plugins
                 .run_observed_gmail_action(plugin_id, function, *revision, &arguments, body_hash)?
         } else {
-            self.plugins
-                .request(super::request(&action.target, &arguments, false))?
+            super::dispatch(&self.plugins, &action.target, &arguments, false, true)?
         };
         let status = if output["status"] == "ok"
             && output["executed"] == true

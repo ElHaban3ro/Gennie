@@ -274,7 +274,8 @@ pub(crate) fn from_notification(
             _ => ToolOutcome::Unknown,
         }
     };
-    let local_plugin = server == "gennie" && tool == "browser_plugin_run";
+    let local_plugin =
+        server == "gennie" && matches!(tool.as_str(), "browser_plugin_run" | "plugin_script_run");
     if server == "gennie" && tool == "plugin_mcp_run" {
         let id = plugin_identifier(item.pointer("/arguments/server_id"))
             .ok_or("Falta identidad del servidor MCP externo")?;
@@ -344,6 +345,9 @@ pub(crate) fn from_notification(
         .flatten();
     let operation = local_plugin
         .then(|| {
+            if tool == "plugin_script_run" {
+                return Some("run".to_owned());
+            }
             item.pointer("/arguments/action")
                 .and_then(Value::as_str)
                 .filter(|v| matches!(*v, "run" | "verify"))
@@ -399,6 +403,7 @@ pub(crate) fn from_notification(
                         | "redirect_limit"
                         | "http_error"
                         | "execution_failed"
+                        | "busy"
                         | "permission_required"
                         | "revision_conflict"
                         | "verification_required"

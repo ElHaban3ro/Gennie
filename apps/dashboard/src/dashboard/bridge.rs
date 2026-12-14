@@ -524,6 +524,8 @@ fn dashboard_state(snapshot: &Snapshot) -> Value {
                 "status": doc["status"], "priority": doc["priority"], "kind": doc["kind"],
                 "next": item.next_execution_at, "updated_at": item.updated_at,
                 "method_status": resolution.as_ref().and_then(|value| value.get("status")),
+                "script_target": resolution.as_ref().and_then(|value|value.pointer("/selected/target"))
+                    .filter(|target|target["kind"]=="script"),
                 "applications": doc["applications"].as_array().into_iter().flatten()
                     .filter_map(|app| app["name"].as_str()).collect::<Vec<_>>(),
             })

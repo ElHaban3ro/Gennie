@@ -159,6 +159,14 @@ pub(crate) struct Host {
 }
 fn request(target: &Target, arguments: &Value, prepare: bool) -> Value {
     match target {
+        Target::Script {
+            plugin_id,
+            key,
+            function,
+            revision,
+        } => {
+            json!({"plugin_id":plugin_id,"key":key,"function_name":function,"expected_revision":revision,"arguments":arguments})
+        }
         Target::Web {
             plugin_id,
             function,
@@ -175,11 +183,25 @@ fn request(target: &Target, arguments: &Value, prepare: bool) -> Value {
         }
     }
 }
+fn dispatch(
+    plugins: &gennie_plugins::Controller,
+    target: &Target,
+    arguments: &Value,
+    prepare: bool,
+    approved_action: bool,
+) -> Result<Value> {
+    let input = request(target, arguments, prepare);
+    if matches!(target, Target::Script { .. }) {
+        plugins.assignment_script(&input, prepare, approved_action)
+    } else {
+        plugins.request(input)
+    }
+}
 impl Host {
     fn request_target(&self, target: &Target, arguments: &Value, prepare: bool) -> Result<Value> {
         target_result(
             target,
-            self.plugins.request(request(target, arguments, prepare)),
+            dispatch(&self.plugins, target, arguments, prepare, false),
         )
     }
 }
@@ -201,7 +223,9 @@ fn target_result(target: &Target, result: Result<Value>) -> Result<Value> {
                     && result["attempt"]["state"] == "running"
                     && result["attempt"]["active"] == true
             }
-            Target::Mcp { .. } => result["status"] == "busy" && result["review_required"] != true,
+            Target::Script { .. } | Target::Mcp { .. } => {
+                result["status"] == "busy" && result["review_required"] != true
+            }
         }
     {
         return Err(TargetBusy.into());
@@ -254,7 +278,8 @@ fn prepared_route(prepared: &Value) -> Result<Route> {
     match prepared["transport"].as_str() {
         Some("http") => Ok(Route::Http),
         Some(
-            "page"
+            "javascript"
+            | "page"
             | "observe"
             | "sequence"
             | "read_flow"
@@ -597,6 +622,30 @@ impl Runtime for Host {
                     && gennie_assignments::execution::notices::draft_handoff(tx, notice)?)
             })
     }
+    fn validate_source(
+        &self,
+        document: &gennie_assignments::Document,
+        target: &Target,
+    ) -> Result<()> {
+        let Target::Script { plugin_id, .. } = target else {
+            return Ok(());
+        };
+        let script = self
+            .plugins
+            .script_catalogue(std::slice::from_ref(plugin_id))?
+            .pop()
+            .ok_or("Falta el plugin del Encargo")?;
+        if !script["origin"]
+            .as_str()
+            .is_some_and(|origin| document.has_web_origin(origin))
+        {
+            return Err(TargetBlocked(
+                "El origen del plugin debe coincidir con la dirección web del Encargo".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
     fn prepare(&self, target: &Target, arguments: &Value) -> Result<Route> {
         prepared_route(&self.request_target(target, arguments, true)?)
     }
@@ -604,7 +653,13 @@ impl Runtime for Host {
         monitoring_contract(&self.request_target(target, arguments, true)?)
     }
     fn execute(&self, target: &Target, arguments: &Value) -> Result<Value> {
-        self.request_target(target, arguments, false)
+        let result = self.request_target(target, arguments, false)?;
+        if matches!(target, Target::Script { .. }) && result["truncated"] == true {
+            return Ok(
+                json!({"status":"execution_failed","review_required":false,"executed":true}),
+            );
+        }
+        Ok(result)
     }
     fn recover_observation(
         &self,
@@ -706,6 +761,13 @@ impl Runtime for Host {
             return Ok(incomplete_read());
         }
         let result = self.request_target(target, arguments, false)?;
+        if matches!(target, Target::Script { .. })
+            && result["status"] == "ok"
+            && (result["truncated"] != false
+                || result["tracking"]["key"] != plan.source.identity_field)
+        {
+            return Ok(incomplete_read());
+        }
         if matches!(target, Target::Mcp { .. })
             && result["status"] == "ok"
             && result["review_required"] != true

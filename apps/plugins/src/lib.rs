@@ -7,6 +7,7 @@ mod mcp_attempts;
 mod mcp_source;
 mod mcp_store;
 mod presentation;
+mod script_tools;
 mod scripts;
 mod store;
 mod strategy;
@@ -84,7 +85,12 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 14,
         sql: include_str!("../migrations/0014_ca2web_boss_jobs.sql"),
     },
+    Migration {
+        version: 15,
+        sql: include_str!("../migrations/0015_boss_chat.sql"),
+    },
 ];
+pub use script_tools::script_tools;
 pub use store::{BuildEvent, Job};
 pub use tools::{contextual_tools, tools};
 

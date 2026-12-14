@@ -207,6 +207,8 @@ La tabla `employees` reúne el nombre, avatar, configuración, permisos y revisi
 
 `employees/0003` registra Ca2Web Boss como constructor desactivado. `plugins/0014` registra construcciones delegadas desde Encargos con identidad de instancia, revisión y fuente. El registro de cierre y el paquete JavaScript se guardan en una misma transacción. Una construcción que estaba en curso al cerrar queda interrumpida al reabrir.
 
+`plugins/0015` conserva las construcciones anteriores y sus identificadores en `plugin_boss_jobs`. Cada trabajo tiene una sola procedencia. Los de Encargos se deduplican por instancia, revisión y fuente. Los del chat usan conversación, época, asistente y clave de solicitud. El diario `plugin_script_runs` registra también los usos del asistente y del ejecutor, con evidencia de cobertura completa e índice por clave de plugin, revisión y función. Los paquetes permanecen en la SQLite de Gennie.
+
 `employees/0004` activa Ca2Web y Ca2Web Boss con todos sus permisos y activa el perfil de la Guía de proactividad para clasificación remota. La actualización se aplica a los perfiles con la revisión y el estado iniciales. Gennie ya nace con sus permisos habilitados. Los perfiles personalizados conservan sus valores.
 
 `configs` conserva el espacio de migraciones `bootstrap` para `modules` y `system_modes`. La nueva migración retira las entradas de Decisions y Recordatorios del registro. Las tablas de datos de instalaciones anteriores se preservan.

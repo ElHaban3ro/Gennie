@@ -4,6 +4,7 @@ use gennie_ca2web::{BossPlan, Check, CheckStatus, DelegatedFunction};
 use gennie_core::Result;
 use gennie_db::{SqliteConnection, params};
 use gennie_employees::traces::{Status as TraceStatus, TraceRun};
+use gennie_llm::delegation::Origin;
 use gennie_plugin_lab::Codex;
 use serde_json::{Value, json};
 use std::{
@@ -19,6 +20,40 @@ pub struct BossAssignment {
     pub source: u32,
     pub origin: String,
     pub objective: String,
+}
+
+enum Source {
+    Assignment(BossAssignment),
+    Chat {
+        id: i64,
+        epoch: i64,
+        bot: String,
+        origin: String,
+    },
+}
+impl Source {
+    fn origin(&self) -> &str {
+        match self {
+            Self::Assignment(a) => &a.origin,
+            Self::Chat { origin, .. } => origin,
+        }
+    }
+
+    fn validate(&self, controller: &Controller) -> Result<()> {
+        match self {
+            Self::Assignment(a) => controller.validate_boss_assignment(a),
+            Self::Chat { id, epoch, bot, .. } => {
+                let current = controller.0.journal.target(*id)?;
+                if current.conversation_id != *id
+                    || current.epoch != *epoch
+                    || current.bot_id != *bot
+                {
+                    return Err("El chat de origen cambió".into());
+                }
+                controller.check_script_permissions(bot)
+            }
+        }
+    }
 }
 
 impl BossAssignment {
@@ -133,7 +168,7 @@ impl Controller {
     pub fn boss_job(&self, id: i64) -> Result<Value> {
         self.check()?;
         let (mut status, generation) = self.0.store.0.with_connection(|c| Ok(c.query_row(
-            "SELECT assignment_id,revision,source,plugin_id,status,detail,generation FROM plugin_boss_jobs WHERE id=?1",
+            "SELECT assignment_id,revision,source,plugin_id,status,detail,generation FROM plugin_boss_jobs WHERE id=?1 AND assignment_id IS NOT NULL",
             [id], |row| Ok((json!({
                 "job_id":id,"assignment_id":row.get::<_, i64>(0)?,"revision":row.get::<_, u32>(1)?,
                 "source":row.get::<_, u32>(2)?,"plugin_id":row.get::<_, String>(3)?,
@@ -144,6 +179,75 @@ impl Controller {
             status["generation"] = serde_json::from_str(&generation)?;
         }
         Ok(status)
+    }
+
+    fn boss_chat(&self) -> Result<Origin> {
+        self.check()?;
+        let chat = self.0.journal.target(self.0.journal.origin()?)?;
+        chat.validate()?;
+        self.check_script_permissions(&chat.bot_id)?;
+        Ok(chat)
+    }
+
+    pub(crate) fn enqueue_chat_boss(&self, input: &Value) -> Result<Value> {
+        let chat = self.boss_chat()?;
+        self.builder_settings("ca2web_boss", "Ca2Web Boss")?;
+        self.ca2web_settings()?;
+        let plugin = input["plugin_id"]
+            .as_str()
+            .filter(|v| routines::identifier(v))
+            .ok_or("Identificador de plugin inválido")?;
+        let origin = input["origin"]
+            .as_str()
+            .filter(|v| routines::valid_origin(v))
+            .filter(|v| BossAssignment::web_source(v).is_some_and(|(o, _)| o == *v))
+            .ok_or("Indica el origen web sin ruta ni credenciales")?;
+        let objective = input["objective"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 8000)
+            .ok_or("Falta el objetivo del plugin")?;
+        let key = input["request_key"]
+            .as_str()
+            .map(str::trim)
+            .filter(|v| !v.is_empty() && v.len() <= 200)
+            .ok_or("Falta la clave de la solicitud")?;
+        let id = self.0.store.0.with_connection(|c|{
+            let tx=c.transaction()?;
+            let existing:Option<i64>=tx.query_row(
+                "SELECT (SELECT id FROM plugin_boss_jobs WHERE chat_id=?1 AND chat_epoch=?2 AND bot_id=?3 AND request_key=?4)",
+                params![chat.conversation_id,chat.epoch,chat.bot_id,key],|row|row.get(0))?;
+            if let Some(id)=existing {
+                let same:bool=tx.query_row("SELECT plugin_id=?2 AND origin=?3 AND objective=?4 FROM plugin_boss_jobs WHERE id=?1",
+                    params![id,plugin,origin,objective],|row|row.get(0))?;
+                if !same {return Err("La clave ya pertenece a otra solicitud".into());}
+                return Ok(id);
+            }
+            let taken:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM plugin_scripts WHERE id=?1) OR EXISTS(SELECT 1 FROM plugin_boss_jobs WHERE plugin_id=?1 AND status IN ('queued','running'))",
+                [plugin],|row|row.get(0))?;
+            if taken {return Err("Ya existe un plugin o una construcción con ese identificador".into());}
+            let id=tx.query_row("INSERT INTO plugin_boss_jobs(chat_id,chat_epoch,bot_id,request_key,plugin_id,origin,objective) VALUES(?1,?2,?3,?4,?5,?6,?7) RETURNING id",
+                params![chat.conversation_id,chat.epoch,chat.bot_id,key,plugin,origin,objective],|row|row.get(0))?;
+            tx.commit()?;
+            Ok(id)
+        })?;
+        self.wake_boss();
+        self.chat_job(id, &chat)
+    }
+
+    pub(crate) fn chat_boss_status(&self, id: i64) -> Result<Value> {
+        self.chat_job(id, &self.boss_chat()?)
+    }
+
+    fn chat_job(&self, id: i64, chat: &Origin) -> Result<Value> {
+        self.0.store.0.with_connection(|c| {
+            let mut query=c.prepare("SELECT plugin_id,status,detail,json_extract(generation,'$.check.status')
+                FROM plugin_boss_jobs WHERE id=?1 AND chat_id=?2 AND chat_epoch=?3 AND bot_id=?4")?;
+            let mut rows=query.query(params![id,chat.conversation_id,chat.epoch,chat.bot_id])?;
+            let row=rows.next()?.ok_or("No existe esa construcción en este chat")?;
+            Ok(json!({"job_id":id,"builder":"ca2web_boss","plugin_id":row.get::<_,String>(0)?,
+                "status":row.get::<_,String>(1)?,"detail":row.get::<_,String>(2)?,"check":row.get::<_,Option<String>>(3)?}))
+        })
     }
 
     pub(crate) fn generate_with_boss(&self, request: &Value) -> Result<Value> {
@@ -169,7 +273,7 @@ impl Controller {
         &self,
         id: &str,
         objective: &str,
-        source: Option<&BossAssignment>,
+        source: Option<&Source>,
     ) -> Result<BossResult> {
         let trace = self
             .0
@@ -180,7 +284,7 @@ impl Controller {
         let result: Result<BossResult> = (|| {
             self.check()?;
             if let Some(source) = source {
-                self.validate_boss_assignment(source)?;
+                source.validate(self)?;
             }
             let boss = self.builder_settings("ca2web_boss", "Ca2Web Boss")?;
             self.ca2web_settings()?;
@@ -201,7 +305,7 @@ impl Controller {
                 self.0.browser.clone(),
                 &boss,
                 objective,
-                source.map(|source| source.origin.as_str()),
+                source.map(Source::origin),
                 &self.0.stopping,
                 &planning_activity,
             )?;
@@ -231,7 +335,7 @@ impl Controller {
                         self.builder_settings("ca2web_boss", "Ca2Web Boss")?;
                         let settings = self.ca2web_settings()?;
                         if let Some(source) = source {
-                            self.validate_boss_assignment(source)?;
+                            source.validate(self)?;
                         }
                         if let Some(previous) = previous {
                             trace.detail(
@@ -376,7 +480,7 @@ impl Controller {
 
     fn persist_boss(&self, id: &str, result: BossResult, job: Option<i64>) -> Result<Value> {
         self.check()?;
-        self.0.store.0.with_connection(|c| {
+        let saved = self.0.store.0.with_connection(|c| {
             let tx = c.transaction()?;
             let (status, key, revision) = match &result.bundle {
                 Some(bundle) => {
@@ -406,7 +510,9 @@ impl Controller {
                 json!({"status":status,"plugin_id":id,"key":key,"revision":revision,
                 "bundle":result.bundle,"generation":result.generation}),
             )
-        })
+        })?;
+        self.touch();
+        Ok(saved)
     }
 
     fn validate_boss_assignment(&self, source: &BossAssignment) -> Result<()> {
@@ -675,32 +781,37 @@ pub(crate) fn worker(controller: Controller, wake: std::sync::mpsc::Receiver<()>
                 let mut query = c.prepare(
                     "UPDATE plugin_boss_jobs SET status='running' WHERE id=(
                          SELECT id FROM plugin_boss_jobs WHERE status='queued' ORDER BY id LIMIT 1
-                     ) RETURNING id,assignment_id,instance_id,revision,source,origin,objective,plugin_id"
+                     ) RETURNING id,assignment_id,instance_id,revision,source,origin,objective,plugin_id,chat_id,chat_epoch,bot_id"
                 )?;
                 let mut rows = query.query([])?;
                 let Some(row) = rows.next()? else { return Ok(None); };
-                Ok(Some((row.get::<_,i64>(0)?, BossAssignment {
-                    assignment_id:row.get(1)?,instance_id:row.get(2)?,revision:row.get(3)?,
-                    source:row.get(4)?,origin:row.get(5)?,objective:row.get(6)?,
-                },row.get::<_,String>(7)?)))
+                let objective:String=row.get(6)?;
+                let source=if let Some(id)=row.get::<_,Option<i64>>(8)? {
+                    Source::Chat {id,epoch:row.get(9)?,bot:row.get(10)?,origin:row.get(5)?}
+                }else{
+                    Source::Assignment(BossAssignment {
+                        assignment_id:row.get(1)?,instance_id:row.get(2)?,revision:row.get(3)?,
+                        source:row.get(4)?,origin:row.get(5)?,objective:objective.clone(),
+                    })
+                };
+                Ok(Some((row.get::<_,i64>(0)?,source,row.get::<_,String>(7)?,objective)))
             });
-            let Ok(Some((job, source, plugin))) = claimed else {
+            let Ok(Some((job, source, plugin, objective))) = claimed else {
                 break;
             };
             let outcome = (|| {
-                controller.validate_boss_assignment(&source)?;
-                let result =
-                    controller.build_with_boss(&plugin, &source.objective, Some(&source))?;
-                controller.validate_boss_assignment(&source)?;
+                source.validate(&controller)?;
+                let result = controller.build_with_boss(&plugin, &objective, Some(&source))?;
+                source.validate(&controller)?;
                 controller.persist_boss(&plugin, result, Some(job))
             })();
             if outcome.is_err() {
                 let (status, detail) = if controller.0.stopping.load(Ordering::Acquire) {
                     ("interrupted", "La construcción se interrumpió.")
-                } else if controller.validate_boss_assignment(&source).is_err() {
+                } else if source.validate(&controller).is_err() {
                     (
                         "blocked",
-                        "El Encargo cambió, ya no autoriza esa fuente o está pausado.",
+                        "El origen de la solicitud cambió o ya no autoriza esa construcción.",
                     )
                 } else {
                     (
@@ -721,6 +832,29 @@ pub(crate) fn worker(controller: Controller, wake: std::sync::mpsc::Receiver<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn upgrade_keeps_assignment_jobs_and_separates_chat_requests() -> Result<()> {
+        let db = gennie_db::Database::memory()?;
+        db.migrate("plugins", &crate::MIGRATIONS[..14])?;
+        db.with_connection(|c|{
+            c.execute("INSERT INTO plugin_boss_jobs(id,assignment_id,instance_id,revision,source,origin,objective,plugin_id,status,generation)
+                       VALUES(42,3,'instance',2,0,'https://example.test','Consultar','demo','partial','{}')",[])?;
+            Ok(())
+        })?;
+        db.migrate("plugins", crate::MIGRATIONS)?;
+        db.with_connection(|c|{
+            assert!(c.query_row("SELECT assignment_id=3 AND instance_id='instance' AND status='partial' AND generation='{}' AND chat_id IS NULL
+                                  FROM plugin_boss_jobs WHERE id=42",[],|r|r.get::<_,bool>(0))?);
+            assert!(c.execute("UPDATE plugin_boss_jobs SET chat_id=7 WHERE id=42",[]).is_err());
+            let insert="INSERT INTO plugin_boss_jobs(chat_id,chat_epoch,bot_id,request_key,origin,objective,plugin_id)
+                        VALUES(7,1,'gennie','x','https://example.test','Consultar','other')";
+            c.execute(insert,[])?;
+            assert!(c.last_insert_rowid()>42);
+            assert!(c.execute(insert,[]).is_err());
+            Ok(())
+        })
+    }
+
     fn candidate(name: &str) -> Bundle {
         Bundle {
             format: routines::FORMAT.into(),

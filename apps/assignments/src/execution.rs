@@ -25,6 +25,12 @@ use std::{thread::JoinHandle, time::Duration};
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
+    Script {
+        plugin_id: String,
+        key: i64,
+        function: String,
+        revision: i64,
+    },
     Web {
         plugin_id: String,
         function: String,
@@ -38,6 +44,7 @@ pub enum Target {
 }
 pub(crate) fn target_schema() -> Value {
     json!({"oneOf":[
+        {"type":"object","description":"Función JavaScript guardada. Copia el target vigente de plugin_script_catalog.","properties":{"kind":{"const":"script"},"plugin_id":{"type":"string"},"key":{"type":"integer","minimum":1},"function":{"type":"string"},"revision":{"type":"integer","minimum":1}},"required":["kind","plugin_id","key","function","revision"],"additionalProperties":false},
         {"type":"object","properties":{"kind":{"const":"web"},"plugin_id":{"type":"string"},"function":{"type":"string"},"revision":{"type":"integer","minimum":1}},"required":["kind","plugin_id","function","revision"],"additionalProperties":false},
         {"type":"object","properties":{"kind":{"const":"mcp"},"server_id":{"type":"string"},"tool":{"type":"string"},"revision":{"type":"integer","minimum":1}},"required":["kind","server_id","tool","revision"],"additionalProperties":false}
     ]})
@@ -45,18 +52,30 @@ pub(crate) fn target_schema() -> Value {
 impl Target {
     pub fn plugin_id(&self) -> String {
         match self {
-            Self::Web { plugin_id, .. } => plugin_id.clone(),
+            Self::Script { plugin_id, .. } | Self::Web { plugin_id, .. } => plugin_id.clone(),
             Self::Mcp { server_id, .. } => format!("mcp:{server_id}"),
         }
     }
     pub fn function(&self) -> &str {
         match self {
-            Self::Web { function, .. } => function,
+            Self::Script { function, .. } | Self::Web { function, .. } => function,
             Self::Mcp { tool, .. } => tool,
         }
     }
     pub(crate) fn validate(&self) -> Result<()> {
         match self {
+            Self::Script {
+                plugin_id,
+                key,
+                function,
+                revision,
+            } if crate::method::identifier(plugin_id)
+                && crate::method::identifier(function)
+                && *key > 0
+                && *revision > 0 =>
+            {
+                Ok(())
+            }
             Self::Web {
                 plugin_id,
                 function,
@@ -201,6 +220,9 @@ pub trait Runtime: Send + Sync {
     }
     fn execution_available(&self) -> bool {
         true
+    }
+    fn validate_source(&self, _document: &crate::Document, _target: &Target) -> Result<()> {
+        Ok(())
     }
     fn prepare(&self, target: &Target, arguments: &Value) -> Result<Route>;
     fn prepare_monitoring(&self, _target: &Target, _arguments: &Value) -> Result<SourceContract> {
@@ -705,6 +727,16 @@ impl Controller {
             .authorization
             .as_ref()
             .ok_or("Falta el alcance autorizado del encargo")?;
+        self.0
+            .runtime
+            .validate_source(&record.document, &request.target)?;
+        if let Some(plan) = monitoring {
+            for action in &plan.approved_actions {
+                self.0
+                    .runtime
+                    .validate_source(&record.document, &action.target)?;
+            }
+        }
         let (route, _) = self.prepare_source(monitoring, &request.target, &request.arguments)?;
         if !authorization.allowed_routes.contains(&route) {
             return Err("La vía no está autorizada en el encargo".into());
@@ -978,6 +1010,13 @@ impl Controller {
                 monitoring.is_none().then_some(value),
                 false,
             ),
+            Ok(value)
+                if matches!(policy.target, Target::Script { .. })
+                    && value["status"] == "execution_failed"
+                    && value["review_required"] == false =>
+            {
+                ("rejected", "controlled_read_failed", None, false)
+            }
             Ok(value)
                 if matches!(policy.target, Target::Web { .. })
                     && value["executed"] == true

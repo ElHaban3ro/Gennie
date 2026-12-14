@@ -10,6 +10,18 @@ La API humana execution_request admite consulta, configuración, pausa, activida
 
 La preparación de Plugins comprueba revisión, contrato, permisos y resultados pendientes sin ejecutar ni abrir transporte. Para web exige verificación funcional de esa revisión; para MCP verifica esquema y permiso, sin confundir disponibilidad con verificación de efectos. Antes de cada envío se repiten estas comprobaciones y las del documento. Un cambio del encargo o de permisos/función detiene esa configuración; no se actualiza silenciosamente para seguir actuando. Los parámetros/cuerpos quedan en SQLite local con los mismos permisos de la base, no en logs ni en prompts de la guía.
 
+## Funciones JavaScript de Gennie
+
+El documento fija `method.plugin_id`, las funciones alternativas en `method.functions`, una aplicación web con la URL del sitio y la autorización de la vía `web`. El asistente obtiene el destino de `plugin_script_catalog` o de `method_resolution.selected.target`. La ficha de Encargos lo propone al configurar una política. Por ejemplo, una función verificada puede tener este destino.
+
+```json
+{"kind":"script","plugin_id":"tablero","key":42,"function":"consultar","revision":3}
+```
+
+La configuración comprueba el origen, la identidad y la revisión. Una edición o una reinstalación exige seleccionar la nueva referencia. Cada ejecución vuelve a comprobar la identidad, la revisión, los permisos y los argumentos. La prueba coincidente de una función de Ca2Web Boss solo acredita esa función. Las rutinas importadas requieren una ejecución satisfactoria en la revisión actual. Las lecturas programadas usan el modo de solo lectura. Las acciones aprobadas por el usuario siguen la autorización y los parámetros fijos de `monitoring.approved_actions`.
+
+Una función para seguimiento declara `monitoring.fields` y `monitoring.identity_field` en el manifiesto. Necesita una ejecución completa que devuelva `items` con los campos declarados, identificadores únicos y `complete` verdadero. Una lectura parcial no establece la primera verificación ni acredita ausencias. Un fallo transitorio de lectura conserva la evidencia de la revisión para la siguiente ejecución. El calendario permanece en Encargos.
+
 ## Calendario y actividad
 
 Se usa el horario existente: notify_at puntual o recurrence diaria/semanal con zona IANA para entrega; preparation.interval_minutes para preparación, anclado al instante de configuración y calculado en UTC. No se inventa un segundo horario. Jiff usa los archivos de zona del sistema; ver dependencias. Para una hora repetida se elige explícitamente la primera o segunda ocurrencia, una sola vez. Para una hora inexistente se omite o desplaza hacia adelante. UTC se persiste canónicamente; la UI distingue la zona del encargo de las fechas mostradas en hora del equipo.

@@ -22,7 +22,7 @@
 | gennie-plugin-lab | Tareas, historial y catálogo del banco con SQLite independiente. Integra Codex CLI y la sesión aislada del Constructor de Gennie |
 | gennie-plugin-lab-tui | Ejecutable de consola para el banco de plugins, sin bootstrap |
 | gennie-ca2web | Instrucciones y contrato de análisis visual y comprobación de Ca2Web |
-| gennie-plugins | Catálogo SQLite de scripts JavaScript, construcción explícita con Ca2Web y servidores MCP externos; sin scheduler |
+| gennie-plugins | Catálogo SQLite de funciones JavaScript, ejecución compartida por el asistente y Encargos, cola de Ca2Web Boss, delegación a Ca2Web y servidores MCP externos |
 | gennie-assignments | Planes, propuestas, políticas, progreso de lecturas, presupuestos y cola durable de novedades y acciones delegadas |
 | bootstrap / gennie_backend | Composición, API Rust, runtime serial y secuencia de cierre |
 | gennie (binario) | Dashboard y entradas de helpers de audio/inferencia y MCP |

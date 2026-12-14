@@ -2855,6 +2855,69 @@ fn current_catalogue_retires_the_legacy_builder_and_disallows_web_recipes() {
 }
 
 #[test]
+fn script_run_rejects_invalid_parameters_before_reserving_or_executing() {
+    use serde_json::json;
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute("UPDATE modules SET active=1 WHERE name='plugins'", [])?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let mut backend = fixture.open();
+    let saved = backend
+        .plugins
+        .request(json!({
+            "action":"script_save","expected_revision":0,"bundle":{
+                "format":"lab-js-v1","id":"typed","name":"Prueba","description":"Prueba",
+                "origin":"https://example.test",
+                "functions":[{"name":"consultar","description":"Entrada tipada","parameters":{
+                    "uppercase":{"type":"boolean","required":false},
+                    "limit":{"type":"integer","minimum":1,"maximum":3}
+                },"source":"return {changed: Boolean(args.uppercase)};"}]
+            }
+        }))
+        .unwrap();
+    let run = |args| {
+        backend.plugins.request(json!({
+            "action":"script_run","id":"typed","key":saved["key"],"expected_revision":1,
+            "function":"consultar","arguments":args
+        }))
+    };
+    for args in [
+        json!({"limit":2,"uppercase":"false"}),
+        json!({"limit":2,"uppercase":null}),
+        json!({"limit":2,"uppercase":1}),
+        json!({"limit":2,"uppercase":[]}),
+        json!({"limit":2,"uppercase":{}}),
+        json!({"limit":2,"upper":true}),
+        json!({}),
+        json!({"limit":0}),
+        json!({"limit":1.5}),
+        json!({"limit":4}),
+    ] {
+        assert!(run(args.clone()).is_err(), "Se aceptó {args}");
+    }
+    let detail = backend
+        .plugins
+        .request(json!({"action":"script_get","id":"typed"}))
+        .unwrap();
+    assert_eq!(detail["history"], json!([]));
+    if std::process::Command::new("deno")
+        .arg("--version")
+        .output()
+        .is_ok_and(|p| p.status.success())
+    {
+        for args in [json!({"limit":1}), json!({"limit":3,"uppercase":false})] {
+            assert_eq!(run(args).unwrap()["data"]["changed"], false);
+        }
+    }
+    backend.close().unwrap();
+}
+
+#[test]
 fn script_plugins_keep_the_saved_javascript_after_reopening() {
     use serde_json::json;
     let fixture = Fixture::new();
