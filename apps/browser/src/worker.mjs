@@ -4,6 +4,7 @@ import { mkdir, chmod, writeFile, readFile, readdir, lstat, stat, realpath, rena
 import { randomUUID, createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import path from 'node:path';
+import { inspectPopup } from './popups.mjs';
 import { captureViewport, createWebPlugins } from './plugins.mjs';
 
 const TEXT_LIMIT = 20000;
@@ -198,7 +199,7 @@ function elementInfo(node) {
 }
 // Evidencia DOM para construir selectores; no forma parte de la huella de las referencias.
 function selectorEvidence(node) {
-  const names = ['id','class','role','aria-label','aria-labelledby','aria-expanded','aria-pressed','aria-disabled','title','name','placeholder'];
+  const names = ['id','class','role','aria-label','aria-labelledby','aria-expanded','aria-pressed','aria-haspopup','aria-disabled','title','name','placeholder'];
   const attributes = Object.fromEntries(names.flatMap(name => {
     const value = node.getAttribute(name);
     return value === null || value === '' ? [] : [[name, value.slice(0,240)]];
@@ -860,7 +861,7 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
     if (!scope.pages.has(scope.selected)) scope.selected = scope.pages.values().next().value;
     if (request.page_id && !scope.pages.has(request.page_id)) fail('closed');
     // La exploración no fija origen al abrirse. Una selección queda ligada a la captura.
-    const operationOrigin = scope.origin || (request.method === 'select_treeitem' ? request.routine_origin : undefined);
+    const operationOrigin = scope.origin || (['select_treeitem','inspect_popup'].includes(request.method) ? request.routine_origin : undefined);
     const assertOrigin = (value, blank = false) => {
       if (operationOrigin && !(blank && value === 'about:blank') && !inRoutineOrigin(value, operationOrigin)) fail('routine_origin');
     };
@@ -1157,8 +1158,34 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
       }
       case 'read': {
         const element = await target(state, request, 'body');
-        const result = await element.evaluate((node, options) => {
+        const result = await element.evaluate(async (node, options) => {
           const trim = value => (value || '').trim().slice(0, options.max_chars);
+          if (options.mode === 'grid') {
+            const grid = '[role="grid"],[role="treegrid"]';
+            if (!node.matches(grid)) return {data:null};
+            const visible = n => n.getClientRects().length && getComputedStyle(n).visibility === 'visible'
+              && !n.closest('[aria-hidden="true"],[hidden],[inert]');
+            const declared = node.getAttribute('aria-rowcount');
+            const total = /^\d+$/.test(declared) ? Number(declared) : null;
+            const nodes = [...node.querySelectorAll('[role="row"]')].filter(row =>
+              row.closest(grid) === node && visible(row) && !row.querySelector('[role="columnheader"]'));
+            let truncated = nodes.length > options.limit;
+            const rows = nodes.slice(0,options.limit).map(row => {
+              const cells = [...row.querySelectorAll('[role="gridcell"],[role="rowheader"]')]
+                .filter(cell => cell.closest('[role="row"]') === row && visible(cell));
+              if (cells.length > 40 || row.id.length > 512) truncated = true;
+              const flag = key => ['true','false'].includes(row.dataset[key]) ? row.dataset[key] : null;
+              return {id:row.id.slice(0,512),completed:flag('completed'),has_notes:flag('hasNotes'),
+                expanded:row.getAttribute('aria-expanded'),level:row.getAttribute('aria-level'),
+                cells:cells.slice(0,40).map(cell => {
+                  const text = cell.innerText.trim();
+                  if (text.length > options.max_chars) truncated = true;
+                  return {class:cell.getAttribute('class')?.slice(0,240) || '',text:trim(text)};
+                })};
+            });
+            const covered = visible(node) && !node.closest('[aria-busy="true"]') && !truncated && total === rows.length;
+            return {data:{total,rows,covered,truncated}};
+          }
           if (options.mode === 'links') {
             const links = node.matches('a[href]') ? [node] : [...node.querySelectorAll('a[href]')];
             return links.slice(0, options.limit).map(link => ({ text: trim(link.innerText || link.getAttribute('aria-label')), url: link.href }));
@@ -1174,10 +1201,26 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
             && getComputedStyle(source).visibility === 'visible' && !source.closest('[aria-hidden="true"],[inert]');
           const data = trim(readOnlyText ? source.value : source.innerText || source.textContent);
           if (options.routine && node.matches('[role="tree"]')) {
-            const tree_items = [...node.querySelectorAll('[role="treeitem"]')].filter(item =>
-              item.closest('[role="tree"]') === node && item.getClientRects().length && getComputedStyle(item).visibility === 'visible').length;
-            return {data, tree_items};
+            // Una barra lateral puede pintar la selección antes que las demás opciones.
+            const start = performance.now();
+            let previous, last = start;
+            while (performance.now() - start < 4500) {
+              if (!node.isConnected) throw new Error('tree_unavailable');
+              const items = [...node.querySelectorAll('[role="treeitem"]')].filter(item =>
+                item.closest('[role="tree"]') === node && item.getClientRects().length && getComputedStyle(item).visibility === 'visible');
+              const labels = items.map(item => (item.getAttribute('aria-label') || item.innerText).trim().slice(0,300));
+              const signature = JSON.stringify(labels);
+              const now = performance.now();
+              if (signature !== previous || node.closest('[aria-busy=true]') || node.querySelector('[aria-busy=true]')) last = now;
+              else if (now-start >= 1500 && now-last >= 600) {
+                return {data:trim(node.innerText || node.textContent),tree_items:items.length,tree_labels:labels.slice(0,options.limit)};
+              }
+              previous = signature;
+              await new Promise(resolve => setTimeout(resolve,100));
+            }
+            throw new Error('tree_unconfirmed');
           }
+          if (options.routine && node.matches('h1,h2,h3,[role="heading"]')) return {data,heading:true};
           return data;
         }, { mode: request.mode || 'text', limit: request.limit ?? 100, max_chars: request.max_chars ?? TEXT_LIMIT, routine:Boolean(request.routine_origin) });
         const reading = typeof result === 'string' || Array.isArray(result) ? {data:result} : result;
@@ -1202,6 +1245,12 @@ export function createBrowserSession({ runtime, profile, storage = path.dirname(
           if (request.highlight_targets && !backgroundMode && request.state !== 'hidden') await highlightTargets(page, [element]);
         } else fail('invalid_arguments');
         return { ok: true, page_id: state.id, needs_snapshot: true };
+      }
+      case 'inspect_popup': {
+        if (!request.routine_origin || !request.scope || !request.selector || request.target ||
+            (request.show_completed !== undefined && typeof request.show_completed !== 'boolean')) fail('invalid_arguments');
+        const control = await target(state,request);
+        return action(state,()=>inspectPopup(page,control,new URL(request.routine_origin).origin,request.show_completed));
       }
       case 'select_treeitem': return selectTreeItem(state, request);
       case 'dblclick': case 'drag_and_drop': {
@@ -1408,6 +1457,9 @@ function errorMessage(code, operation) {
     homepage: 'Gennie Web está abierto, pero no se pudo cargar su página de inicio. Puedes recargarla.',
     closed: 'El navegador o la pestaña están cerrados. Usa browser_open o browser_tabs.',
     invalid_url: 'Usa una dirección HTTP/HTTPS válida, sin credenciales embebidas.',
+    popup_loading: 'Las filas siguen cambiando después del filtro. Comprueba la carga antes de interpretar la lista.',
+    popup_filter: 'No se pudo confirmar un filtro de visibilidad de elementos terminados en el menú.',
+    popup_unavailable: 'Selecciona un botón de información con aria-haspopup dialog o un botón de menú. Cierra primero las vistas previas.',
     tree_unavailable: 'La lista no está disponible como opción única de un árbol de selección simple.',
     tree_unconfirmed: 'El árbol no confirmó el cambio de lista. Vuelve a comprobar la vista antes de leer.',
     routine_origin: 'La pestaña o el enlace está fuera del origen declarado por la rutina.',

@@ -697,10 +697,18 @@ test('árbol de listas cambia una sola vista sin activar controles de las filas'
         <div role="treeitem" hidden>Secundarias</div>
         <a role="treeitem" href="/other">Enlace</a>
       </main><h1>Principal</h1><output>0</output>
+      <div role="treegrid" aria-rowcount="2">
+        <div role="row"><span role="columnheader">Cabecera</span></div>
+        <div role="row" id="row-1" data-completed="false" data-secret="private"><div class="title" role="gridcell">Primera</div></div>
+        <div role="row" hidden id="row-2"><div role="gridcell">Oculta</div></div>
+      </div>
       <input readonly value="Inicial"><input readonly type="password" value="privado">
       <input readonly hidden value="oculto"><input value="editable">
       <script>
         document.querySelector('input').value='Título actual';
+        const delayed=document.querySelectorAll('main > div')[2];
+        delayed.hidden=true;
+        setTimeout(()=>delayed.hidden=false,900);
         document.querySelector('main').onclick=e=>{
           if (e.target.tagName!=='DIV') { document.querySelector('output').textContent='error'; return; }
           document.querySelector('output').textContent++;
@@ -726,6 +734,14 @@ test('árbol de listas cambia una sola vista sin activar controles de las filas'
   const read=async selector=>(await call('read',{selector:prefix+selector})).data;
   assert.equal(await read('h1'),'Principal');
   assert.equal((await call('read',{selector:tree})).tree_items,6);
+  const grid=await call('read',{selector:prefix+'[role=treegrid]',mode:'grid'});
+  assert.equal(grid.data.total,2);
+  assert.equal(grid.data.rows.length,1);
+  assert.equal(grid.data.rows[0].id,'row-1');
+  assert.equal(grid.data.rows[0].cells[0].text,'Primera');
+  assert.equal(grid.data.rows[0].completed,'false');
+  assert.equal(grid.data.covered,false);
+  assert.ok(!JSON.stringify(grid).includes('private'));
   const selected = await select('Secundarias');
   assert.equal(selected.changed,true);
   assert.equal(selected.selected,true);
@@ -748,4 +764,37 @@ test('árbol de listas cambia una sola vista sin activar controles de las filas'
   assert.equal((await inspect('select_treeitem',{...selection,routine_origin:origin})).changed,true);
   assert.equal((await inspect('read',{selector:prefix+'input >> nth=0'})).data,'Título actual');
   for(const i of [1,2,3]) assert.equal((await inspect('read',{selector:prefix+'input >> nth='+i})).data,'');
+});
+
+test('inspección acotada de menús y fichas sin ejecutar acciones de edición',{skip:!existsSync(path.join(runtime,'package.json'))},async t=>{
+  const server=createServer((req,res)=>{
+    res.setHeader('Content-Type','text/html; charset=utf-8');
+    res.end(`<button aria-haspopup="menu" id="more" onclick="menu.hidden=false">Más</button>
+      <div role="menu" id="menu" hidden><div role="menuitem" onclick="this.textContent=this.textContent.startsWith('Mostrar')?'Ocultar terminados':'Mostrar terminados';menu.hidden=true;setTimeout(()=>list.textContent=this.textContent.startsWith('Ocultar')?'2':'1',610)">Mostrar terminados</div>
+      <div role="menuitem" onclick="counter.textContent='error'">Eliminar</div></div>
+      <button aria-haspopup="dialog" id="info" aria-label="Detalles" onclick="panel.hidden=false">Ficha</button>
+      <section role="dialog" hidden id="panel">Prioridad alta <span role="spinbutton" aria-label="Mes">12</span><button>Guardar</button></section>
+      <button id="save" onclick="counter.textContent='error'">Guardar</button>
+      <output id="counter">0</output><div role="grid"><div role="row" id="list">1</div></div>
+      <script>document.onkeydown=e=>{if(e.key==='Escape'){panel.hidden=true;menu.hidden=true}}</script>`);
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const root=await mkdtemp(path.join(tmpdir(),'gennie-popup-'));
+  const origin='http://127.0.0.1:'+server.address().port;
+  const session=createBrowserSession({runtime,profile:path.join(root,'profile'),headless:true,idleMs:0});
+  t.after(async()=>{await session.close();await rm(root,{recursive:true,force:true})});
+  const call=(method,args)=>session.dispatch({scope:'routine:test',routine_origin:origin,method,...args});
+  await call('navigate',{url:origin});
+  const inspect=(selector,extra={})=>call('inspect_popup',{selector,...extra});
+  assert.deepEqual((await inspect('#more')).options,['Mostrar terminados','Eliminar']);
+  assert.equal((await inspect('#more',{show_completed:true})).changed,true);
+  assert.equal((await call('read',{selector:'#list'})).data,'2');
+  assert.equal((await inspect('#more',{show_completed:true})).changed,false);
+  assert.equal((await inspect('#more',{show_completed:false})).changed,true);
+  const panel=await inspect('#info');
+  assert.match(panel.text,/Prioridad alta/);
+  assert.equal(panel.fields[0].value,'12');
+  assert.ok((await inspect('#save')).error);
+  assert.equal((await call('read',{selector:'output'})).data,'0');
 });

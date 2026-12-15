@@ -45,6 +45,60 @@ pub struct Monitoring {
     pub identity_field: String,
 }
 
+impl Monitoring {
+    /// Validación compartida por el banco y el catálogo. No persiste el contenido.
+    pub fn collection_ids(&self, data: &Value) -> Result<HashSet<String>> {
+        let rows = data["items"]
+            .as_array()
+            .ok_or("El seguimiento necesita un array items.")?;
+        if data["complete"] != true {
+            // Solo reenviar campos declarados en el contrato, nunca texto libre del sitio.
+            let missing = self
+                .fields
+                .iter()
+                .filter(|field| {
+                    rows.iter().any(|row| row.get(*field).is_none())
+                        || data["missing_fields"]
+                            .as_array()
+                            .is_some_and(|names| names.iter().any(|v| v == *field))
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let reason = if missing.is_empty() {
+                "Comprueba la carga, los filtros y el total de filas de cada lista.".to_owned()
+            } else {
+                format!(
+                    "Investiga los campos sin acreditar en las filas o sus fichas: {}.",
+                    missing.join(", ")
+                )
+            };
+            return Err(format!(
+                "La rutina devolvió cobertura incompleta con {} filas. {reason}",
+                rows.len()
+            )
+            .into());
+        }
+        let mut ids = HashSet::new();
+        for row in rows {
+            let id = &row[&self.identity_field];
+            if !(id.is_number()
+                || id
+                    .as_str()
+                    .is_some_and(|v| !v.trim().is_empty() && !v.chars().any(char::is_control)))
+            {
+                return Err("Una fila no tiene una identidad válida.".into());
+            }
+            if !ids.insert(id.to_string()) {
+                return Err("La colección contiene identificadores repetidos.".into());
+            }
+            if let Some(field) = self.fields.iter().find(|field| row.get(*field).is_none()) {
+                return Err(format!("Falta el campo {field} en una fila de seguimiento.").into());
+            }
+        }
+        Ok(ids)
+    }
+}
+
 /// Los plugins manuales anteriores podían recibir argumentos sin describir el esquema.
 pub fn validate_saved_arguments(parameters: &Value, arguments: &Value) -> Result<()> {
     let args = arguments
@@ -194,6 +248,7 @@ const METHODS: &[&str] = &[
     "history",
     "follow",
     "select_treeitem",
+    "inspect_popup",
     "dblclick",
     "drag_and_drop",
 ];
@@ -213,6 +268,7 @@ pub fn read_only_method(method: &str) -> bool {
             | "history"
             | "follow"
             | "select_treeitem"
+            | "inspect_popup"
     )
 }
 
@@ -329,6 +385,11 @@ pub fn execute(
         // Las esperas intercaladas no deben agotar la muestra antes de la última fila.
         // El presupuesto incluye los dos corchetes y las comas del arreglo JSON.
         let mut evidence_budget = 16 * 1024 - 2;
+        // Reservar el árbol, los encabezados y los filtros aun cuando haya fichas largas.
+        let mut grid_budget = 32 * 1024;
+        let mut scope_budget = 12 * 1024;
+        let mut dialog_budget = 64 * 1024;
+        let mut omitted_dialogs = 0usize;
         loop {
             context.check()?;
             if start.elapsed() >= TIMEOUT {
@@ -380,18 +441,58 @@ pub fn execute(
                 let reply = match reply {
                     Ok(data) => {
                         if options.collect_evidence
-                            && evidence_budget > 0
                             && matches!(
                                 method,
-                                "read" | "find" | "snapshot" | "wait_for" | "select_treeitem"
+                                "read"
+                                    | "find"
+                                    | "snapshot"
+                                    | "wait_for"
+                                    | "select_treeitem"
+                                    | "inspect_popup"
                             )
                         {
-                            let sample = json!({"method":method,"arguments":message["args"],"response":data});
+                            let mut sample = json!({"method":method,"arguments":message["args"],"response":data});
+                            let is_grid = method == "read" && message["args"]["mode"] == "grid";
+                            if is_grid
+                                && let Some(rows) =
+                                    sample["response"]["data"]["rows"].as_array_mut()
+                            {
+                                for row in rows {
+                                    if let Some(cells) = row["cells"].as_array_mut() {
+                                        cells.retain(|cell| cell["text"] != "");
+                                    }
+                                }
+                            }
+                            // Conservar una sola copia de la misma cuadrícula dentro de una selección.
+                            let redundant = is_grid
+                                && observations
+                                    .iter()
+                                    .rev()
+                                    .take_while(|v: &&Value| {
+                                        v["method"] != "select_treeitem"
+                                            && !(v["method"] == "inspect_popup"
+                                                && v["response"]["changed"] == true)
+                                    })
+                                    .any(|v| v == &sample);
+                            let budget = if is_grid {
+                                &mut grid_budget
+                            } else if method == "inspect_popup" && data["kind"] == "dialog" {
+                                &mut dialog_budget
+                            } else if matches!(method, "select_treeitem" | "inspect_popup")
+                                || data["heading"] == true
+                                || data["tree_labels"].is_array()
+                            {
+                                &mut scope_budget
+                            } else {
+                                &mut evidence_budget
+                            };
                             let size =
                                 sample.to_string().len() + usize::from(!observations.is_empty());
-                            if size <= evidence_budget {
-                                evidence_budget -= size;
+                            if !redundant && size <= *budget {
+                                *budget -= size;
                                 observations.push(sample);
+                            } else if method == "inspect_popup" && data["kind"] == "dialog" {
+                                omitted_dialogs += 1;
                             }
                         }
                         json!({"data":data})
@@ -401,6 +502,10 @@ pub fn execute(
                 serde_json::to_writer(&mut input, &reply)?;
                 input.write_all(b"\n")?;
             } else if let Some(result) = message.get("result") {
+                if omitted_dialogs > 0 {
+                    observations
+                        .push(json!({"method":"evidence_limit","omitted_dialogs":omitted_dialogs}));
+                }
                 return finish_execution(result, observations);
             } else if let Some(error) = message["error"].as_str() {
                 return Err(error.to_owned().into());
@@ -456,6 +561,11 @@ impl RoutineBrowser<'_> {
         context.check()?;
         let controller = self.browser.clone();
         let schema = match method {
+            "inspect_popup" => interaction_schema(
+                json!({"selector":{"type":"string","minLength":1,"maxLength":1000},
+                    "show_completed":{"type":"boolean"},"page_id":{"type":"string","maxLength":100}}),
+                &["selector"],
+            ),
             "select_treeitem" => interaction_schema(
                 json!({
                     "tree":{"type":"string","minLength":1,"maxLength":1000},

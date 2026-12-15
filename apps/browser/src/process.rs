@@ -37,7 +37,8 @@ fn worker_source() -> String {
         include_str!("workflow.mjs"),
     );
     let plugins = inline_module(&plugins, "read-flow.mjs", include_str!("read-flow.mjs"));
-    inline_module(include_str!("worker.mjs"), "plugins.mjs", &plugins)
+    let worker = inline_module(include_str!("worker.mjs"), "plugins.mjs", &plugins);
+    inline_module(&worker, "popups.mjs", include_str!("popups.mjs"))
 }
 
 fn inline_module(source: &str, module: &str, contents: &str) -> String {

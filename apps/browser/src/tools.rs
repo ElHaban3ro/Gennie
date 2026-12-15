@@ -232,9 +232,9 @@ pub fn tools(controller: Controller) -> Vec<Tool> {
         ),
         (
             "read",
-            "Extrae texto, artículo principal, enlaces o tablas del elemento/frame observado. Si no indicas target/selector usa body. No ejecuta JavaScript proporcionado por el modelo.",
+            "Extrae texto, artículo principal, enlaces, tablas o filas de cuadrículas ARIA (grid) del elemento/frame observado. Si no indicas target/selector usa body. No ejecuta JavaScript proporcionado por el modelo.",
             properties(
-                json!({"mode":enumeration(&["text","article","links","tables"]),"limit":integer(1,200),"max_chars":integer(1,20000)}),
+                json!({"mode":enumeration(&["text","article","links","tables","grid"]),"limit":integer(1,200),"max_chars":integer(1,20000)}),
             ),
             vec![],
             true,

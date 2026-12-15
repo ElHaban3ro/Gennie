@@ -260,6 +260,28 @@ impl Controller {
             context, false, Some(origin),
         )
     }
+    /// En exploración el banco solo abre y cierra la vista, sin cambiar filtros.
+    pub fn inspect_popup(
+        &self,
+        scope: &str,
+        page: &str,
+        origin: &str,
+        selector: &str,
+        context: gennie_mcp::CallContext,
+    ) -> Result<Value> {
+        if !scope.starts_with("plugin-lab-build:")
+            || page.is_empty()
+            || !routines::valid_origin(origin)
+        {
+            return Err("La vista necesita una captura del banco".into());
+        }
+        self.automate_with_policy(
+            json!({"method":"inspect_popup","scope":scope,"page_id":page,"selector":selector}),
+            context,
+            false,
+            Some(origin),
+        )
+    }
     fn automate_with_policy(
         &self,
         request: Value,
