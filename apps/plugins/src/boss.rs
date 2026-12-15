@@ -1,3 +1,4 @@
+mod notices;
 use crate::{Controller, scripts};
 use gennie_browser::routines::{self, Bundle, Routine};
 use gennie_ca2web::{BossPlan, Check, CheckStatus, DelegatedFunction};
@@ -118,7 +119,7 @@ impl Controller {
         Ok(())
     }
 
-    fn wake_boss(&self) {
+    pub fn wake_boss(&self) {
         if let Ok(wake) = self.0.boss_wake.lock()
             && let Some(wake) = wake.as_ref()
         {
@@ -135,7 +136,18 @@ impl Controller {
         Ok(())
     }
 
-    pub fn enqueue_boss(&self, source: &BossAssignment) -> Result<Value> {
+    pub fn enqueue_boss(&self, source: &BossAssignment, chat: Option<&Origin>) -> Result<Value> {
+        self.enqueue_boss_with_monitoring(source, chat, false)
+    }
+    pub fn enqueue_boss_with_monitoring(
+        &self,
+        source: &BossAssignment,
+        chat: Option<&Origin>,
+        activate: bool,
+    ) -> Result<Value> {
+        if activate && chat.is_none() {
+            return Err("Falta el chat del seguimiento".into());
+        }
         self.check()?;
         self.builder_settings("ca2web_boss", "Ca2Web Boss")?;
         self.ca2web_settings()?;
@@ -151,15 +163,21 @@ impl Controller {
             return Err("Fuente de Encargos inválida".into());
         }
         let id = self.0.store.0.with_connection(|c| {
-            c.execute(
+            let tx=c.transaction()?;
+            tx.execute(
                 "INSERT INTO plugin_boss_jobs(assignment_id,instance_id,revision,source,origin,objective,plugin_id)
                  VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(instance_id,revision,source) DO NOTHING",
                 params![source.assignment_id,source.instance_id,source.revision,source.source,source.origin,source.objective,plugin_id],
             )?;
-            Ok(c.query_row(
+            let id=tx.query_row(
                 "SELECT id FROM plugin_boss_jobs WHERE instance_id=?1 AND revision=?2 AND source=?3",
                 params![source.instance_id,source.revision,source.source], |row| row.get::<_, i64>(0),
-            )?)
+            )?;
+            if let Some(chat)=chat {
+                notices::subscribe(&tx,id,chat,activate)?;
+            }
+            tx.commit()?;
+            Ok(id)
         })?;
         self.wake_boss();
         self.boss_job(id)
@@ -168,9 +186,9 @@ impl Controller {
     pub fn boss_job(&self, id: i64) -> Result<Value> {
         self.check()?;
         let (mut status, generation) = self.0.store.0.with_connection(|c| Ok(c.query_row(
-            "SELECT assignment_id,revision,source,plugin_id,status,detail,generation FROM plugin_boss_jobs WHERE id=?1 AND assignment_id IS NOT NULL",
+            "SELECT assignment_id,revision,source,plugin_id,status,detail,generation,instance_id FROM plugin_boss_jobs WHERE id=?1 AND assignment_id IS NOT NULL",
             [id], |row| Ok((json!({
-                "job_id":id,"assignment_id":row.get::<_, i64>(0)?,"revision":row.get::<_, u32>(1)?,
+                "job_id":id,"instance_id":row.get::<_,String>(7)?,"assignment_id":row.get::<_, i64>(0)?,"revision":row.get::<_, u32>(1)?,
                 "source":row.get::<_, u32>(2)?,"plugin_id":row.get::<_, String>(3)?,
                 "status":row.get::<_, String>(4)?,"detail":row.get::<_, String>(5)?,
             }), row.get::<_, Option<String>>(6)?)),
@@ -228,6 +246,7 @@ impl Controller {
             if taken {return Err("Ya existe un plugin o una construcción con ese identificador".into());}
             let id=tx.query_row("INSERT INTO plugin_boss_jobs(chat_id,chat_epoch,bot_id,request_key,plugin_id,origin,objective) VALUES(?1,?2,?3,?4,?5,?6,?7) RETURNING id",
                 params![chat.conversation_id,chat.epoch,chat.bot_id,key,plugin,origin,objective],|row|row.get(0))?;
+            notices::subscribe(&tx,id,&chat,false)?;
             tx.commit()?;
             Ok(id)
         })?;
@@ -757,27 +776,42 @@ fn finish_job(
 }
 
 pub(crate) fn worker(controller: Controller, wake: std::sync::mpsc::Receiver<()>) {
-    while wake.recv().is_ok() {
-        while !controller.0.stopping.load(Ordering::Acquire) {
-            // Un aviso de arranque o duplicado no debe bloquear una creación manual.
-            // La reserva atómica se mantiene después de obtener la exclusión.
-            let pending = controller.0.store.0.with_connection(|c| {
-                Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM plugin_boss_jobs WHERE status='queued')",
-                    [],
-                    |row| row.get::<_, bool>(0),
-                )?)
+    while !controller.0.stopping.load(Ordering::Acquire) {
+        let retry = notices::flush(&controller).is_err();
+        if let Ok(mut error) = controller.0.delivery_error.lock() {
+            *error = retry.then(|| {
+                "El aviso de Ca2Web Boss está pendiente. Se reintentará automáticamente.".into()
             });
-            if !matches!(pending, Ok(true)) {
-                break;
-            }
-            let Ok(_execution) = controller.0.script_execution.lock() else {
+        }
+        // Un aviso de arranque o duplicado no debe bloquear una creación manual.
+        // La reserva atómica se mantiene después de obtener la exclusión.
+        let pending = controller.0.store.0.with_connection(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM plugin_boss_jobs WHERE status='queued')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?)
+        });
+        if !matches!(pending, Ok(true)) {
+            if retry || pending.is_err() {
+                if matches!(
+                    wake.recv_timeout(std::time::Duration::from_secs(5)),
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+                ) {
+                    return;
+                }
+            } else if wake.recv().is_err() {
                 return;
-            };
-            if controller.0.stopping.load(Ordering::Acquire) {
-                return;
             }
-            let claimed = controller.0.store.0.with_connection(|c| {
+            continue;
+        }
+        let Ok(_execution) = controller.0.script_execution.lock() else {
+            return;
+        };
+        if controller.0.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let claimed = controller.0.store.0.with_connection(|c| {
                 let mut query = c.prepare(
                     "UPDATE plugin_boss_jobs SET status='running' WHERE id=(
                          SELECT id FROM plugin_boss_jobs WHERE status='queued' ORDER BY id LIMIT 1
@@ -796,35 +830,39 @@ pub(crate) fn worker(controller: Controller, wake: std::sync::mpsc::Receiver<()>
                 };
                 Ok(Some((row.get::<_,i64>(0)?,source,row.get::<_,String>(7)?,objective)))
             });
-            let Ok(Some((job, source, plugin, objective))) = claimed else {
-                break;
-            };
-            let outcome = (|| {
-                source.validate(&controller)?;
-                let result = controller.build_with_boss(&plugin, &objective, Some(&source))?;
-                source.validate(&controller)?;
-                controller.persist_boss(&plugin, result, Some(job))
-            })();
-            if outcome.is_err() {
-                let (status, detail) = if controller.0.stopping.load(Ordering::Acquire) {
-                    ("interrupted", "La construcción se interrumpió.")
-                } else if source.validate(&controller).is_err() {
-                    (
-                        "blocked",
-                        "El origen de la solicitud cambió o ya no autoriza esa construcción.",
-                    )
-                } else {
-                    (
-                        "failed",
-                        "No se completó la construcción. Consulta las trazas de Ca2Web Boss.",
-                    )
-                };
-                let _ = controller
-                    .0
-                    .store
-                    .0
-                    .with_connection(|c| finish_job(c, job, status, detail, None));
+        let Ok(Some((job, source, plugin, objective))) = claimed else {
+            if wake.recv_timeout(std::time::Duration::from_secs(5))
+                == Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+            {
+                return;
             }
+            continue;
+        };
+        let outcome = (|| {
+            source.validate(&controller)?;
+            let result = controller.build_with_boss(&plugin, &objective, Some(&source))?;
+            source.validate(&controller)?;
+            controller.persist_boss(&plugin, result, Some(job))
+        })();
+        if outcome.is_err() {
+            let (status, detail) = if controller.0.stopping.load(Ordering::Acquire) {
+                ("interrupted", "La construcción se interrumpió.")
+            } else if source.validate(&controller).is_err() {
+                (
+                    "blocked",
+                    "El origen de la solicitud cambió o ya no autoriza esa construcción.",
+                )
+            } else {
+                (
+                    "failed",
+                    "No se completó la construcción. Consulta las trazas de Ca2Web Boss.",
+                )
+            };
+            let _ = controller
+                .0
+                .store
+                .0
+                .with_connection(|c| finish_job(c, job, status, detail, None));
         }
     }
 }

@@ -56,7 +56,7 @@ impl Worker {
             while !thread_stopping.load(Ordering::Acquire) {
                 let recovery = if recovering { thread_receiver.0.store.recover().and_then(|()|crate::notices::Store(thread_receiver.0.store.0.clone()).recover()) } else { Ok(()) };
                 let result = recovery.and_then(|()| step(&thread_receiver, Some(&events), &|settings, prompt, update| {
-                    if update.state==State::Completed
+                    if update.state==State::Completed && !matches!(update.kind,Kind::BossResult(_))
                         && let Some(factory)=completion.as_ref()
                         && let Some(plan)=factory(update,&thread_stopping)? {
                         let helper=helper.as_ref().ok_or("Helper de continuación ausente")?;
@@ -158,7 +158,7 @@ fn step(
         return Ok(true);
     };
     let mut duration_ms = None;
-    let (text, failure) = if update.needs_model() {
+    let (text, failure) = {
         match prompt(&update, &context)
             .and_then(|prompt| {
                 let settings = employees::runtime_settings_by_id(&receiver.0.store.0, &bot.id)?;
@@ -169,16 +169,11 @@ fn step(
                     Some(i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX));
                 result
             })
-            .and_then(|text| validate_rendered(&text))
+            .and_then(|text| update.validated_message(&text))
         {
             Ok(text) => (text, None),
-            Err(_) => (
-                update.explanation_unavailable_message(),
-                Some("render_failed"),
-            ),
+            Err(_) => (update.routine_message(), Some("render_failed")),
         }
-    } else {
-        (update.routine_message(), None)
     };
     let closing = !*receiver
         .0

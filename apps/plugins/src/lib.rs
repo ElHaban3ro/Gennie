@@ -89,6 +89,14 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         version: 15,
         sql: include_str!("../migrations/0015_boss_chat.sql"),
     },
+    Migration {
+        version: 16,
+        sql: include_str!("../migrations/0016_boss_notices.sql"),
+    },
+    Migration {
+        version: 17,
+        sql: include_str!("../migrations/0017_boss_monitoring.sql"),
+    },
 ];
 pub use script_tools::script_tools;
 pub use store::{BuildEvent, Job};
@@ -129,6 +137,15 @@ pub trait BuildJournal: Send + Sync {
     fn target(&self, conversation: i64) -> Result<gennie_llm::delegation::Origin>;
     /// Acuse del inbox del bot, idempotente; nunca entrega directamente a la UI.
     fn deliver(&self, update: &gennie_llm::delegation::Update) -> Result<()>;
+    /// Solo para un seguimiento pedido al preparar el Encargo desde el chat.
+    fn start_monitoring(
+        &self,
+        _plugins: &Controller,
+        _job: i64,
+        _origin: &gennie_llm::delegation::Origin,
+    ) -> Result<bool> {
+        Ok(false)
+    }
     /// Lectura de mensajes confirmados; ausencia no autoriza mostrar texto del helper.
     fn messages(
         &self,

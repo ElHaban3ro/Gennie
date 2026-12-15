@@ -1295,6 +1295,14 @@ fn assignment_commit_refreshes_snapshot_and_survives_reopen_without_provider() {
     reopened.close().unwrap();
 }
 
+// Fuerza la alternativa local de Gennie sin lanzar un proveedor en las pruebas de composición.
+fn prevent_delegation_inference(db: &Database) {
+    db.with_connection(|c|{
+        c.execute_batch("CREATE TRIGGER prevent_delegation_inference BEFORE UPDATE OF render_attempted_at ON llm_delegation_updates BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
+        Ok(())
+    }).unwrap();
+}
+
 #[test]
 fn plugin_origin_comes_from_the_emitting_turn_not_the_active_or_selected_chat() {
     use gennie_plugins::BuildJournal;
@@ -1309,6 +1317,8 @@ fn plugin_origin_comes_from_the_emitting_turn_not_the_active_or_selected_chat() 
     ));
     llm.start(&backend.state).unwrap();
     let journal = PluginJournal {
+        assignments: backend.assignments.clone(),
+        executions: Default::default(),
         db: backend.state.db.clone(),
         invocation: invocation.clone(),
         llm: llm.clone(),
@@ -1333,6 +1343,7 @@ fn plugin_origin_comes_from_the_emitting_turn_not_the_active_or_selected_chat() 
         kind: gennie_llm::delegation::Kind::Status,
         detail: "Avance PRIVADO del primer trabajo".into(),
     };
+    prevent_delegation_inference(&backend.state.db);
     journal.deliver(&update).unwrap();
     for _ in 0..200 {
         let delivered:bool=backend.state.db.with_connection(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM presence_delegation_messages WHERE event_key='plugin-origin-test:1')",[],|r|r.get(0))?)).unwrap();
@@ -1345,7 +1356,7 @@ fn plugin_origin_comes_from_the_emitting_turn_not_the_active_or_selected_chat() 
     assert_eq!(history.active_id.unwrap().to_string(), second);
     assert_eq!(
         history.selected_messages.last().unwrap().text,
-        "He delegado la preparación del plugin. Te informaré cuando haya un resultado o necesite tu intervención."
+        "Ya tengo tu solicitud en cola. Te aviso por aquí cuando tenga el resultado."
     );
     assert_eq!(
         history.selected_messages.last().unwrap().speaker,
@@ -1677,6 +1688,7 @@ fn plugin_outbox_reaches_bot_and_origin_history_after_restart_without_inference(
     let fixture = Fixture::new();
     fixture.seed_selection();
     let mut backend = fixture.open();
+    prevent_delegation_inference(&backend.state.db);
     let first = append_conversation(&backend, "outbox-first", "Solicitud de plugin");
     let second = append_conversation(&backend, "outbox-second", "OTHER_SESSION_PRIVATE");
     let target = gennie_presence::delegation::origin(&backend.state.db, first.parse().unwrap())
@@ -2676,13 +2688,23 @@ fn boss_queues_one_job_per_authorized_assignment_source_and_revision() {
     fixture.seed_selection();
     let db = Database::open(&fixture.config.database_path, 500).unwrap();
     db.with_connection(|c| {
-        c.execute("UPDATE modules SET active=1 WHERE name='plugins'", [])?;
+        c.execute(
+            "UPDATE modules SET active=1 WHERE name IN ('plugins','llm','browser')",
+            [],
+        )?;
         Ok(())
     })
     .unwrap();
     db.close().unwrap();
     // La ruta histórica de la fixture permite comprobar la cola sin iniciar Codex.
     let mut backend = fixture.open();
+    prevent_delegation_inference(&backend.state.db);
+    let chat: i64 = append_conversation(&backend, "assignment-origin", "Preparar")
+        .parse()
+        .unwrap();
+    let origin = gennie_presence::delegation::origin(&backend.state.db, chat)
+        .unwrap()
+        .unwrap();
     let mut profile = gennie_employees::load_by_id(&backend.state.db, "ca2web_boss").unwrap();
     assert_eq!(profile.name, "Ca2Web Boss");
     assert!(profile.enabled);
@@ -2699,6 +2721,16 @@ fn boss_queues_one_job_per_authorized_assignment_source_and_revision() {
         super::boss_assignment_source(&record, 0).unwrap().origin,
         "https://example.test"
     );
+    let mut timed = record.clone();
+    timed.document.monitoring=Some(serde_json::from_value(json!({
+        "version":"v1","source":{"name":"Tablero","scope":"Lectura","identity_field":"id","arguments":{}},
+        "conditions":[{"kind":"deadline","due_at_field":"fecha","status_field":"estado","pending_value":"abierta"}],
+        "options":["record"],"destination":"activity","share_with_guide":[]
+    })).unwrap());
+    let objective = super::boss_assignment_source(&timed, 0).unwrap().objective;
+    assert!(objective.contains("estado debe valer exactamente \"abierta\""));
+    assert!(objective.contains("{\"date\":\"AAAA-MM-DD\"}"));
+    assert!(objective.contains("America/Bogota"));
     let records = backend.assignments.clone();
     backend
         .plugins
@@ -2710,12 +2742,13 @@ fn boss_queues_one_job_per_authorized_assignment_source_and_revision() {
             Ok(())
         }))
         .unwrap();
-    assert!(super::prepare_boss_assignment(&backend.plugins, &record).is_err());
+    assert!(super::prepare_boss_assignment(&backend.plugins, &record, Some(&origin)).is_err());
 
     profile.enabled = true;
     gennie_employees::save(&backend.state.db, &profile).unwrap();
-    let first = super::prepare_boss_assignment(&backend.plugins, &record).unwrap();
-    let repeated = super::prepare_boss_assignment(&backend.plugins, &record).unwrap();
+    let first = super::prepare_boss_assignment(&backend.plugins, &record, Some(&origin)).unwrap();
+    let repeated =
+        super::prepare_boss_assignment(&backend.plugins, &record, Some(&origin)).unwrap();
     assert_eq!(first, repeated);
     assert_eq!(first["jobs"][0]["status"], "queued");
     assert_eq!(first["jobs"][0]["assignment_id"], record.id);
@@ -2727,7 +2760,8 @@ fn boss_queues_one_job_per_authorized_assignment_source_and_revision() {
         .assignments
         .update(record.id, record.revision, changed)
         .unwrap();
-    assert!(super::prepare_boss_assignment(&backend.plugins, &changed).is_err());
+    assert!(super::prepare_boss_assignment(&backend.plugins, &changed, Some(&origin)).is_err());
+    append_conversation(&backend, "assignment-other", "Otro chat");
     backend.close().unwrap();
     let helper = std::env::current_exe().unwrap();
     let mut current = Backend::open_backend(
@@ -2753,6 +2787,27 @@ fn boss_queues_one_job_per_authorized_assignment_source_and_revision() {
             .unwrap()["scripts"],
         json!([])
     );
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let notices=current.state.db.with_connection(|c| Ok(c.query_row(
+            "SELECT count(*),max(h.conversation_id),max(h.text) FROM presence_delegation_messages d JOIN presence_history h ON h.id=d.message_id WHERE d.source_id='ca2web_boss' AND d.job_id=?1 AND h.speaker='assistant'",
+            [job],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,Option<String>>(2)?)))?)).unwrap();
+        if notices.0 > 0 {
+            assert_eq!((notices.0, notices.1), (1, Some(chat)));
+            let message = notices.2.unwrap();
+            assert!(
+                message.contains("me impidió terminar")
+                    && !message.contains("Trabajo")
+                    && !message.contains("example.test")
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "El Boss terminó sin avisar al asistente"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     current.close().unwrap();
 }
 

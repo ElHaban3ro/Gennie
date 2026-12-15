@@ -487,6 +487,7 @@ fn script_tools_chat_boss_job_is_idempotent_and_rechecks_the_chat_before_plannin
 
     // La fixture histórica conserva la cola sin arrancar al planificador.
     let mut backend = fixture.open();
+    prevent_delegation_inference(&backend.state.db);
     append_conversation(&backend, "job-first", "Preparar");
     *backend.test_invocation.lock().unwrap() = Some("job-first".into());
     let tools = gennie_plugins::script_tools(backend.plugins.clone());
@@ -576,7 +577,8 @@ fn script_tools_activate_only_the_verified_function_of_a_partial_plugin_from_cha
     // Simula el recibo previo del Boss. La fecha futura evita entregas del bot.
     let generation = json!({"builder":"ca2web_boss","check":{"status":"partial"},"planning_activity":["PRIVATE"],
         "functions":[{"name":"read","included":true,"check":{"status":"match"}},
-        {"name":"edit","included":true,"check":{"status":"inconclusive"}}]});
+        {"name":"edit","included":true,"check":{"status":"inconclusive"}},
+        {"name":"track","included":true,"check":{"status":"match"}}]});
     backend
         .state
         .db
@@ -597,6 +599,22 @@ fn script_tools_activate_only_the_verified_function_of_a_partial_plugin_from_cha
     assert!(!detail.to_string().contains("PRIVATE"));
     assert_eq!(functions[0]["verified"], true);
     assert_eq!(functions[1]["verified"], false);
+    assert_eq!(functions[2]["verified"], false);
+    let mut replayed = generation.clone();
+    replayed["functions"][2]["monitoring_replayed"] = json!(true);
+    backend
+        .state
+        .db
+        .with_connection(|c| {
+            c.execute(
+                "UPDATE plugin_scripts SET generation=?1 WHERE id='demo'",
+                [replayed.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let catalogue = backend.plugins.script_catalogue(&["demo".into()]).unwrap();
+    assert_eq!(catalogue[0]["functions"][2]["verified"], true);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -647,4 +665,227 @@ fn script_tools_activate_only_the_verified_function_of_a_partial_plugin_from_cha
         json!([])
     );
     backend.close().unwrap();
+}
+
+#[test]
+fn boss_inconclusive_result_survives_restart_without_duplicates_or_redirects() {
+    let fixture = Fixture::new();
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute(
+            "UPDATE modules SET active=1 WHERE name IN ('llm','plugins','browser')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let mut backend = fixture.open();
+    prevent_delegation_inference(&backend.state.db);
+    let original: i64 = append_conversation(&backend, "boss-saved", "Preparar")
+        .parse()
+        .unwrap();
+    let tools = gennie_plugins::script_tools(backend.plugins.clone());
+    let build = tools
+        .iter()
+        .find(|t| t.definition["name"] == "plugin_script_build")
+        .unwrap();
+    for (thread, plugin) in [("boss-saved", "tasks"), ("boss-expired", "notes")] {
+        if plugin == "notes" {
+            append_conversation(&backend, thread, "Otra solicitud");
+        }
+        *backend.test_invocation.lock().unwrap() = Some(thread.into());
+        let input = json!({"plugin_id":plugin,"origin":"https://example.test","request_key":"first","objective":"Consultar listas"});
+        (build.call)(input, Default::default()).unwrap();
+    }
+    drop(tools);
+    backend.state.db.with_connection(|c|{
+        c.execute("UPDATE plugin_boss_jobs SET status='saved',generation=?1",[json!({"check":{"status":"inconclusive"}}).to_string()])?;
+        c.execute("UPDATE presence_conversations SET delivery_epoch=delivery_epoch+1 WHERE provider_thread_id='boss-expired'",[])?;
+        Ok(())
+    }).unwrap();
+    backend.close().unwrap();
+    drop(backend);
+    for pass in 0..2 {
+        let mut current = Backend::open_backend(
+            fixture.config.clone(),
+            std::env::current_exe().unwrap().to_str().unwrap(),
+            gennie_config::Secrets::default(),
+            false,
+            false,
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let done = current
+                .state
+                .db
+                .with_connection(|c| {
+                    Ok(c.query_row(
+                        "SELECT (SELECT count(*) FROM plugin_boss_notices WHERE accepted=1)=2
+                AND (SELECT count(*) FROM llm_delegation_updates WHERE state='discarded')=1
+                AND (SELECT count(*) FROM llm_delegation_updates WHERE state='delivered')=1",
+                        [],
+                        |r| r.get::<_, bool>(0),
+                    )?)
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        current.state.db.with_connection(|c|{
+            let (count,chat,text)=c.query_row("SELECT count(*),max(h.conversation_id),max(h.text) FROM presence_history h JOIN presence_delegation_messages d ON d.message_id=h.id WHERE d.source_id='ca2web_boss'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?)))?;
+            assert_eq!((count,chat),(1,original));
+            assert!(text.contains("todavía no pude comprobar") && !text.contains("Trabajo") && !text.contains("example.test"));
+            // Simula pérdida de la confirmación después de que el bot aceptase el evento.
+            if pass==0 {c.execute("UPDATE plugin_boss_notices SET accepted=0",[])?;}
+            Ok(())
+        }).unwrap();
+        current.close().unwrap();
+    }
+}
+
+#[test]
+fn boss_verified_monitoring_resumes_only_the_requested_chat() {
+    check_monitoring_request(true);
+}
+
+#[test]
+fn boss_verified_preparation_does_not_schedule_without_permission() {
+    check_monitoring_request(false);
+}
+
+fn check_monitoring_request(activate: bool) {
+    let fixture = Fixture::new();
+    // Preparar la cola sin iniciar el constructor externo.
+    fixture.seed_selection();
+    let db = Database::open(&fixture.config.database_path, 500).unwrap();
+    db.with_connection(|c| {
+        c.execute(
+            "UPDATE modules SET active=1 WHERE name IN ('llm','plugins','browser','assignments')",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.close().unwrap();
+    let mut backend = fixture.open();
+    backend
+        .plugins
+        .configure_boss_assignments(Arc::new(|_| Ok(())))
+        .unwrap();
+    prevent_delegation_inference(&backend.state.db);
+    let chat = append_conversation(&backend, "watch", "Seguir y avisar")
+        .parse()
+        .unwrap();
+    let origin = gennie_presence::delegation::origin(&backend.state.db, chat)
+        .unwrap()
+        .unwrap();
+    let record=backend.assignments.create("watch",serde_json::from_value(json!({
+        "title":"Prueba","description":"Seguir las tareas y avisar","kind":"goal","priority":"normal","status":"active","timezone":"Etc/UTC",
+        "preparation":{"interval_minutes":10,"rationale":"Avisar de plazos","steps":[]},
+        "applications":[{"name":"Tablero","kind":"web","url":"https://example.test/list"}],
+        "authorization":{"scope":"Leer","allowed_routes":["web"]},
+        "monitoring":{"version":"v1","source":{"name":"Tablero","scope":"Leer","identity_field":"id","arguments":{}},
+        "conditions":[{"kind":"deadline","due_at_field":"due_at","status_field":"status","pending_value":"pending","notify_before_minutes":60}],
+        "options":["record","notify_template"],"destination":"chat","share_with_guide":[]}
+    })).unwrap()).unwrap();
+    let prepared =
+        super::super::prepare_boss_assignment(&backend.plugins, &record, Some(&origin)).unwrap();
+    assert_eq!(prepared["activation_pending"], false);
+    let scheduled =
+        super::super::prepare_boss_request(&backend.plugins, &record, Some(&origin), activate)
+            .unwrap();
+    assert_eq!(scheduled["activation_pending"], activate);
+    assert_eq!(scheduled["jobs"], prepared["jobs"]);
+    let job = scheduled["jobs"][0]["job_id"].as_i64().unwrap();
+    let plugin = scheduled["jobs"][0]["plugin_id"].as_str().unwrap();
+    let generation=json!({"builder":"ca2web_boss","check":{"status":"match"},"functions":[{"name":"read","included":true,"check":{"status":"match"},"monitoring_replayed":true}]}).to_string();
+    let bundle=json!({"format":"lab-js-v1","id":plugin,"origin":"https://example.test","name":"Tablero","description":"Leer tareas","functions":[{"name":"read","description":"Leer","parameters":{},"monitoring":{"identity_field":"id","fields":["id","due_at","status"]},"source":"return {items:[],complete:true};"}]}).to_string();
+    backend
+        .state
+        .db
+        .with_connection(|c| {
+            c.execute(
+                "INSERT INTO plugin_scripts(id,revision,bundle,generation) VALUES(?1,1,?2,?3)",
+                (&plugin, &bundle, &generation),
+            )?;
+            c.execute(
+                "UPDATE plugin_boss_jobs SET status='saved',generation=?1 WHERE id=?2",
+                (&generation, job),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    append_conversation(&backend, "other-watch", "Otra consulta");
+    backend.close().unwrap();
+    let mut current = Backend::open_backend(
+        fixture.config.clone(),
+        std::env::current_exe().unwrap().to_str().unwrap(),
+        gennie_config::Secrets::default(),
+        false,
+        false,
+    )
+    .unwrap();
+    let end = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let policies = current.assignments.execution_policies(record.id).unwrap();
+        if !activate {
+            let delivered=current.state.db.with_connection(|c|Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM presence_history WHERE conversation_id=?1 AND text LIKE '%Dejé la programación como estaba%')",
+                [chat],|r|r.get::<_,bool>(0))?)).unwrap();
+            if delivered {
+                assert_eq!(policies["policies"], json!([]));
+                assert!(
+                    current
+                        .assignments
+                        .get(record.id)
+                        .unwrap()
+                        .document
+                        .method
+                        .is_none()
+                );
+                break;
+            }
+        } else if !policies["policies"].as_array().unwrap().is_empty() {
+            let p = &policies["policies"][0];
+            assert_eq!(p["enabled"], true);
+            assert_eq!(p["current"], true);
+            assert_eq!(p["configuration"]["delivery"]["conversation_id"], chat);
+            assert_eq!(p["configuration"]["target"]["plugin_id"], plugin);
+            assert_eq!(p["configuration"]["trigger"], "preparation");
+            let delivered=current.state.db.with_connection(|c|Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM presence_history WHERE conversation_id=?1 AND text LIKE '%seguimiento activo%')",
+                [chat],|r|r.get::<_,bool>(0))?)).unwrap();
+            if delivered {
+                let controller = current.execution_control.as_ref().unwrap();
+                controller.request(json!({"action":"pause","policy_id":p["id"],"expected_revision":p["revision"]})).unwrap();
+                assert!(
+                    !super::super::boss_monitoring::activate(
+                        &current.state.db,
+                        &current.assignments,
+                        &current.plugins,
+                        controller.clone(),
+                        job,
+                        &origin
+                    )
+                    .unwrap()
+                );
+                let after = current.assignments.execution_policies(record.id).unwrap();
+                assert_eq!(after["policies"][0]["enabled"], false);
+                assert_eq!(after["policies"].as_array().unwrap().len(), 1);
+                break;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < end,
+            "Sin programación {policies}"
+        );
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    current.close().unwrap();
 }

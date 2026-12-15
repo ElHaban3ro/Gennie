@@ -139,6 +139,7 @@ fn delivered_progress_emits_speech_once_after_commit() {
     update.state = State::Queued;
     update.kind = Kind::Status;
     let (sender, events) = std::sync::mpsc::channel();
+    fixture_receiver.0.store.0.with_connection(|c|{c.execute_batch("CREATE TRIGGER no_inference BEFORE UPDATE OF render_attempted_at ON llm_delegation_updates BEGIN SELECT RAISE(ABORT,'fixture'); END")?;Ok(())}).unwrap();
     let mut worker = Worker::start(
         fixture_receiver.0.store.0.clone(),
         Some(journal.clone()),
@@ -219,13 +220,13 @@ fn failed_progress_mediation_never_delivers_the_constructor_report() {
     worker::test_step(&receiver, &|_, _| Err("fallo ficticio".into())).unwrap();
     let delivered = messages(&receiver);
     assert_eq!(delivered.len(), 1);
-    assert!(delivered[0].contains("No pude preparar el detalle"));
+    assert_eq!(delivered[0], update.routine_message());
     assert!(!delivered[0].contains("PRIVATE_HELPER_DETAIL"));
     assert_eq!(state(&receiver, &update.event_key), "delivered");
 }
 
 #[test]
-fn routine_bot_status_does_not_forward_helper_text_or_consume_inference() {
+fn routine_bot_status_uses_assistant_without_forwarding_helper_text() {
     let (receiver, journal, update) = fixture();
     let mut update = update;
     update.state = State::Queued;
@@ -233,11 +234,11 @@ fn routine_bot_status_does_not_forward_helper_text_or_consume_inference() {
     receiver.accept(&update).unwrap();
     receiver.accept(&update).unwrap();
     worker::test_step(&receiver, &|_, _| {
-        panic!("Un avance rutinario no consume inferencia")
+        Ok(r#"{"message":"Ya me puse con tu pedido."}"#.into())
     })
     .unwrap();
     assert_eq!(state(&receiver, &update.event_key), "delivered");
-    assert_eq!(messages(&receiver), vec![update.routine_message()]);
+    assert_eq!(messages(&receiver), vec!["Ya me puse con tu pedido."]);
     assert_eq!(journal.commits.load(Ordering::Acquire), 1);
     receiver.accept(&update).unwrap();
     assert!(!worker::test_step(&receiver, &|_, _| panic!()).unwrap());
@@ -290,8 +291,11 @@ fn latest_update_supersedes_progress_even_when_arriving_during_render() {
     .unwrap();
     assert_eq!(state(&receiver, &update.event_key), "superseded");
     assert!(messages(&receiver).is_empty());
-    worker::test_step(&receiver, &|_, _| panic!()).unwrap();
-    assert_eq!(messages(&receiver), vec![next.routine_message()]);
+    worker::test_step(&receiver, &|_, _| {
+        Ok(r#"{"message":"Ya cancelé lo que me pediste."}"#.into())
+    })
+    .unwrap();
+    assert_eq!(messages(&receiver), vec!["Ya cancelé lo que me pediste."]);
 }
 #[test]
 fn removed_origin_is_discarded_before_inference_or_after_render() {
@@ -354,8 +358,8 @@ fn recovery_or_invalid_model_output_uses_bot_fallback_without_forwarding_observa
     })
     .unwrap();
     assert!(!messages(&receiver)[0].contains("PRIVATE_HELPER_DETAIL"));
-    assert!(messages(&receiver)[0].contains("No pude preparar el detalle"));
-    assert!(messages(&receiver)[0].contains("estado del trabajo"));
+    assert_eq!(messages(&receiver)[0], update.routine_message());
+    assert!(!messages(&receiver)[0].contains("PRIVATE_HELPER_DETAIL"));
     assert!(!messages(&receiver)[0].contains("puedes consultarlo en Plugins"));
     update.event_key = "plugin-build:2".into();
     update.sequence = 2;
@@ -363,7 +367,7 @@ fn recovery_or_invalid_model_output_uses_bot_fallback_without_forwarding_observa
     worker::test_step(&receiver, &|_, _| Ok("formato inválido".into())).unwrap();
     assert_eq!(messages(&receiver).len(), 2);
     assert!(!messages(&receiver)[1].contains("formato inválido"));
-    assert!(messages(&receiver)[1].contains("estado del trabajo"));
+    assert_eq!(messages(&receiver)[1], update.routine_message());
     assert!(!messages(&receiver)[1].contains("puedes consultarlo en Plugins"));
 }
 #[test]
@@ -431,8 +435,8 @@ fn failed_render_reservation_prevents_inference_and_keeps_a_bot_fallback() {
     })
     .unwrap();
     assert_eq!(messages(&receiver).len(), 1);
-    assert!(messages(&receiver)[0].contains("No pude preparar el detalle"));
-    assert!(messages(&receiver)[0].contains("estado del trabajo"));
+    assert_eq!(messages(&receiver)[0], update.routine_message());
+    assert!(!messages(&receiver)[0].contains("PRIVATE_HELPER_DETAIL"));
     assert!(!messages(&receiver)[0].contains("puedes consultarlo en Plugins"));
     receiver
         .0
@@ -504,8 +508,8 @@ fn reopening_recovers_interrupted_work_or_reuses_ready_output_without_another_re
         if ready {
             assert_eq!(messages(&receiver)[0], "Mensaje ya preparado por el bot");
         } else {
-            assert!(messages(&receiver)[0].contains("No pude preparar el detalle"));
-            assert!(messages(&receiver)[0].contains("estado del trabajo"));
+            assert_eq!(messages(&receiver)[0], update.routine_message());
+            assert!(!messages(&receiver)[0].contains("PRIVATE_HELPER_DETAIL"));
             assert!(!messages(&receiver)[0].contains("puedes consultarlo en Plugins"));
         }
         assert!(!worker::test_step(&receiver, &|_, _| panic!()).unwrap());
@@ -519,7 +523,7 @@ fn routine_message_is_the_assistant_text_without_plugin_sender() {
     let (_, _, update) = fixture();
     assert_eq!(
         update.routine_message(),
-        "La preparación del plugin está en curso."
+        "Sigo trabajando en lo que me pediste. Te aviso cuando termine."
     );
 }
 
@@ -534,4 +538,96 @@ fn browser_wait_and_repeated_failure_report_fixed_causes_without_private_detail(
     assert!(update.routine_message().contains("falló repetidamente"));
     update.detail = "dato privado arbitrario".into();
     assert!(!update.routine_message().contains("dato privado"));
+}
+
+#[test]
+fn boss_results_use_the_assistant_inbox_without_running_completion_tools() {
+    for result in [
+        BossResult::Verified,
+        BossResult::MonitoringActive,
+        BossResult::MonitoringPending,
+        BossResult::Inconclusive,
+        BossResult::Partial,
+        BossResult::Blocked,
+        BossResult::Failed,
+        BossResult::Interrupted,
+    ] {
+        let (receiver, _, mut update) = fixture();
+        update.kind = Kind::BossResult(result);
+        update.state = result.state();
+        assert!(receiver.accept(&update).is_err());
+        update.source_id = "ca2web_boss".into();
+        receiver.accept(&update).unwrap();
+        let calls = AtomicU64::new(0);
+        worker::test_step(&receiver, &|_, input| {
+            calls.fetch_add(1, Ordering::AcqRel);
+            let facts: serde_json::Value = serde_json::from_str(input)?;
+            assert_eq!(facts["result"], serde_json::json!(result));
+            Err("Modelo de prueba sin conexión".into())
+        })
+        .unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        let texts = messages(&receiver);
+        assert_eq!(texts.len(), 1);
+        assert_eq!(texts[0], update.routine_message());
+        assert!(!texts[0].contains(" · ") && !texts[0].contains("plugin"));
+        assert!(!texts[0].contains("PRIVATE_HELPER_DETAIL"));
+    }
+}
+
+#[test]
+fn boss_uses_assistant_context_and_rejects_technical_delivery() {
+    for valid in [true, false] {
+        let (receiver, _, mut update) = fixture();
+        update.source_id = "ca2web_boss".into();
+        update.kind = Kind::BossResult(BossResult::Verified);
+        update.state = State::Completed;
+        update.display_name = "Encargo 3 · www.example.test".into();
+        receiver.accept(&update).unwrap();
+        let called = AtomicU64::new(0);
+        let answer = "Ya comprobé que puedo leer tus tareas. Dejé el seguimiento sin activar.";
+        worker::test_step(&receiver,&|_,input|{
+            called.fetch_add(1,Ordering::AcqRel);
+            assert!(input.contains("Petición del chat de origen"));
+            assert!(!input.contains("PRIVATE_HELPER_DETAIL"));
+            assert!(!input.contains("Encargo 3"));
+            Ok(serde_json::json!({"message":if valid {answer}else{"Encargo 3 · www.example.test · Trabajo 3. El plugin se guardó."}}).to_string())
+        }).unwrap();
+        assert_eq!(called.load(Ordering::Acquire), 1);
+        let texts = messages(&receiver);
+        assert_eq!(texts.len(), 1);
+        if valid {
+            assert_eq!(texts[0], answer);
+        }
+        assert!(
+            !texts[0].contains("Trabajo 3")
+                && !texts[0].contains("www.")
+                && !texts[0].contains("Encargo 3")
+        );
+    }
+}
+
+#[test]
+fn recovered_boss_notice_never_relays_a_stale_technical_message() {
+    let (receiver, _, mut update) = fixture();
+    update.kind = Kind::BossResult(BossResult::Verified);
+    update.state = State::Completed;
+    update.source_id = "ca2web_boss".into();
+    update.display_name = "Encargo 3 · www.example.test".into();
+    assert!(!update.conversational("Ya activé el seguimiento y te avisaré por aquí."));
+    receiver.accept(&update).unwrap();
+    receiver.0.store.next().unwrap();
+    receiver
+        .0
+        .store
+        .ready(
+            &update,
+            "Encargo 3 · www.example.test · Trabajo 3. El plugin se guardó.",
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+    worker::test_step(&receiver, &|_, _| panic!("No repetir la redacción")).unwrap();
+    assert_eq!(messages(&receiver), vec![update.routine_message()]);
 }

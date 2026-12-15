@@ -43,7 +43,7 @@ pub fn script_tools(controller: Controller) -> Vec<ContextTool> {
             }),
         },
         ContextTool {
-            definition: json!({"name":"plugin_script_build","description":"Encarga a Ca2Web Boss crear en segundo plano un plugin nuevo para este chat, sin crear un Encargo ni activar horarios. Solo por petición del usuario. Incluye todas las funciones solicitadas y sus restricciones en objective. Reutiliza request_key únicamente para la misma solicitud. origin es esquema y host sin ruta. Comunica el job_id y deja continuar la conversación.",
+            definition: json!({"name":"plugin_script_build","description":"Encarga a Ca2Web Boss crear en segundo plano un plugin nuevo para este chat, sin crear un Encargo ni activar horarios. Solo por petición del usuario. Incluye todas las funciones solicitadas y sus restricciones en objective. Reutiliza request_key únicamente para la misma solicitud. origin es esquema y host sin ruta. Cuenta qué estás preparando y deja continuar la conversación. Muestra el job_id solo si el usuario lo pide. El asistente recibirá el resultado en este chat al terminar.",
               "inputSchema":{"type":"object","properties":{"request_key":{"type":"string","minLength":1,"maxLength":200},"plugin_id":identifier,"origin":{"type":"string","maxLength":4000},"objective":{"type":"string","minLength":1,"maxLength":8000}},"required":["request_key","plugin_id","origin","objective"],"additionalProperties":false}}),
             call: Box::new(move |input, ctx| {
                 ctx.check()?;

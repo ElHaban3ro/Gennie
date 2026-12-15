@@ -615,12 +615,36 @@ fn proposal_tools(
     )
 }
 
+#[path = "boss_monitoring.rs"]
+mod boss_monitoring;
 struct PluginJournal {
+    assignments: gennie_assignments::Store,
+    executions: std::sync::Weak<Mutex<Option<gennie_assignments::execution::Controller>>>,
     db: Database,
     invocation: Arc<Mutex<Option<String>>>,
     llm: Arc<gennie_llm::LlmModule>,
 }
 impl gennie_plugins::BuildJournal for PluginJournal {
+    fn start_monitoring(
+        &self,
+        plugins: &gennie_plugins::Controller,
+        job: i64,
+        origin: &gennie_llm::delegation::Origin,
+    ) -> Result<bool> {
+        let Some(slot) = self.executions.upgrade() else {
+            return Ok(false);
+        };
+        let control = slot
+            .lock()
+            .map_err(|_| "Ejecutor inválido")?
+            .clone()
+            .ok_or("Ejecutor todavía no disponible")?;
+        // No enviar detalles de errores internos o del sitio al chat.
+        Ok(
+            boss_monitoring::activate(&self.db, &self.assignments, plugins, control, job, origin)
+                .unwrap_or(false),
+        )
+    }
     fn messages(
         &self,
         origin: &gennie_llm::delegation::Origin,
@@ -805,10 +829,15 @@ impl Backend {
         let provider_browser = browser.clone();
         let helper_db = state.db.clone();
         let helper_llm = llm.clone();
+        let chat_executions = Arc::new(std::sync::Mutex::new(
+            None::<gennie_assignments::execution::Controller>,
+        ));
         let plugins_module = gennie_plugins::PluginsModule::with_traces(
             state.db.clone(),
             browser.clone(),
             Arc::new(PluginJournal {
+                assignments: assignments.clone(),
+                executions: Arc::downgrade(&chat_executions),
                 db: state.db.clone(),
                 invocation: llm.invocation_context(),
                 llm: llm.clone(),
@@ -1041,9 +1070,6 @@ impl Backend {
         let telegram_control = telegram.controller(state.db.clone());
         modules.push(telegram);
         modules.push(proactivity);
-        let chat_executions = Arc::new(std::sync::Mutex::new(
-            None::<gennie_assignments::execution::Controller>,
-        ));
         if legacy_web {
             llm.configure_completion(crate::completions::factory(
                 state.db.clone(),
@@ -1105,21 +1131,27 @@ impl Backend {
             if active.contains("assignments") {
                 let scope_db = state.db.clone();
                 let scope_invocation = llm.invocation_context();
+                let full_origin = move || -> Result<Option<gennie_llm::delegation::Origin>> {
+                    let thread = scope_invocation
+                        .lock()
+                        .map_err(|_| "Contexto emisor inválido")?
+                        .clone();
+                    let Some(thread) = thread else {
+                        return Ok(None);
+                    };
+                    let id = history::conversation_for_thread(&scope_db, &thread)?;
+                    let origin = gennie_presence::delegation::origin(&scope_db, id)?
+                        .ok_or("La sesión ya no está disponible")?;
+                    Ok(Some(origin))
+                };
+                let assignment_origin = full_origin.clone();
                 let chat_origin: gennie_assignments::execution::chat::OriginProvider =
                     Arc::new(move || {
-                        let thread = scope_invocation
-                            .lock()
-                            .map_err(|_| "Contexto emisor inválido")?
-                            .clone();
-                        let Some(thread) = thread else {
-                            return Ok(None);
-                        };
-                        let id = history::conversation_for_thread(&scope_db, &thread)?;
-                        let origin = gennie_presence::delegation::origin(&scope_db, id)?
-                            .ok_or("La sesión ya no está disponible")?;
-                        Ok(Some(gennie_assignments::proposals::Origin {
-                            conversation_id: id,
-                            epoch: origin.epoch,
+                        Ok(assignment_origin()?.map(|origin| {
+                            gennie_assignments::proposals::Origin {
+                                conversation_id: origin.conversation_id,
+                                epoch: origin.epoch,
+                            }
                         }))
                     });
                 let notice_db = state.db.clone();
@@ -1159,20 +1191,20 @@ impl Backend {
                 {
                     let service = plugins.clone();
                     let records = assignments.clone();
-                    let origin = chat_origin.clone();
+
                     assignment_tools.push(gennie_mcp::Tool {
                         definition: serde_json::json!({
                             "name":"assignments_prepare",
-                            "description":"Envía a Ca2Web Boss la construcción de plugins para un Encargo web vigente cuando el usuario pidió prepararlo. El Boss planifica y delega cada función. Devuelve trabajos en segundo plano; guardar un plugin no vincula ni activa el Encargo. Continúa el chat sin hacer sondeo continuo.",
-                            "inputSchema":{"type":"object","properties":{"id":{"type":"integer","minimum":1},"expected_revision":{"type":"integer","minimum":1}},"required":["id","expected_revision"],"additionalProperties":false}
+                            "description":"Envía a Ca2Web Boss la construcción de plugins para un Encargo web vigente cuando el usuario pidió prepararlo. El Boss planifica y delega cada función. Usa activate_monitoring=true únicamente si el usuario pidió seguimiento periódico en este chat y autorizó la lectura. Al verificarse la fuente se vincula y activa una programación nueva. Omite el indicador para una simple preparación. El asistente recibirá el resultado en este chat al terminar. Continúa sin sondeo continuo.",
+                            "inputSchema":{"type":"object","properties":{"activate_monitoring":{"type":"boolean"},"id":{"type":"integer","minimum":1},"expected_revision":{"type":"integer","minimum":1}},"required":["id","expected_revision"],"additionalProperties":false}
                         }),
                         call: Box::new(move |input| {
-                            origin()?.ok_or("Falta el chat de origen del Encargo")?;
+                            let chat=full_origin()?.ok_or("Falta el chat de origen del Encargo")?;
                             let record = records.get(input["id"].as_i64().ok_or("Falta el Encargo")?)?;
                             if input["expected_revision"].as_u64() != Some(u64::from(record.revision)) {
                                 return Err("El Encargo cambió".into());
                             }
-                            prepare_boss_assignment(&service, &record)
+                            prepare_boss_request(&service, &record, Some(&chat), input["activate_monitoring"]==true)
                         }),
                     });
                     let service = plugins.clone();
@@ -1465,6 +1497,7 @@ impl Backend {
         *chat_executions
             .lock()
             .map_err(|_| "Estado del ejecutor inválido")? = backend.execution_control.clone();
+        backend.plugins.wake_boss();
         conversation_ready.store(true, std::sync::atomic::Ordering::Release);
         Ok(backend)
     }
@@ -2058,7 +2091,17 @@ impl Backend {
                     );
                 }
                 if !self.legacy_web {
-                    prepare_boss_assignment(&self.plugins, &record)?;
+                    let chat = self
+                        .snapshot
+                        .selected_id
+                        .as_deref()
+                        .map(str::parse)
+                        .transpose()?;
+                    let origin = chat
+                        .map(|id| gennie_presence::delegation::origin(&self.state.db, id))
+                        .transpose()?
+                        .flatten();
+                    prepare_boss_assignment(&self.plugins, &record, origin.as_ref())?;
                     self.snapshot.confirmation = Some(
                         "Construcción enviada a Ca2Web Boss. Consulta sus trazas en Empleados."
                             .into(),
@@ -2866,6 +2909,22 @@ fn boss_assignment_source(
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        for condition in &monitoring.conditions {
+            if let gennie_assignments::monitoring::Condition::Deadline {
+                due_at_field,
+                status_field,
+                pending_value,
+                ..
+            } = condition
+            {
+                let pending = serde_json::to_string(pending_value)?;
+                let _ = write!(
+                    objective,
+                    "\nPara los vencimientos, {status_field} debe valer exactamente {pending} en los elementos pendientes. En {due_at_field} devuelve null si no hay fecha, {{\"date\":\"AAAA-MM-DD\"}} para día completo, o fecha y hora ISO 8601 con la precisión observada. La hora sin desplazamiento se interpreta en {}. Consulta la ficha si el listado solo muestra fechas relativas.",
+                    record.document.timezone
+                );
+            }
+        }
     }
     Ok(gennie_plugins::BossAssignment {
         instance_id: record.instance_id.clone(),
@@ -2890,7 +2949,19 @@ fn boss_progress(job: &serde_json::Value) -> serde_json::Value {
 fn prepare_boss_assignment(
     plugins: &gennie_plugins::Controller,
     record: &gennie_assignments::Record,
+    chat: Option<&gennie_llm::delegation::Origin>,
 ) -> Result<serde_json::Value> {
+    prepare_boss_request(plugins, record, chat, false)
+}
+fn prepare_boss_request(
+    plugins: &gennie_plugins::Controller,
+    record: &gennie_assignments::Record,
+    chat: Option<&gennie_llm::delegation::Origin>,
+    activate: bool,
+) -> Result<serde_json::Value> {
+    if activate {
+        boss_monitoring::requested(record)?;
+    }
     let sources = record
         .document
         .applications
@@ -2904,9 +2975,15 @@ fn prepare_boss_assignment(
     }
     let jobs = sources
         .iter()
-        .map(|source| plugins.enqueue_boss(source).map(|job| boss_progress(&job)))
+        .map(|source| {
+            plugins
+                .enqueue_boss_with_monitoring(source, chat, activate)
+                .map(|job| boss_progress(&job))
+        })
         .collect::<Result<Vec<_>>>()?;
-    Ok(serde_json::json!({"builder":"ca2web_boss","jobs":jobs,"execution_enabled":false}))
+    Ok(
+        serde_json::json!({"builder":"ca2web_boss","jobs":jobs,"execution_enabled":false,"activation_pending":activate && jobs.iter().any(|j|j["status"]=="queued" || j["status"]=="running")}),
+    )
 }
 
 #[cfg(test)]
