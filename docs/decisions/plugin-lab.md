@@ -15,6 +15,8 @@ Con Plugins, Gennie Web y conversación activos, el asistente puede consultar la
 
 ## Ca2Web Boss en Gennie
 
+Al pedir una construcción desde el chat con `plugin_script_build` o `assignments_prepare`, el asistente recibe un aviso por trabajo al terminar. En la preparación desde la ficha del Encargo se usa el chat seleccionado si lo hay. El bot escribe en la conversación original aunque el usuario haya cambiado de chat. Distingue verificación completa, guardado inconcluso, resultado parcial, bloqueo, error e interrupción. El asistente redacta cada aviso con su perfil, el contexto de la conversación y el resultado confirmado por el backend. La redacción carece de herramientas y no repite la activación. Si falla o reproduce una ficha técnica, se usa una frase breve basada en el resultado. La entrega se incorpora al contexto de la siguiente intervención del usuario mediante el diario habitual. La preparación manual conserva el Encargo sin programar. Cuando el usuario pidió expresamente seguimiento en el chat, `assignments_prepare` admite `activate_monitoring=true`. El backend comprueba el resultado de la programación antes de redactar el aviso. Ver [continuación del seguimiento](assignment-execution.md#seguimiento-tras-ca2web-boss).
+
 La [verificación en páginas públicas](../verification/ca2web-public.md) documenta la campaña reproducible de creación, importación, ejecución y comparación externa. La [ampliación](../verification/ca2web-extended.md) añade navegación entre documentos, carga diferida, argumentos opcionales y edición en un tablero efímero.
 
 **Ca2Web Boss** es un constructor independiente. Recibe solicitudes del chat, preparaciones explícitas de un Encargo web activo y autorizado y solicitudes manuales en la pestaña **Plugins** del catálogo. Inspecciona el DOM de la interfaz oficial y entrega una lista ordenada de funciones. Su inventario carece de capturas, controles de escritura y herramientas de prueba. Cada función se delega a Ca2Web en su propio flujo de análisis, construcción y comprobación. La prueba automática delegada solo admite operaciones de lectura.
@@ -33,7 +35,7 @@ Durante el análisis visual, el esquema de `browser_read` ofrece texto por selec
 
 La comprobación admite arreglos de objetos y arreglos de cadenas. Para las cadenas, `list_check.row_type` es `text` y cada fila aporta un solo selector con lectura registrada. El resultado conserva su forma y se compara en orden.
 
-El Boss indica la ruta de entrada y la rutina abre esa página autorizada desde una pestaña vacía antes de esperar o leer. La evidencia de ejecución conserva las muestras que caben en 16 KiB de JSON dentro de las 100 operaciones permitidas. Se eliminó el corte adicional de ocho muestras que podía omitir las últimas lecturas entre esperas.
+El Boss indica la ruta de entrada y la rutina abre esa página autorizada desde una pestaña vacía antes de esperar o leer. La evidencia de ejecución separa 16 KiB de muestras generales, 12 KiB para la navegación entre vistas, 32 KiB para cuadrículas y 64 KiB para fichas dentro de las 100 operaciones permitidas. El comparador admite hasta 160 KiB de evidencia total para seguimiento y 64 KiB para el resto. Si una ficha no cabe en la muestra, el banco informa cuántas omitió y deja la prueba inconclusa. Se eliminó el corte adicional de ocho muestras que podía omitir las últimas lecturas entre esperas.
 
 Si la exploración ya tiene una pestaña abierta, la prueba crea su propia pestaña en el contexto activo, tanto visible como en segundo plano. La primera operación de la rutina solicita directamente su pestaña y `open` manual conserva la protección del perfil al cambiar de modo. Cerrar la prueba libera solo sus pestañas.
 
@@ -120,3 +122,21 @@ Cuando el encargo fija de forma inequívoca el identificador de una sola funció
 En las pruebas de Ca2Web, si el manifiesto omite el tipo o la obligatoriedad de una entrada ya declarada, se completan desde el parámetro homónimo del análisis. Los límites y la descripción se conservan. Se rechazan las contradicciones explícitas, los nombres ausentes o adicionales y las declaraciones duplicadas.
 
 Si el cierre selecciona una muestra no concluyente y el último intento falló en construcción, ejecución o contraste, el diagnóstico conserva el número y veredicto de ambas pruebas. El fallo posterior puede corresponder a otra versión de la rutina. No se usa para aprobar la candidata ni se copia el contenido privado del último error.
+
+### Seguimiento con varias cuadrículas
+
+El banco valida el contrato de seguimiento antes de pedir al modelo una comprobación. Repite la lectura en una pestaña propia con los mismos argumentos y compara las identidades y los campos del contrato sin depender del orden. El catálogo reconoce la comprobación de seguimiento de la función cuando coinciden la evaluación y el recibo de repetición de esa revisión. Un guardado manual descarta ese recibo. Una respuesta incompleta, sin campos, con identidades repetidas o con discrepancias entre lecturas requiere corrección.
+
+Cuando no hay una referencia estática y la aplicación usa un árbol con cuadrículas ARIA, el banco contrasta todas las listas observadas, su selección, encabezado, recuento, identidad y título de cada fila. El modelo sigue comprobando los demás campos y el alcance. La referencia dinámica exige evidencia en ambas lecturas. Las listas vacías necesitan una prueba específica de vacío. Una cuadrícula aún sin cargar no acredita una lista vacía.
+
+### Investigar campos que faltan en la vista inicial
+
+Tras capturar e inspeccionar la pestaña de análisis, Ca2Web puede consultar el menú o la ficha de un botón observado con `browser_inspect_popup`. El banco fija la pestaña y el origen. Esta inspección cuenta para el límite de consultas. El resultado aporta las opciones de menú o el texto y los controles accesibles de la ficha. La vista se cierra con Escape. No se acepta una acción arbitraria del menú.
+
+En una rutina, `inspect_popup` también permite indicar si se quieren mostrar elementos terminados. Solo actúa sobre una opción de visibilidad reconocida y comprueba el cambio antes de devolver el resultado. La rutina debe restaurar la presentación inicial al salir de la lista. Las operaciones de edición siguen fuera de la comprobación delegada.
+
+El banco reserva espacio por separado para cuadrículas, fichas, navegación y otras lecturas. Si el navegador confirma que se amplió una vista, la referencia anterior de esa lista deja de servir y debe observarse de nuevo. La estabilización de filas y la opción inversa del menú son señales de carga. Por sí solas no prueban que la colección esté completa.
+
+El objetivo de un Encargo con vencimientos incluye el estado pendiente exacto, su zona horaria y el formato de fecha de día completo. Si la rutina devuelve `complete: false`, puede indicar los campos sin verificar en `missing_fields`. El diagnóstico incluye el recuento y solo nombres del contrato. El banco compara los campos declarados por identidad entre dos lecturas, independientemente del orden.
+
+La lectura de un árbol de listas en una rutina espera a que se estabilicen las etiquetas visibles y a que termine la actividad declarada con `aria-busy`. Si el árbol sigue cambiando, la lectura falla. Esta espera acotada no acredita por sí sola el final de una colección paginada o virtualizada.
