@@ -119,7 +119,7 @@ impl Notice {
         let expected_key = if let Some(template) = &self.template {
             if !matches!(
                 template.kind.as_str(),
-                "deadline" | "content" | "change" | "semantic" | "operation" | "action"
+                "tasks" | "deadline" | "content" | "change" | "semantic" | "operation" | "action"
             ) || template.id <= 0
                 || self.guidance.is_some()
                 || self.observation.is_some()

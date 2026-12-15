@@ -509,6 +509,16 @@ impl Reading<'_> {
         };
         current.local_run = local.as_ref().map(|_| self.run_id);
         let baseline = baseline || comparable.is_none();
+        let updates = if plan.task_updates && stable && current.authoritative && ambiguous == 0 {
+            task_updates(
+                plan,
+                &current,
+                comparable.as_ref(),
+                &self.policy.assignment.document.timezone,
+            )
+        } else {
+            None
+        };
         let mut appeared = 0;
         let mut changed = 0;
         let mut absent = 0;
@@ -664,10 +674,109 @@ impl Reading<'_> {
         Ok((
             current,
             json!({"coverage":coverage,"identity":if stable{"stable"}else{"approximate"},
-            "baseline":baseline,"appeared":appeared,"changed":changed,"absent":absent,"unchanged":repeated,
+            "task_updates":updates,"baseline":baseline,"appeared":appeared,"changed":changed,"absent":absent,"unchanged":repeated,
             "ambiguous":ambiguous,"semantic":semantic}),
         ))
     }
+}
+
+// Una sola intervención por lectura completa. Solo se proyectan títulos de pendientes y fechas locales.
+fn task_updates(
+    plan: &Monitoring,
+    current: &Snapshot,
+    previous: Option<&Snapshot>,
+    zone: &str,
+) -> Option<Value> {
+    let (due, status, pending) = plan.conditions.iter().find_map(|rule| match rule {
+        Condition::Deadline {
+            due_at_field,
+            status_field,
+            pending_value,
+            ..
+        } => Some((due_at_field, status_field, pending_value)),
+        _ => None,
+    })?;
+    let active =
+        |row: &Row| row.local.get(status).and_then(Value::as_str) == Some(pending.as_str());
+    let mut total = 0;
+    let timezone = jiff::tz::TimeZone::get(zone).ok()?;
+    let mut overdue = 0;
+    let mut undated = 0;
+    let mut added = 0;
+    let mut rescheduled = 0;
+    let mut left = 0;
+    let mut examples = Vec::new();
+    for (key, row) in &current.rows {
+        let row = row.as_ref()?;
+        let old = previous
+            .and_then(|prior| prior.rows.get(key))
+            .and_then(Option::as_ref);
+        if !active(row) {
+            if row.local.get(status).is_some_and(Value::is_string) && old.is_some_and(active) {
+                left += 1;
+            }
+            continue;
+        }
+        total += 1;
+        let instant = row
+            .local
+            .get(due)
+            .and_then(|value| deadlines::due_instant(value, &timezone))
+            .map(|(timestamp, _)| timestamp);
+        let late =
+            instant.is_some_and(|ts| crate::schedule::epoch(&row.since).is_ok_and(|now| now >= ts));
+        if instant.is_none() {
+            undated += 1;
+        }
+        if late {
+            overdue += 1;
+        }
+        let change = match old {
+            None if previous.is_none() => "initial",
+            None if previous.is_some_and(|p| !p.ambiguous_absence && !p.rows.contains_key(key)) => {
+                added += 1;
+                "new_pending"
+            }
+            Some(prior) if !active(prior) && prior.local.contains_key(status) => {
+                added += 1;
+                "new_pending"
+            }
+            Some(prior) if active(prior) && row.local.get(due) != prior.local.get(due) => {
+                rescheduled += 1;
+                "date_changed"
+            }
+            _ => continue,
+        };
+        if let Some(subject) = &row.deadline_subject
+            && (!plan.guide_authorized()
+                || row
+                    .deadline_subject_field
+                    .as_ref()
+                    .is_some_and(|f| plan.share_with_guide.contains(f)))
+        {
+            let rank = instant.unwrap_or(i64::MAX);
+            let position = examples.partition_point(|(key, _)| *key <= rank);
+            if position < 3 {
+                let date = row
+                    .local
+                    .get(due)
+                    .and_then(|value| deadlines::opportunity_deadline(value, zone));
+                examples.insert(position,(rank,json!({"subject":subject,"change":change,"overdue":late,"date":date.as_ref().map(|d|&d["fecha_local"])})));
+                examples.truncate(3);
+            }
+        }
+    }
+    if (previous.is_none() && total == 0) || (previous.is_some() && added + rescheduled + left == 0)
+    {
+        return None;
+    }
+    let examples = examples
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
+    Some(
+        json!({"event":"task_updates","initial":previous.is_none(),"pending":total,"overdue":overdue,"without_visible_date":undated,"new_pending":added,"rescheduled":rescheduled,"no_longer_pending":left,"examples":examples}),
+    )
 }
 
 fn message_context(row: &Row, body_field: &str) -> Option<Value> {

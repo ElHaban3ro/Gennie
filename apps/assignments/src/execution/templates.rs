@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 
 enum Fact {
     Deadline(Deadline),
+    Tasks(Value),
     Empty(i64, String),
     Inactivity(i64, String, Vec<String>),
     Change(i64, String),
@@ -60,6 +61,10 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
     };
     let mut covered_events = Vec::new();
     let (kind, fact_id) = match fact {
+        Fact::Tasks(updates) => {
+            draft.facts = Some(updates);
+            ("tasks", run)
+        }
         Fact::Deadline(deadline) => {
             draft.date = Some(match deadline.day {
                 Some(day) => day
@@ -151,7 +156,15 @@ fn queue(db: &SqliteConnection, run: i64, fact: Fact) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn queue_observation(db: &SqliteConnection, run: i64, plan: &Monitoring) -> Result<()> {
+pub(super) fn queue_observation(
+    db: &SqliteConnection,
+    run: i64,
+    plan: &Monitoring,
+    updates: Option<Value>,
+) -> Result<()> {
+    if let Some(facts) = updates {
+        queue(db, run, Fact::Tasks(facts))?;
+    }
     if !plan.options.contains(&Outcome::NotifyTemplate) {
         return Ok(());
     }
@@ -308,7 +321,7 @@ pub fn permitted(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
         return Ok(false);
     }
     if latest != notice.policy_revision {
-        if matches!(template.kind.as_str(), "semantic" | "action") {
+        if matches!(template.kind.as_str(), "semantic" | "action" | "tasks") {
             return Ok(false);
         }
         let mut previous = store::version(db, &notice.policy_id, notice.policy_revision)?;
@@ -348,6 +361,7 @@ pub fn permitted(db: &SqliteConnection, notice: &Notice) -> Result<bool> {
             WHERE e.id=?1 AND e.run_id=?2 AND w.action_id IS NOT NULL
               AND w.receipt IN ('action_succeeded','action_rejected','action_unconfirmed','result_unconfirmed'))",
             params![template.id,notice.run_id],|r|r.get::<_,bool>(0))?,
+        "tasks" => policy.assignment.document.monitoring.as_ref().is_some_and(|plan|plan.task_updates) && template.id==notice.run_id && db.query_row("SELECT max(id)=?1 FROM assignment_execution_runs WHERE policy_id=?2 AND state='succeeded' AND code='observation_recorded'",params![notice.run_id,notice.policy_id],|r|r.get::<_,Option<bool>>(0))?.unwrap_or(false),
         "change" | "operation" => true,
         _ => false,
     };

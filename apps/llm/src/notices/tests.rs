@@ -144,6 +144,21 @@ impl guidance::Guide for DeadlinePermission {
 fn local_notifications_deliver_only_the_complete_contextual_message() {
     for (kind, facts, line) in [
         (
+            "tasks",
+            json!({"event":"task_updates","pending":2,"without_visible_date":1,"examples":[{"subject":"Enviar el pedido"}]}),
+            "En el tablero de pedidos veo que falta poner fecha al envío. Te conviene confirmar primero cuándo lo necesitan.",
+        ),
+        (
+            "content",
+            json!({"event":"urgent_message","reference":"Entrega"}),
+            "En el tablero de pedidos hay una entrega que necesita tu atención.",
+        ),
+        (
+            "operation",
+            json!({"event":"monitored_action","action":"Archivar","receipt":"result_unconfirmed"}),
+            "No pude confirmar el archivo en el tablero de pedidos.",
+        ),
+        (
             "content",
             json!({"event":"empty_field","field":"fecha de envío"}),
             "En el tablero de pedidos falta la fecha de envío.",
@@ -213,10 +228,22 @@ fn local_notifications_deliver_only_the_complete_contextual_message() {
                 step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission))
                     .unwrap()
             );
-            assert_eq!(
-                messages(&db),
-                succeeds.then_some(line).into_iter().collect::<Vec<_>>()
-            );
+            if !succeeds
+                && matches!(
+                    facts["event"].as_str(),
+                    Some("urgent_message" | "monitored_action" | "task_updates")
+                )
+            {
+                let lines = messages(&db);
+                assert_eq!(lines.len(), 1);
+                assert!(lines[0].contains("Tablero de pedidos"));
+                assert!(!lines[0].contains(" · ") && !lines[0].contains("result_unconfirmed"));
+            } else {
+                assert_eq!(
+                    messages(&db),
+                    succeeds.then_some(line).into_iter().collect::<Vec<_>>()
+                );
+            }
         }
     }
 }
@@ -330,6 +357,19 @@ fn deadline_drafts_from_the_source_and_checks_permission_again_before_delivery()
 
 #[test]
 fn an_informational_deadline_has_a_factual_fallback_when_drafting_fails() {
+    informational_deadline_case(
+        None,
+        "Te aviso con tiempo para que puedas organizarte. En Recordatorios de iCloud tienes «Renovar el permiso» para el 29/10/2026.",
+    );
+}
+
+#[test]
+fn first_informational_deadline_prefers_actionable_wording() {
+    let helpful = "Para renovar el permiso, te conviene revisar qué documentos necesitas. En Recordatorios de iCloud lo tienes para el 29/10/2026.";
+    informational_deadline_case(Some(helpful), helpful);
+}
+
+fn informational_deadline_case(alternative: Option<&str>, expected: &str) {
     let (db, journal, mut update) = fixture();
     update.event_key = "assignment-local:deadline:7".into();
     update.code = "monitoring_deadline_draft".into();
@@ -354,13 +394,13 @@ fn an_informational_deadline_has_a_factual_fallback_when_drafting_fails() {
     let permission: guidance::GuideFactory = Arc::new(DeadlinePermission(Arc::new(
         std::sync::atomic::AtomicBool::new(true),
     )));
-    let render =
-        |_: &Settings, _: &str, _: &str, _| -> Result<String> { Err("Turno fallido".into()) };
+    let render = |_: &Settings, _: &str, _: &str, output| -> Result<String> {
+        let alternative = alternative.ok_or("Turno fallido")?;
+        assert_eq!(output, crate::codex::ScopedOutput::MessageAlternatives);
+        Ok(json!({"message":"El recordatorio «Renovar el permiso» en Recordatorios de iCloud vence el 29/10/2026.", "alternative": alternative}).to_string())
+    };
     assert!(step_with_guide(&db, journal.as_ref(), &render, &|| false, Some(&permission)).unwrap());
-    assert_eq!(
-        messages(&db),
-        ["Según Recordatorios de iCloud, «Renovar el permiso» vence el 29/10/2026."]
-    );
+    assert_eq!(messages(&db), [expected]);
 }
 
 struct EscalationPermission(bool, bool);
@@ -908,4 +948,38 @@ fn summary_prioritizes_the_closest_time_without_inventing_hours() {
     assert_eq!(items[0]["minutos_hasta_la_hora"], 17);
     assert_eq!(items[1]["asunto"], "Enviar informe");
     assert!(items[3].get("minutos_hasta_la_hora").is_none());
+}
+
+#[test]
+fn monitoring_report_is_written_by_the_assistant() {
+    let (db, journal, mut update) = fixture();
+    update.state = "succeeded".into();
+    update.reference.state = update.state.clone();
+    update.code = "monitoring_report".into();
+    update.observation=Some(json!({"fuente":"Correo","lecturas_confirmadas":3,"lecturas_incompletas":2,"resultados":{},"extra":"PRIVATE_FIELD"}).to_string());
+    Store(db.clone()).accept(&update).unwrap();
+    let answer = "Pude revisar tu correo tres veces. Otras dos revisiones quedaron incompletas, así que podría faltar algo.";
+    step(&db, journal.as_ref(), &|_, _, input| {
+        assert!(input.contains("Correo") && !input.contains("PRIVATE_FIELD"));
+        Ok(json!({"message":answer}).to_string())
+    })
+    .unwrap();
+    assert_eq!(messages(&db), vec![answer]);
+}
+
+#[test]
+fn monitoring_report_rejects_internal_summary_without_silencing_the_notice() {
+    let (db, journal, mut update) = fixture();
+    update.state = "succeeded".into();
+    update.reference.state = update.state.clone();
+    update.code = "monitoring_report".into();
+    update.observation=Some(json!({"fuente":"Correo","lecturas_confirmadas":3,"lecturas_incompletas":2,"resultados":{}}).to_string());
+    Store(db.clone()).accept(&update).unwrap();
+    step(&db, journal.as_ref(), &|_, _, _| {
+        Ok(json!({"message":"Informe de Correo · 3 revisiones confirmadas"}).to_string())
+    })
+    .unwrap();
+    let texts = messages(&db);
+    assert_eq!(texts.len(), 1);
+    assert!(texts[0].contains("resumen completo") && !texts[0].contains(" · "));
 }

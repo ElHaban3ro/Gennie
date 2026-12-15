@@ -2202,6 +2202,52 @@ fn templates_reuse_the_same_fact_after_rereading_and_reopening() {
 }
 
 #[test]
+fn a_newly_observed_overdue_task_only_gets_one_notice_across_reviews() {
+    let (c, clock, fake, reference) = setup();
+    let mut document = monitoring_document(&c, &reference, deadline());
+    let mut day = deadline();
+    day["notify_before_minutes"] = json!(1440);
+    let mut hour = deadline();
+    hour["notify_before_minutes"] = json!(60);
+    document["monitoring"]["conditions"] = json!([day, hour, deadline()]);
+    document["monitoring"]["options"] = json!(["record", "notify_template"]);
+    activate_document(&c, &reference, document, &[]);
+    for first in [true, false] {
+        clock.fetch_add(60, Ordering::SeqCst);
+        feed(
+            &fake,
+            None,
+            Coverage::Complete,
+            Identity::Stable,
+            vec![
+                deadline_row("permit", "2026-10-26T12:00:00Z", "pending"),
+                deadline_row("done", "2026-10-26T12:00:00Z", "completed"),
+            ],
+        );
+        assert!(c.step().unwrap());
+        if first {
+            if c.0.store.next_template_notice().unwrap().is_none() {
+                assert!(c.step().unwrap());
+            }
+            let notice = c.0.store.next_template_notice().unwrap().unwrap();
+            assert!(
+                !notice
+                    .template
+                    .as_ref()
+                    .unwrap()
+                    .draft
+                    .as_ref()
+                    .unwrap()
+                    .advance
+            );
+            c.0.store.confirm_template(&notice, true).unwrap();
+        }
+        assert!(!c.step().unwrap());
+        assert!(c.0.store.next_template_notice().unwrap().is_none());
+    }
+}
+
+#[test]
 fn a_pending_reminder_warns_before_its_due_time_and_again_only_when_it_expires() {
     let (c, clock, fake, reference) = setup();
     let due = deadline();
@@ -2914,4 +2960,127 @@ fn content_rules_schema_and_store_require_distinct_watched_fields_and_valid_dura
         c.0.store.get(reference.id).unwrap().revision,
         reference.revision
     );
+}
+
+#[test]
+fn continuous_tasks_group_pending_then_only_report_real_changes() {
+    let (c, clock, fake, reference) = setup();
+    let mut advance = deadline();
+    advance["notify_before_minutes"] = json!(60);
+    let mut doc = monitoring_document(&c, &reference, advance);
+    doc["monitoring"]["task_updates"] = json!(true);
+    doc["monitoring"]["options"] = json!(["record", "notify_template"]);
+    let policy = activate_document(&c, &reference, doc, &[]);
+    let saved = c.0.store.get(reference.id).unwrap();
+    assert_eq!(saved.document.monitoring.unwrap().conditions.len(), 2);
+    for pass in 0..3 {
+        let mut rows = vec![
+            record(
+                "a",
+                json!({"title":"Llamar al taller","status":"pending","due_at":null}),
+            ),
+            record("b", json!({"title":"No incluir","status":"completed"})),
+            deadline_row(
+                "c",
+                if pass == 2 {
+                    "2027-02-01T10:00:00Z"
+                } else {
+                    "2027-01-01T10:00:00Z"
+                },
+                "pending",
+            ),
+        ];
+        if pass == 2 {
+            rows.push(record(
+                "d",
+                json!({"title":"Revisar el presupuesto","status":"pending"}),
+            ));
+        }
+        feed(&fake, None, Coverage::Complete, Identity::Stable, rows);
+        tick(&c, &clock, policy["id"].as_str().unwrap());
+        if pass != 1 {
+            let notice = c.0.store.next_template_notice().unwrap().unwrap();
+            notice.validate().unwrap();
+            let draft = notice.template.as_ref().unwrap().draft.as_ref().unwrap();
+            let facts = draft.facts.as_ref().unwrap();
+            assert_eq!(facts["pending"], if pass == 0 { 2 } else { 3 });
+            assert_eq!(facts["without_visible_date"], if pass == 0 { 1 } else { 2 });
+            assert!(!facts.to_string().contains("No incluir"));
+            if pass == 2 {
+                assert_eq!(facts["new_pending"], 1);
+                assert_eq!(facts["rescheduled"], 1);
+            }
+            c.0.store.confirm_template(&notice, true).unwrap();
+        }
+        assert!(c.0.store.next_template_notice().unwrap().is_none());
+    }
+}
+
+#[test]
+fn creation_requires_a_choice_between_continuous_tracking_and_specific_alerts() {
+    let (c, _, _, reference) = setup();
+    let tools = crate::tools(c.0.store.clone());
+    let mut hour = deadline();
+    hour["notify_before_minutes"] = json!(60);
+    let mut doc = monitoring_document(&c, &reference, hour);
+    doc["monitoring"]["options"] = json!(["record", "notify_template"]);
+    doc["follow_up"] = json!({"scope":"Tareas","decision_guidance":"Priorizar los plazos"});
+    let create = |key: &str, doc: &Value| {
+        chat_call(
+            &tools,
+            "assignments_create",
+            json!({"request_key":key,"document":doc}),
+        )
+    };
+    assert!(
+        create("tasks", &doc)
+            .unwrap_err()
+            .to_string()
+            .contains("task_updates")
+    );
+    doc["monitoring"]["task_updates"] = json!(true);
+    let saved = create("tasks", &doc).unwrap();
+    assert_eq!(
+        saved["assignment"]["document"]["monitoring"]["conditions"][1],
+        deadline()
+    );
+    assert_eq!(saved["execution_enabled"], false);
+    doc["monitoring"]["task_updates"] = json!(false);
+    assert_eq!(
+        create("alarm", &doc).unwrap()["assignment"]["document"]["monitoring"]["conditions"],
+        doc["monitoring"]["conditions"]
+    );
+}
+
+#[test]
+fn task_summary_ranks_overdue_before_future_and_undated_items() {
+    let (c, clock, fake, reference) = setup();
+    let mut doc = monitoring_document(&c, &reference, deadline());
+    doc["monitoring"]["task_updates"] = json!(true);
+    doc["monitoring"]["options"] = json!(["record", "notify_template"]);
+    let policy = activate_document(&c, &reference, doc, &[]);
+    let rows = [
+        "2027-06-01T12:00:00Z",
+        "2026-09-10T12:00:00Z",
+        "2027-04-01T12:00:00Z",
+        "2027-02-01T12:00:00Z",
+        "",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, due)| {
+        record(
+            &format!("task{i}"),
+            json!({"status":"pending","title":format!("Tarea {i}"),"due_at":due}),
+        )
+    })
+    .collect();
+    feed(&fake, None, Coverage::Complete, Identity::Stable, rows);
+    tick(&c, &clock, policy["id"].as_str().unwrap());
+    let notice = c.0.store.next_template_notice().unwrap().unwrap();
+    let facts = notice.template.unwrap().draft.unwrap().facts.unwrap();
+    assert_eq!(facts["overdue"], 1);
+    assert_eq!(facts["examples"].as_array().unwrap().len(), 3);
+    assert_eq!(facts["examples"][0]["subject"], "Tarea 1");
+    assert_eq!(facts["examples"][1]["subject"], "Tarea 3");
 }

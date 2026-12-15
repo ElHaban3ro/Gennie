@@ -528,6 +528,9 @@ impl Store {
         if let Some(policy) = &d.follow_up {
             policy.validate(d.preparation.interval_minutes)?;
         }
+        if let Some(plan) = &mut d.monitoring {
+            plan.complete_task_plan()?;
+        }
         if let Some(plan) = &d.monitoring {
             plan.validate(d)?;
         }

@@ -75,7 +75,7 @@ pub(super) fn all_day_date(value: &Value) -> Option<Date> {
         .then_some(parsed)
 }
 
-fn due_instant(value: &Value, zone: &TimeZone) -> Option<(i64, Option<Date>)> {
+pub(super) fn due_instant(value: &Value, zone: &TimeZone) -> Option<(i64, Option<Date>)> {
     if let Some(timestamp) = value.as_str() {
         return confirmed_due(timestamp, zone).map(|due| (due, None));
     }

@@ -38,6 +38,12 @@ pub fn tools_with_execution_receipts(
                 document.insert("timezone".into(), json!(zone));
             }
             normalize_action_scope(&mut v)?;
+            let plan=&v["document"]["monitoring"];
+            if !v["document"]["follow_up"].is_null() && plan["destination"]=="chat"
+              && plan["task_updates"].is_null() && plan["conditions"].as_array().is_some_and(|rules| rules.iter().any(|r|r["kind"]=="deadline"))
+              && plan["options"].as_array().is_some_and(|opts|opts.iter().any(|v|v=="notify_template")){
+                return Err("Concreta monitoring.task_updates según lo pedido: true para seguimiento general de tareas, false para avisos específicos. Reintenta con la misma request_key.".into());
+            }
             let a:Create=serde_json::from_value(v)?;
             crate::monitoring::actions::require_user_approval(&a.document,None)?;
             Ok(json!({"assignment":create.create_guarded(&a.request_key,a.document,create_origin()?.as_ref())?,"execution_enabled":false,"execution_configuration":"explicit_configuration"})) }),

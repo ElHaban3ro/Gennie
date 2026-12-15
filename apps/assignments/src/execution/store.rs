@@ -645,14 +645,15 @@ impl Store {
                 FROM assignment_execution_runs r JOIN assignment_execution_policies p ON p.id=r.policy_id
                 WHERE r.id=?1 AND r.state='running'", [run], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
             )?;
-            let (state, code, summary) = if valid && current(&tx, policy)? {
+            let (state, code, mut summary) = if valid && current(&tx, policy)? {
                 let (code, summary) = observations::commit(&tx, run, &id, policy, &at, cursor, batch)?;
                 (if matches!(code,"observation_recorded"|"page_recorded") {"succeeded"} else {"rejected"}, code, summary)
             } else { ("cancelled","dispatch_not_permitted",None) };
+            let updates=summary.as_mut().and_then(|s|s.as_object_mut()).and_then(|s|s.remove("task_updates")).filter(|v|v.is_object());
             tx.execute("UPDATE assignment_execution_runs SET state=?2,code=?3,output=?4,completed_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=?1",
                 params![run,state,code,summary.map(|v|serde_json::to_string(&v)).transpose()?])?;
             if code=="observation_recorded" && let Some(plan) = &policy.assignment.document.monitoring {
-                templates::queue_observation(&tx,run,plan)?;
+                templates::queue_observation(&tx,run,plan,updates)?;
                 deadlines::detect_coincident(&tx,run,&at,plan)?;
             }
             tx.commit()?;

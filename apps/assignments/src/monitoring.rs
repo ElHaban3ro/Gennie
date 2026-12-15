@@ -34,6 +34,8 @@ pub struct Monitoring {
     pub template_style: Option<TemplateStyle>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub include_existing: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_updates: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -128,6 +130,44 @@ pub enum TemplateStyle {
 }
 
 impl Monitoring {
+    pub(crate) fn complete_task_plan(&mut self) -> Result<()> {
+        if !self.task_updates {
+            return Ok(());
+        }
+        if self.destination != Destination::Chat || !self.options.contains(&Outcome::NotifyTemplate)
+        {
+            return Err("El seguimiento de tareas necesita permiso de aviso en el chat".into());
+        }
+        let mut required = None;
+        for condition in &self.conditions {
+            if let Condition::Deadline {
+                due_at_field,
+                status_field,
+                pending_value,
+                ..
+            } = condition
+            {
+                let due = Condition::Deadline {
+                    due_at_field: due_at_field.clone(),
+                    status_field: status_field.clone(),
+                    pending_value: pending_value.clone(),
+                    notify_before_minutes: None,
+                };
+                if required.as_ref().is_some_and(|prior| prior != &due) {
+                    return Err("El resumen de tareas requiere un único criterio de fecha y estado pendiente".into());
+                }
+                required = Some(due);
+            }
+        }
+        let due = required.ok_or(
+            "Define una condición deadline con la fecha y el estado pendiente de las tareas",
+        )?;
+        if !self.conditions.contains(&due) {
+            self.conditions.push(due);
+        }
+        Ok(())
+    }
+
     pub fn guide_authorized(&self) -> bool {
         !self.share_with_guide.is_empty()
     }
@@ -411,6 +451,7 @@ pub(crate) fn schema() -> Value {
             "options":{"type":"array","minItems":1,"maxItems":5,"uniqueItems":true,"contains":{"const":"record"},"items":{"enum":["record","notify_template","escalate","propose_action","daily_report"]},"description":"record guarda en Actividad. notify_template autoriza un aviso contextual en el chat acordado. escalate permite que el Asistente elabore una intervención escogida por Decisions. propose_action crea una propuesta para revisar el alcance con el usuario. daily_report incluye hallazgos importantes en el informe programado."},
             "destination":{"enum":["activity","chat"]},
             "template_style":{"enum":["notice","question",null],"description":"Con notify_template, el valor predeterminado es notice. Usa question si el usuario acordó recibir una pregunta breve sobre cada novedad local."},
+            "task_updates":{"type":"boolean","description":"Elige true para seguimiento continuo de tareas solicitado en el chat. Incluye un resumen inicial de pendientes, también sin fecha visible, altas, cambios de fecha y estado, y vencidas. Requiere deadline y notify_template. Para alarmas puntuales o limitadas usa false. No otorga permisos al Guía."},
             "include_existing":{"type":"boolean","default":false,"description":"Permite valorar mensajes o elementos de la primera lectura solo si el usuario lo pidió expresamente."},
             "share_with_guide":{"type":"array","maxItems":20,"uniqueItems":true,"items":field,"description":"Campos que el usuario permite compartir con el Guía configurado en Empleados. Una lista vacía desactiva la valoración remota. Si se escala, el bot recibe esos campos y el contexto de la sesión autorizada."},
             "guide_provider":{"enum":["jev","openai_decisions",null],"deprecated":true,"description":"Permiso anterior. Omítelo al crear un plan y conserva su valor cuando edites un plan anterior. El proveedor se elige en Empleados."},
