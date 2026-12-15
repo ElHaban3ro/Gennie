@@ -235,6 +235,26 @@ impl Browser {
         if let Some(state) = &evidence {
             let browser = self.0.clone();
             let owner = scope.clone();
+            let popup = ContextTool {
+                definition: json!({"name":"browser_inspect_popup","description":"Abre el menú o ficha de un botón observado con aria-haspopup menu/dialog. Lee opciones o texto y campos y lo cierra con Escape, sin editar. Incluye el prefijo de frame en selector.",
+                 "inputSchema":{"type":"object","additionalProperties":false,"properties":{"selector":{"type":"string","minLength":1,"maxLength":1000}},"required":["selector"]}}),
+                call: Box::new(move |args, context| {
+                    browser.inspect_popup(
+                        &owner,
+                        args["page_id"].as_str().ok_or("Falta la pestaña")?,
+                        args["origin"].as_str().ok_or("Falta el origen")?,
+                        args["selector"].as_str().ok_or("Falta el botón")?,
+                        context,
+                    )
+                }),
+            };
+            let popup = match &planning {
+                Some(plan) => planning_tool(popup, plan.clone()),
+                None => popup,
+            };
+            registry.register([monitored(popup, activity.clone(), Some(state.clone()))])?;
+            let browser = self.0.clone();
+            let owner = scope.clone();
             let tool = ContextTool {
                 definition: json!({
                     "name":"browser_select_treeitem",
@@ -432,22 +452,27 @@ fn monitored(
                     ..VisualEvidence::default()
                 };
             }
-            if name == "browser_select_treeitem" {
+            let secondary_view = matches!(
+                name.as_str(),
+                "browser_inspect_popup" | "browser_select_treeitem"
+            );
+            if secondary_view {
                 let capture = evidence
                     .capture()
                     .filter(|c| c.inspected)
-                    .ok_or("Captura e inspecciona el árbol antes de cambiar de lista")?;
+                    .ok_or("Captura e inspecciona el control antes de abrir una vista")?;
                 if evidence.dom_calls >= MAX_DOM_CALLS {
                     return Err("Se agotaron las inspecciones de esta prueba".into());
                 }
                 arguments["origin"] = json!(capture.origin);
                 arguments["page_id"] = json!(evidence.page_id);
+                if name == "browser_select_treeitem" {
+                    // Una selección sin confirmar también puede haber cambiado el panel.
+                    evidence.captured = false;
+                    evidence.inspected = false;
+                    evidence.reads.clear();
+                }
                 evidence.dom_calls += 1;
-                // Una selección sin confirmar también puede haber cambiado el panel.
-                evidence.captured = false;
-                evidence.inspected = false;
-                evidence.reads.clear();
-                return call(arguments, context);
             }
             let inspect = matches!(name.as_str(), "browser_find" | "browser_read");
             let mut read_selector = None;
@@ -531,7 +556,7 @@ fn monitored(
                 }
             }
             if let Ok(value) = &mut reply
-                && inspect
+                && (inspect || secondary_view)
             {
                 if let Some(fields) = value.as_object_mut() {
                     fields.insert(
@@ -838,6 +863,11 @@ mod tests {
             Ok(json!({"page_id":"1","url":"https://example.test/list","data":"Asunto sintético"}))
         });
         let tabs = tool("browser_tabs", |_| Ok(json!({"page_id":"2"})));
+        let popup = tool("browser_inspect_popup", |args| {
+            assert_eq!(args["page_id"], "1");
+            assert_eq!(args["origin"], "https://example.test");
+            Ok(json!({"kind":"menu","options":["Ver historial"]}))
+        });
         let select = tool("browser_select_treeitem", |args| {
             assert_eq!(args["page_id"], "1");
             assert_eq!(args["origin"], "https://example.test");
@@ -866,9 +896,15 @@ mod tests {
             );
             assert_eq!(state.reads.len(), 1);
         }
+        let control = json!({"origin":"https://other.test","page_id":"2","selector":"button"});
+        let menu = popup(control.clone(), Default::default())?;
+        assert_eq!(menu["kind"], "menu");
+        assert_eq!(menu["ca2web_dom_remaining"], MAX_DOM_CALLS - 2);
+        assert!(evidence.lock().unwrap().capture().is_some());
         let selection =
             json!({"origin":"https://other.test","page_id":"2","tree":"nav","label":"Otra"});
         assert!(select(selection, Default::default()).is_err());
+        assert!(popup(control, Default::default()).is_err());
         assert!(evidence.lock().unwrap().capture().is_none());
         assert!(read(cell.clone(), Default::default()).is_err());
         screenshot(json!({}), Default::default())?;
@@ -890,7 +926,7 @@ mod tests {
             Default::default(),
         )?;
         screenshot(json!({}), Default::default())?;
-        for remaining in (0..MAX_DOM_CALLS - 3).rev() {
+        for remaining in (0..MAX_DOM_CALLS - 4).rev() {
             let reply = read(json!({"selector":".row .subject"}), Default::default())?;
             assert_eq!(reply["ca2web_dom_remaining"], remaining);
         }

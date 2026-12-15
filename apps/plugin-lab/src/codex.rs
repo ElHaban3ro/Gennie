@@ -414,6 +414,7 @@ impl Codex {
             serde_json::json!({
                 "analysis": analysis, "check": review.check, "trials":review.trials,
                 "interaction_attempted":review.interaction_attempted,
+                "monitoring_replayed":review.monitoring_replayed,
                 "duration_ms": generation.duration_ms, "model":generation.model,
             }),
         ))

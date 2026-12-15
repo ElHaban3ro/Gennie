@@ -222,15 +222,16 @@ impl Controller {
                 let mut functions=Vec::new();
                 for f in bundle.functions {
                     let (last, tested):(Option<String>,bool)=evidence.query_row(params![key,revision,f.name],|r|Ok((r.get(0)?,r.get(1)?)))?;
-                    let check=if generation["builder"]=="ca2web_boss" {
+                    let proof=if generation["builder"]=="ca2web_boss" {
                         generation["functions"].as_array().and_then(|fs|fs.iter().find(|x| x["included"]==true && x["name"]==f.name))
-                            .and_then(|x|x["check"]["status"].as_str())
                     }else{
-                        generation["check"]["status"].as_str()
+                        Some(&generation)
                     };
+                    let check=proof.and_then(|x|x["check"]["status"].as_str());
                     // Los fallos transitorios no invalidan la evidencia de una lectura anterior.
                     // Para seguimiento exigimos observar la colección completa con el contrato vigente.
-                    let verified = tested || (f.monitoring.is_none() && check==Some("match"));
+                    let repeated=proof.is_some_and(|p|p["monitoring_replayed"]==true);
+                    let verified = tested || ((f.monitoring.is_none() || repeated) && check==Some("match"));
                     functions.push(json!({"name":f.name,"description":f.description,"parameters":f.parameters,
                         "check":check,"last_run":last,"verified":verified,"monitoring":f.monitoring,
                         "target":{"kind":"script","plugin_id":id,"key":key,"function":f.name,"revision":revision}}));
@@ -409,7 +410,7 @@ impl Controller {
         let complete = outcome.as_ref().is_ok_and(|value| {
             monitoring
                 .as_ref()
-                .is_none_or(|contract| complete_collection(contract, &value.result["data"]))
+                .is_none_or(|contract| contract.collection_ids(&value.result["data"]).is_ok())
         });
         db.with_connection(|c| {
             c.execute(
@@ -504,22 +505,4 @@ fn read(c: &SqliteConnection, id: &str) -> Result<(i64, i64, routines::Bundle)> 
     let row = rows.next()?.ok_or("No existe ese plugin con código")?;
     let (key, revision, raw): (i64, i64, String) = (row.get(0)?, row.get(1)?, row.get(2)?);
     Ok((key, revision, routines::decode(raw.as_bytes())?))
-}
-
-fn complete_collection(contract: &routines::Monitoring, data: &Value) -> bool {
-    let Some(rows) = data["items"].as_array() else {
-        return false;
-    };
-    let key = &contract.identity_field;
-    let mut ids = std::collections::HashSet::new();
-    data["complete"] == true
-        && rows.iter().all(|row| {
-            let id = &row[key];
-            (id.is_number()
-                || id
-                    .as_str()
-                    .is_some_and(|v| !v.trim().is_empty() && !v.chars().any(char::is_control)))
-                && ids.insert(id.to_string())
-                && contract.fields.iter().all(|name| row.get(name).is_some())
-        })
 }

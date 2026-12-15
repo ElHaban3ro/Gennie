@@ -705,7 +705,7 @@ fn merge_plan(id: &str, plan: &BossPlan, built: Vec<DelegatedBuild>) -> BossResu
             failed |= child.check.status != CheckStatus::Blocked;
         }
         checks.push(json!({"name":spec.name,"included":included,"check":child.check,
-            "model":child.metadata["model"],"duration_ms":child.metadata["duration_ms"],"trials":child.metadata["trials"],
+            "monitoring_replayed":child.metadata["monitoring_replayed"],"model":child.metadata["model"],"duration_ms":child.metadata["duration_ms"],"trials":child.metadata["trials"],
             "attempts":child.metadata["attempts"],"selected_attempt":child.metadata["selected_attempt"]}));
     }
     let included = routines.len();

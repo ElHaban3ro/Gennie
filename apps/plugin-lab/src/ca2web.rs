@@ -1,3 +1,4 @@
+mod grids;
 mod parameters;
 
 use crate::{
@@ -24,6 +25,7 @@ pub(crate) struct Review {
     pub check: Check,
     pub trials: Vec<TrialSummary>,
     pub interaction_attempted: bool,
+    pub monitoring_replayed: bool,
 }
 
 #[derive(Serialize)]
@@ -261,7 +263,7 @@ pub(crate) fn generate(
     };
     let common = if let Some((origin, name)) = codex.delegation() {
         format!(
-            "{common}\n\nDelegación de Ca2Web Boss. Construye exactamente una función llamada {name} para {origin}. En la prueba solo puedes usar navigate, read, snapshot, find, wait_for, scroll, tabs, history, follow y select_treeitem. Para cambiar de vista usa una ruta observada o select_treeitem sobre un árbol de selección simple. Si el alcance lo permite, prueba una lista distinta de la inicial y confirma el encabezado antes de leer. Si el sitio requiere una interacción diferente, conserva su implementación para el uso autorizado y declara qué parte queda sin probar. No conviertas la restricción de la prueba en un error permanente del JavaScript. Para una edición ofrece vista previa por defecto y confirmación expresa. Si faltan argumentos autorizados usa arguments: null."
+            "{common}\n\nDelegación de Ca2Web Boss. Construye exactamente una función llamada {name} para {origin}. En la prueba solo puedes usar navigate, read, snapshot, find, wait_for, scroll, tabs, history, follow, inspect_popup y select_treeitem. Para cambiar de vista usa una ruta observada o select_treeitem sobre un árbol de selección simple. Si el alcance lo permite, prueba una lista distinta de la inicial y confirma el encabezado antes de leer. Si el sitio requiere una interacción diferente, conserva su implementación para el uso autorizado y declara qué parte queda sin probar. No conviertas la restricción de la prueba en un error permanente del JavaScript. Para una edición ofrece vista previa por defecto y confirmación expresa. Si faltan argumentos autorizados usa arguments: null."
         )
     } else {
         common.to_owned()
@@ -646,23 +648,38 @@ impl Flow {
         tests.parameter_count = tests.parameter_count.max(parameters.len());
         self.activity
             .operational("Ca2Web", "Ejecutando la rutina con el navegador del banco");
+        let monitoring = if artifact.format == crate::ArtifactFormat::LabJavascript {
+            match artifact.script_bundle() {
+                Ok(bundle) => bundle
+                    .functions
+                    .into_iter()
+                    .next()
+                    .and_then(|f| f.monitoring),
+                Err(error) => return review(None, CheckStatus::BuildFailed, error.to_string()),
+            }
+        } else {
+            None
+        };
         let source = artifact.functions[0]
             .implementation
             .as_deref()
             .expect("Implementación validada");
         let arguments = Value::Object(arguments);
-        let result = match runner::execute(
-            self.codex.browser(),
-            origin,
-            source,
-            arguments.clone(),
-            context.with_shutdown(self.cancelled.clone()),
-            runner::ExecutionOptions {
-                collect_evidence: true,
-                read_only: self.codex.delegation().is_some(),
-            },
-            Some(trace),
-        ) {
+        let execute = || {
+            runner::execute(
+                self.codex.browser(),
+                origin,
+                source,
+                arguments.clone(),
+                context.clone().with_shutdown(self.cancelled.clone()),
+                runner::ExecutionOptions {
+                    collect_evidence: true,
+                    read_only: monitoring.is_some() || self.codex.delegation().is_some(),
+                },
+                Some(trace),
+            )
+        };
+        let result = match execute() {
             Ok(result) => result,
             Err(error) => {
                 return review(
@@ -678,6 +695,42 @@ impl Flow {
         {
             trace.report("Resultado de prueba", preview.clone());
             self.activity.report("Resultado real de la prueba", preview);
+        }
+        if let Err(error) = check_dialog_coverage(&result.observations) {
+            return review(Some(artifact), CheckStatus::Inconclusive, error.to_string());
+        }
+        let grid_reference = monitoring
+            .as_ref()
+            .filter(|_| analysis.list_check.is_none())
+            .and_then(|contract| {
+                grids::matches(actual, &result.observations, &contract.identity_field)
+            });
+        if let Some(contract) = &monitoring
+            && let Err(error) = verify_monitoring(contract, actual, || {
+                self.activity.operational(
+                    "Ca2Web",
+                    "Repitiendo la lectura para comprobar las identidades",
+                );
+                let replay = execute()?;
+                check_dialog_coverage(&replay.observations)?;
+                if replay.observations.is_empty() || result.observations.is_empty() {
+                    return Err(
+                        "Faltan observaciones del navegador en una lectura de seguimiento.".into(),
+                    );
+                }
+                if grid_reference.is_some()
+                    && grids::matches(
+                        &replay.result["data"],
+                        &replay.observations,
+                        &contract.identity_field,
+                    ) != grid_reference
+                {
+                    return Err("La segunda lectura no acredita las mismas listas y filas.".into());
+                }
+                Ok(replay.result)
+            })
+        {
+            return review(Some(artifact), CheckStatus::Inconclusive, error.to_string());
         }
         let mut matched_reference_rows = None;
         if let Some(plan) = &analysis.list_check {
@@ -720,9 +773,14 @@ impl Flow {
         }
         let evidence = json!({
             "request":self.request, "analysis":analysis, "arguments":arguments, "result":actual,
-            "browser_observations":result.observations, "matched_reference_rows":matched_reference_rows
+            "browser_observations":result.observations, "matched_reference_rows":matched_reference_rows, "matched_grid_rows":grid_reference, "stable_monitoring_fields":monitoring.as_ref().map(|contract| &contract.fields)
         }).to_string();
-        if evidence.len() > 64 * 1024 {
+        let limit = if monitoring.is_some() {
+            160 * 1024
+        } else {
+            64 * 1024
+        };
+        if evidence.len() > limit {
             return review(
                 Some(artifact),
                 CheckStatus::Inconclusive,
@@ -742,6 +800,7 @@ impl Flow {
             Ok(check)
                 if check.status == CheckStatus::Match
                     && matched_reference_rows.is_none()
+                    && grid_reference.is_none()
                     && looks_like_list(actual) =>
             {
                 review(
@@ -757,11 +816,58 @@ impl Flow {
                     .as_ref()
                     .and_then(|plan| actual.pointer(&plan.result_pointer))
                     .unwrap_or(actual);
-                tests.assess(artifact, check, parameters, &arguments, output)
+                let mut reviewed = tests.assess(artifact, check, parameters, &arguments, output);
+                reviewed.monitoring_replayed =
+                    monitoring.is_some() && reviewed.check.status == CheckStatus::Match;
+                reviewed
             }
             Err(error) => review(Some(artifact), CheckStatus::Inconclusive, error.to_string()),
         }
     }
+}
+
+fn check_dialog_coverage(events: &[Value]) -> Result<()> {
+    if let Some(count) = events
+        .iter()
+        .find(|e| e["method"] == "evidence_limit")
+        .and_then(|e| e["omitted_dialogs"].as_u64())
+    {
+        return Err(format!("Se leyeron fichas pero {count} quedaron fuera del límite de evidencia. Evita abrir la misma ficha varias veces y agrupa los campos requeridos en una sola consulta por fila.").into());
+    }
+    Ok(())
+}
+
+fn verify_monitoring(
+    contract: &gennie_browser::routines::Monitoring,
+    actual: &Value,
+    replay: impl FnOnce() -> Result<Value>,
+) -> Result<()> {
+    let ids = contract.collection_ids(actual)?;
+    let second = replay()?;
+    if ids != contract.collection_ids(&second["data"])? {
+        return Err("Las dos lecturas no devolvieron las mismas identidades. Comprueba la carga de cada lista y usa identificadores independientes del orden.".into());
+    }
+    let fields = |data: &Value| {
+        data["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|row| {
+                (
+                    row[&contract.identity_field].to_string(),
+                    contract
+                        .fields
+                        .iter()
+                        .map(|field| row[field].clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    if fields(actual) != fields(&second["data"]) {
+        return Err("Los campos de seguimiento cambiaron entre lecturas. Verifica la correspondencia de cada fila con su identidad.".into());
+    }
+    Ok(())
 }
 
 // Un nombre que ya estaba seleccionado no demuestra que el argumento cambie de vista.
@@ -941,6 +1047,7 @@ fn review(artifact: Option<Artifact>, status: CheckStatus, detail: impl Into<Str
         artifact,
         trials: Vec::new(),
         interaction_attempted: false,
+        monitoring_replayed: false,
         check: Check {
             status,
             detail: detail.into(),
@@ -1280,6 +1387,53 @@ mod tests {
             assert_eq!(result.check.status, status);
         }
         Ok(())
+    }
+
+    #[test]
+    fn monitoring_replays_only_complete_reads_and_compares_all_identities() {
+        let contract = gennie_browser::routines::Monitoring {
+            identity_field: "id".into(),
+            fields: vec!["id".into(), "title".into()],
+        };
+        let first =
+            json!({"items":[{"id":"a","title":"Uno"},{"id":"b","title":"Dos"}],"complete":true});
+        let mut second = first.clone();
+        second["items"].as_array_mut().unwrap().reverse();
+        verify_monitoring(&contract, &first, || Ok(json!({"data":second}))).unwrap();
+        second["items"][0]["title"] = json!("Otro");
+        assert!(verify_monitoring(&contract, &first, || Ok(json!({"data":second}))).is_err());
+        second["items"][0]["title"] = json!("Dos");
+        second["items"][0]["id"] = json!("c");
+        assert!(verify_monitoring(&contract, &first, || Ok(json!({"data":second}))).is_err());
+        let partial =
+            json!({"items":[{"id":"a"}],"complete":false,"missing_fields":["title","privado"]});
+        let reason = contract.collection_ids(&partial).unwrap_err().to_string();
+        assert!(reason.contains("title") && !reason.contains("privado"));
+        for invalid in [
+            json!({"items":[],"complete":false}),
+            json!({"items":[{"id":"a"}],"complete":true}),
+            json!({"items":[{"id":"a","title":"1"},{"id":"a","title":"2"}],"complete":true}),
+        ] {
+            assert!(
+                verify_monitoring(&contract, &invalid, || panic!(
+                    "No repetir lecturas incompletas"
+                ))
+                .is_err()
+            );
+            assert!(verify_monitoring(&contract, &first, || Ok(json!({"data":invalid}))).is_err());
+        }
+    }
+
+    #[test]
+    fn reports_lost_dialogs_without_trusting_site_text() {
+        assert!(
+            check_dialog_coverage(&[json!({"method":"read","response":{"omitted_dialogs":4}})])
+                .is_ok()
+        );
+        let error =
+            check_dialog_coverage(&[json!({"method":"evidence_limit","omitted_dialogs":5})])
+                .unwrap_err();
+        assert!(error.to_string().contains("5 quedaron fuera"));
     }
 
     #[test]

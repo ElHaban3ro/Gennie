@@ -982,6 +982,7 @@ mod tests {
                     artifact: Some(artifact),
                     trials: Vec::new(),
                     interaction_attempted: false,
+                    monitoring_replayed: false,
                     check: gennie_ca2web::Check {
                         status: gennie_ca2web::CheckStatus::Match,
                         detail: "Coincide con la prueba".into(),
